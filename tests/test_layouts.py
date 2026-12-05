@@ -209,3 +209,102 @@ def test_infer_buffer_takes_in_the_stores_that_fill_what_one_load_reads_in_part(
 def test_padding_that_would_move_addresses_past_the_window_is_refused():
     with pytest.raises(ValueError, match="padded buffer must end below"):
         layouts.Padding(16, (1 << 47) - 16).check(layouts.Buffer(0, 1 << 47))
+
+
+def test_infer_buffer_rounds_only_to_the_widest_access_of_the_range():
+    # A tile carved at byte 132 of dynamic memory, after an array of 33 floats.
+    counts = shared_trace((0x40, 4, [4 * lane for lane in range(WARP_SIZE)]))
+    tile = shared_trace(
+        *[(0x120, 4, [132 + 128 * lane + 4 * c for lane in range(32)]) for c in range(32)]
+    )
+    trace = Trace.from_accesses([counts.access(0), *(tile.access(row) for row in range(len(tile)))])
+    assert layouts.infer_buffer(trace, 0x120) == layouts.Buffer(132, 4096)
+
+
+def test_infer_buffer_of_wide_accesses_rounds_to_their_width():
+    trace = shared_trace(
+        (0x10, 4, [4 + 4 * lane for lane in range(WARP_SIZE)]),
+        (0x20, 16, [16 * lane for lane in range(WARP_SIZE)]),
+    )
+    assert layouts.infer_buffer(trace, 0x10) == layouts.Buffer(0, 512)
+
+
+def test_buffer_choices_give_the_range_of_the_pc_and_the_range_grown_through_an_init_loop():
+    cleared = [
+        (0x60, 4, [4 * (32 * step + lane) for lane in range(WARP_SIZE)]) for step in range(35)
+    ]
+    trace = shared_trace(*cleared, (0x120, 4, [128 * lane for lane in range(WARP_SIZE)]))
+    assert layouts.buffer_choices(trace, 0x120) == [
+        layouts.Buffer(0, 3972),
+        layouts.Buffer(0, 4480),
+    ]
+
+
+def test_buffer_choices_of_a_pc_that_nothing_overlaps_give_one_buffer():
+    assert layouts.buffer_choices(demos.transpose_trace(), demos.PC_LOAD_TILE) == [TILE_BUFFER]
+
+
+def test_split_pcs_name_the_rows_with_lanes_on_both_sides_of_the_buffer():
+    trace = shared_trace(
+        (0x10, 4, [4 * lane for lane in range(WARP_SIZE)]),
+        (0x20, 4, [64 + 4 * lane for lane in range(WARP_SIZE)]),
+        (0x30, 4, [256 + 4 * lane for lane in range(WARP_SIZE)]),
+    )
+    assert layouts.split_pcs(trace, layouts.Buffer(0, 128)) == [0x20]
+
+
+def test_buffer_lanes_move_every_access_inside_the_buffer_and_shift_those_above():
+    trace = shared_trace(
+        (0x10, 4, [ROW_BYTES * lane for lane in range(WARP_SIZE)]),
+        (0x20, 4, [TILE_BYTES + 4 * lane for lane in range(WARP_SIZE)]),
+    )
+    lanes = layouts.BufferLanes(trace, TILE_BUFFER)
+    moved = lanes.moved(layouts.Padding(ROW_BYTES, 4))
+    assert moved[0, :3].tolist() == [0, 132, 264]
+    assert moved[1, 0] == TILE_BYTES + 128
+    assert np.array_equal(lanes.moved(layouts.XorSwizzle(5, 2, 5))[1], trace.addr[1])
+
+
+def test_column_major_moves_each_element_to_its_column():
+    change = layouts.ColumnMajor(96, 4, 32)
+    elements = [(row, column) for row in range(32) for column in range(24)]
+    offsets = np.array([96 * row + 4 * column + 2 for row, column in elements], dtype=np.uint64)
+    expected = [4 * (32 * column + row) + 2 for row, column in elements]
+    assert change.move(offsets).tolist() == expected
+    assert sorted(change.move(np.arange(3072, dtype=np.uint64)).tolist()) == list(range(3072))
+    assert change.extra_bytes(layouts.Buffer(0, 3072)) == 0
+
+
+def test_column_major_keeps_whole_only_the_accesses_inside_one_element():
+    change = layouts.ColumnMajor(128, 8, 32)
+    assert [change.keeps_whole(width) for width in (4, 8, 16)] == [True, True, False]
+
+
+def test_column_major_of_a_buffer_takes_the_rows_that_fill_it():
+    assert layouts.ColumnMajor.of_buffer(TILE_BUFFER, 128, 4) == layouts.ColumnMajor(128, 4, 32)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (layouts.ColumnMajor(100, 4, 40), "whole number of 100-byte rows"),
+        (layouts.ColumnMajor(128, 12, 32), "whole number of 12-byte elements"),
+        (layouts.ColumnMajor(128, 4, 16), "do not fill a buffer of 4096 bytes"),
+        (layouts.ColumnMajor(128, 0, 32), "positive sizes of rows and elements"),
+    ],
+)
+def test_column_layouts_that_do_not_fill_the_buffer_are_rejected(change, message):
+    with pytest.raises(ValueError, match=message):
+        change.check(TILE_BUFFER)
+
+
+def test_column_layout_of_a_transpose_moves_the_conflicts_to_the_store():
+    result = after_change(layouts.ColumnMajor(ROW_BYTES, 4, demos.TILE))
+    assert result[demos.PC_LOAD_TILE].after.excessive == 0
+    assert result[demos.PC_STORE_TILE].after.excessive == 3968
+
+
+def test_column_layout_of_rows_wider_than_the_buffer_names_the_row_size():
+    change = layouts.ColumnMajor.of_buffer(TILE_BUFFER, 8192, 4)
+    with pytest.raises(ValueError, match="no whole number of 8192-byte rows"):
+        change.check(TILE_BUFFER)

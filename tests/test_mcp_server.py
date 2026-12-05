@@ -150,7 +150,7 @@ def test_whatif_tool_needs_the_swizzle_base():
 
 
 def test_whatif_tool_rejects_a_padding_and_a_swizzle_together():
-    with pytest.raises(ValueError, match="not both"):
+    with pytest.raises(ValueError, match="only one of a padding, a swizzle, and a column layout"):
         mcp_server.whatif("unused.npz", 0, 4096, pad_row_bytes=128, pad_bytes=4, swizzle_bits=5)
 
 
@@ -229,3 +229,30 @@ def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output():
         "summary",
         "whatif",
     ]
+
+
+def test_whatif_tool_stores_the_rows_of_a_buffer_by_columns(tmp_path):
+    path = tmp_path / "t.npz"
+    demos.transpose_trace().save(path)
+    data = mcp_server.whatif(str(path), 0, 4096, columns_row_bytes=128, columns_element_bytes=4)
+    assert data["params"] == {"kind": "columns", "row_bytes": 128, "element_bytes": 4, "rows": 32}
+
+
+def test_whatif_tool_needs_the_element_size_of_a_column_layout():
+    with pytest.raises(ValueError, match="columns_element_bytes"):
+        mcp_server.whatif("unused.npz", 0, 4096, columns_row_bytes=128)
+
+
+def test_whatif_tool_rejects_a_swizzle_and_a_column_layout_together():
+    with pytest.raises(ValueError, match="only one of"):
+        mcp_server.whatif(
+            "unused.npz", 0, 4096, swizzle_bits=5, swizzle_base=2, columns_row_bytes=128
+        )
+
+
+def test_suggest_tool_gives_the_code_for_a_chosen_element_size(tmp_path):
+    path = tmp_path / "t.npz"
+    demos.matmul_tile_trace().save(path)
+    data = mcp_server.suggest(str(path), limit=1, element_bytes=2)
+    labels = [form["label"] for form in data["changes"][0]["forms"]]
+    assert "Index i of 2-byte elements" in labels

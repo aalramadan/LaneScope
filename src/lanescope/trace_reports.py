@@ -1,16 +1,17 @@
 import numpy as np
 
 from lanescope import kernel_names, text_view
-from lanescope.fixes import ranking
+from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import (
     Buffer,
     Change,
+    ColumnMajor,
     Padding,
     XorSwizzle,
     compare_layout_counters,
-    infer_buffer,
     lanes_inside,
     later_shift,
+    split_pcs,
 )
 from lanescope.model import global_memory, shared_memory
 from lanescope.model.counters import (
@@ -136,7 +137,11 @@ def access(trace: Trace, row: int) -> dict:
 
 
 def whatif(trace: Trace, buffer: Buffer, change: Change) -> dict:
-    """Return the counters before and after a layout change of every instruction it affects."""
+    """Return the counters before and after a layout change of every instruction it affects.
+
+    `split_pcs` names the instructions with lanes inside and outside the buffer, of which
+    the change moves only the lanes inside.
+    """
     comparisons = compare_layout_counters(trace, buffer, change)
     if not comparisons:
         raise ValueError("no shared access of the trace falls inside the buffer")
@@ -145,6 +150,7 @@ def whatif(trace: Trace, buffer: Buffer, change: Change) -> dict:
         "params": change_params(change),
         "extra_bytes": change.extra_bytes(buffer),
         "later_shift": later_shift(buffer, change),
+        "split_pcs": [f"{pc:#x}" for pc in split_pcs(trace, buffer)],
         "instructions": [
             {"before": as_record(trace, item.before), "after": as_record(trace, item.after)}
             for item in comparisons
@@ -153,25 +159,74 @@ def whatif(trace: Trace, buffer: Buffer, change: Change) -> dict:
 
 
 def suggest(
-    trace: Trace, buffer: Buffer | None = None, pc: int | None = None, limit: int = 5
+    trace: Trace,
+    buffer: Buffer | None = None,
+    pc: int | None = None,
+    limit: int = 5,
+    element_bytes: int | None = None,
 ) -> dict:
-    """Return the best layout changes for a buffer, inferred from an instruction by default."""
+    """Return the best layout changes for a buffer, inferred from an instruction by default.
+
+    An inferred buffer is the range of the instruction or that range grown through the
+    instructions that overlap it, whichever change removes more excess; `passed_over` gives
+    the other. The ranking counts the instructions with fixed lane patterns, and
+    `dependent_instructions` gives those whose conflicts follow the input values. Each
+    change gives its C++ forms for elements of `element_bytes` bytes, by default the width
+    that most accesses of the buffer use.
+    """
     # A negative limit would slice changes off the end of the ranking.
     if limit < 0:
         raise ValueError("limit must be zero or more")
+    inferred = None
+    passed_over = []
     if buffer is None:
         pc = worst_shared_pc(trace) if pc is None else pc
-        buffer = infer_buffer(trace, pc)
-    found = ranking.suggest(trace, buffer)
-    dependent = {key[0] for key in data_dependent(trace, count_instructions(trace))}
-    # A given buffer takes the instructions whose lanes fall inside it.
-    touched = (
-        {pc} if pc is not None else set(trace.pc[lanes_inside(trace, buffer).any(axis=1)].tolist())
-    )
+        found = ranking.search_instruction(trace, pc)
+        chosen = found.best
+        line = trace.source_line(pc)
+        inferred = {
+            "pc": f"{pc:#x}",
+            "grown": chosen is found.grown,
+            "line": line[0] if line else None,
+            "source": line[1] if line else None,
+        }
+        passed_over = [
+            {
+                "start": item.buffer.start,
+                "size": item.buffer.size,
+                "grown": item is found.grown,
+                "removed": item.removed,
+            }
+            for item in (found.own, found.grown)
+            if item is not None and item is not chosen
+        ]
+    else:
+        chosen = ranking.search(trace, buffer)
+    element = element_bytes or _most_used_width(trace, chosen.buffer)
+    best = chosen.suggestions[0] if chosen.suggestions else None
     return {
-        "buffer": {"start": buffer.start, "size": buffer.size},
-        "data_dependent": bool(touched & dependent),
-        "found": len(found),
+        "buffer": {"start": chosen.buffer.start, "size": chosen.buffer.size},
+        "inferred": inferred,
+        "passed_over": passed_over,
+        "data_dependent": bool(chosen.dependent),
+        "ranks_dependent": chosen.ranks_dependent,
+        "dependent_instructions": [
+            {
+                "pc": f"{item.pc:#x}",
+                "kind": item.kind.name.lower(),
+                "width": item.width,
+                "excessive_before": item.excessive_before,
+                "excessive_after": item.excessive_after,
+                "after_change": best.change.describe() if best else None,
+            }
+            for item in chosen.dependent
+        ],
+        "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
+        "found": len(chosen.suggestions),
+        "tried": chosen.tried,
+        "removed": chosen.removed,
+        "note": None if chosen.suggestions else _nothing_lowers(chosen.tried),
+        "element_bytes": element,
         "changes": [
             {
                 "change": item.change.describe(),
@@ -183,10 +238,19 @@ def suggest(
                 "excessive_sectors_before": item.excessive_sectors_before,
                 "excessive_sectors_after": item.excessive_sectors_after,
                 "extra_bytes": item.extra_bytes,
+                "forms": codegen.layout_change_code(chosen.buffer, item.change, element),
             }
-            for item in found[:limit]
+            for item in chosen.suggestions[:limit]
         ],
     }
+
+
+def _nothing_lowers(tried: int) -> str:
+    """Return the sentence for a search in which no candidate change lowers the excess."""
+    return (
+        f"none of the {tried} paddings, swizzles, and column layouts tried lowers the excess "
+        "wavefronts of this buffer"
+    )
 
 
 def worst_shared_pc(trace: Trace) -> int:
@@ -207,28 +271,50 @@ def _spread(counter: InstructionCounters, dependent: set[InstructionKey]) -> dic
     return {"data_dependent": key in dependent, "excess_range": [counter.fewest, counter.most]}
 
 
+CHANGE_FIELDS = {
+    "padding": ("row_bytes", "pad_bytes"),
+    "swizzle": ("bits", "base", "shift"),
+    "columns": ("row_bytes", "element_bytes", "rows"),
+}
+
+
 def change_params(change: Change) -> dict:
     """Return the parameters of a layout change as JSON-ready data."""
     if isinstance(change, Padding):
-        return {"kind": "padding", "row_bytes": change.row_bytes, "pad_bytes": change.pad_bytes}
-    return {"kind": "swizzle", "bits": change.bits, "base": change.base, "shift": change.shift}
+        kind = "padding"
+    elif isinstance(change, ColumnMajor):
+        kind = "columns"
+    else:
+        kind = "swizzle"
+    return {"kind": kind} | {name: getattr(change, name) for name in CHANGE_FIELDS[kind]}
 
 
 def change_from_params(params: object) -> Change:
     """Return the layout change that `change_params` describes, raising ValueError otherwise."""
     if not isinstance(params, dict):
         raise ValueError("a change needs its parameters as an object")
-    names = {"padding": ("row_bytes", "pad_bytes"), "swizzle": ("bits", "base", "shift")}
     kind = params.get("kind")
-    if not isinstance(kind, str) or kind not in names:
-        raise ValueError("a change needs the kind padding or swizzle")
+    if not isinstance(kind, str) or kind not in CHANGE_FIELDS:
+        raise ValueError("a change needs the kind padding, swizzle, or columns")
     values: list[int] = []
-    for name in names[kind]:
+    for name in CHANGE_FIELDS[kind]:
         value = params.get(name)
         if not isinstance(value, int) or isinstance(value, bool):
-            raise ValueError(f"a {kind} needs the integers {', '.join(names[kind])}")
+            raise ValueError(f"a {kind} change needs the integers {', '.join(CHANGE_FIELDS[kind])}")
         values.append(value)
-    return Padding(*values) if kind == "padding" else XorSwizzle(*values)
+    if kind == "padding":
+        return Padding(*values)
+    if kind == "columns":
+        return ColumnMajor(*values)
+    return XorSwizzle(*values)
+
+
+def _most_used_width(trace: Trace, buffer: Buffer) -> int:
+    """Return the access width of the most rows inside the buffer, the narrower on a tie."""
+    widths, rows = np.unique(
+        trace.width[lanes_inside(trace, buffer).any(axis=1)], return_counts=True
+    )
+    return int(widths[np.argmax(rows)])
 
 
 def _shared_lanes(trace: Trace, row: int) -> dict:

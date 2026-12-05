@@ -3,7 +3,7 @@ import pathlib
 from collections.abc import Callable
 
 from lanescope import __version__, recording_comparison, trace_reports
-from lanescope.fixes.layouts import Buffer, Change, Padding, XorSwizzle
+from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
 from lanescope.trace import Trace
 
@@ -33,15 +33,21 @@ def whatif(
     swizzle_bits: int = 0,
     swizzle_base: int = -1,
     swizzle_shift: int = 0,
+    columns_row_bytes: int = 0,
+    columns_element_bytes: int = 0,
 ) -> dict:
-    """Predict the counters after padding each row of a shared buffer or applying an XOR swizzle.
+    """Predict the counters after a padding, an XOR swizzle, or a column layout of a shared buffer.
 
-    Give pad_row_bytes and pad_bytes for a padding, or swizzle_bits, swizzle_base, and
-    swizzle_shift for the CuTe Swizzle<bits, base, shift> on byte offsets, never both.
+    Give pad_row_bytes and pad_bytes for a padding of each row, swizzle_bits, swizzle_base,
+    and swizzle_shift for the CuTe Swizzle<bits, base, shift> on byte offsets, or
+    columns_row_bytes and columns_element_bytes to store the rows of the buffer by columns
+    of elements. Give exactly one of the three. split_pcs names the instructions with lanes
+    inside and outside the buffer, of which the change moves only the lanes inside.
     """
     change: Change
-    if pad_row_bytes and swizzle_bits:
-        raise ValueError("give a padding or a swizzle, not both")
+    if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
+        raise ValueError("give only one of a padding, a swizzle, and a column layout")
+    buffer = Buffer(buffer_start, buffer_size)
     if pad_row_bytes:
         # A missing pad_bytes takes its default of zero, a padding that changes nothing.
         if pad_bytes <= 0:
@@ -51,25 +57,49 @@ def whatif(
         if swizzle_base < 0:
             raise ValueError("a swizzle needs swizzle_base, such as 2 for 4-byte accesses")
         change = XorSwizzle(swizzle_bits, swizzle_base, swizzle_shift)
+    elif columns_row_bytes:
+        if columns_element_bytes <= 0:
+            raise ValueError("a column layout needs columns_element_bytes, such as 4 for floats")
+        change = ColumnMajor.of_buffer(buffer, columns_row_bytes, columns_element_bytes)
     else:
-        raise ValueError("give pad_row_bytes for a padding or swizzle_bits for a swizzle")
-    return trace_reports.whatif(Trace.load(trace_path), Buffer(buffer_start, buffer_size), change)
+        raise ValueError(
+            "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
+            "for a column layout"
+        )
+    return trace_reports.whatif(Trace.load(trace_path), buffer, change)
 
 
 def suggest(
-    trace_path: str, pc: str = "", buffer_start: int = 0, buffer_size: int = 0, limit: int = 5
+    trace_path: str,
+    pc: str = "",
+    buffer_start: int = 0,
+    buffer_size: int = 0,
+    limit: int = 5,
+    element_bytes: int = 0,
 ) -> dict:
-    """Rank paddings and swizzles of a shared buffer.
+    """Rank paddings, swizzles, and column layouts of a shared buffer.
 
     Each change gives the excess wavefronts of the buffer and the excess global sectors of
-    the cp.async copies that fill it, before and after the change. Give buffer_start and
-    buffer_size for a known buffer. Otherwise the buffer is the
-    range that the instruction at pc touches, the worst shared instruction by default.
+    the cp.async copies that fill it, before and after the change, and its C++ forms in
+    forms for elements of element_bytes bytes, by default the width that most accesses use.
+    Give buffer_start and buffer_size for a known buffer. Otherwise the buffer is the range
+    that the instruction at pc touches, the worst shared instruction by default, or that
+    range grown through the instructions that overlap it, whichever a change helps more.
+    The ranking counts the instructions with fixed lane patterns. dependent_instructions
+    lists those whose conflicts follow the input values with their excess before and after
+    the first change, and split_pcs those with lanes inside and outside the buffer. With no
+    change found, note says how many changes were tried.
     """
     if buffer_start and not buffer_size:
-        raise ValueError("a buffer needs both buffer_start and buffer_size")
+        raise ValueError("a buffer needs buffer_size beside buffer_start")
     buffer = Buffer(buffer_start, buffer_size) if buffer_size else None
-    return trace_reports.suggest(Trace.load(trace_path), buffer, int(pc, 0) if pc else None, limit)
+    return trace_reports.suggest(
+        Trace.load(trace_path),
+        buffer,
+        int(pc, 0) if pc else None,
+        limit,
+        element_bytes or None,
+    )
 
 
 def summary(recording_path: str, limit: int = 20) -> dict:

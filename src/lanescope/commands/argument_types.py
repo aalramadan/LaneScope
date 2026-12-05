@@ -1,7 +1,7 @@
 import argparse
 import math
 
-from lanescope.fixes import layouts
+from lanescope.fixes import codegen, layouts
 from lanescope.nsight import calibration
 
 # The recorder keeps from 1 to 2**26 records per launch and ignores any other capacity.
@@ -86,6 +86,24 @@ def swizzle(text: str) -> layouts.XorSwizzle:
         raise argparse.ArgumentTypeError("a swizzle needs BITS,BASE,SHIFT")
     bits, base, shift = (prefixed_integer(part) for part in parts)
     return layouts.XorSwizzle(bits, base, shift)
+
+
+def columns(text: str) -> tuple[int, int]:
+    """Parse ROW_BYTES:ELEMENT_BYTES into the row and element sizes of a column layout."""
+    row_bytes, element_bytes = _integer_pair(text, ":")
+    if row_bytes <= 0 or element_bytes <= 0:
+        raise argparse.ArgumentTypeError("expected ROW_BYTES:ELEMENT_BYTES with positive sizes")
+    return row_bytes, element_bytes
+
+
+def element_size(text: str) -> int:
+    """Parse the size in bytes of the elements that the code of a change indexes."""
+    sizes = tuple(codegen.ELEMENT_TYPES)
+    reason = f"expected an element size of {', '.join(map(str, sizes[:-1]))}, or {sizes[-1]} bytes"
+    value = _bounded_integer(text, 1, max(sizes), reason)
+    if value not in sizes:
+        raise argparse.ArgumentTypeError(reason)
+    return value
 
 
 def _bounded_integer(text: str, low: int, high: float, reason: str) -> int:

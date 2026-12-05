@@ -117,7 +117,66 @@ class XorSwizzle:
         return f"XOR swizzle Swizzle<{self.bits},{self.base},{self.shift}> on byte offsets"
 
 
-Change = Padding | XorSwizzle
+@dataclasses.dataclass(frozen=True)
+class ColumnMajor:
+    """A buffer of `rows` rows of `row_bytes` bytes stored column by column.
+
+    The element (r, c) of `element_bytes` bytes moves from r * row_bytes + c * element_bytes
+    to c * rows * element_bytes + r * element_bytes.
+    """
+
+    row_bytes: int
+    element_bytes: int
+    rows: int
+
+    @classmethod
+    def of_buffer(cls, buffer: Buffer, row_bytes: int, element_bytes: int) -> "ColumnMajor":
+        """Return the column layout of a buffer cut into rows of `row_bytes` bytes."""
+        return cls(row_bytes, element_bytes, buffer.size // row_bytes if row_bytes > 0 else 0)
+
+    def check(self, buffer: Buffer) -> None:
+        """Raise ValueError when the rows and elements do not fill the buffer."""
+        if self.row_bytes <= 0 or self.element_bytes <= 0:
+            raise ValueError("a column layout needs positive sizes of rows and elements")
+        if self.row_bytes % self.element_bytes:
+            raise ValueError(
+                f"a row of {self.row_bytes} bytes is no whole number of "
+                f"{self.element_bytes}-byte elements"
+            )
+        if buffer.size % self.row_bytes:
+            raise ValueError(
+                f"a buffer of {buffer.size} bytes is no whole number of {self.row_bytes}-byte rows"
+            )
+        if self.rows * self.row_bytes != buffer.size:
+            raise ValueError(
+                f"{self.rows} rows of {self.row_bytes} bytes do not fill a buffer of "
+                f"{buffer.size} bytes"
+            )
+
+    def keeps_whole(self, width: int) -> bool:
+        """Return whether every aligned access of this width lies inside one element."""
+        return self.element_bytes % width == 0
+
+    def move(self, offsets: np.ndarray) -> np.ndarray:
+        """Return the new byte offsets inside the buffer."""
+        row, rest = np.divmod(offsets, np.uint64(self.row_bytes))
+        column, inner = np.divmod(rest, np.uint64(self.element_bytes))
+        element = np.uint64(self.element_bytes)
+        return (column * np.uint64(self.rows) + row) * element + inner
+
+    def extra_bytes(self, buffer: Buffer) -> int:
+        """Return the bytes the buffer gains, which is none."""
+        return 0
+
+    def describe(self) -> str:
+        """Return a short description of the change."""
+        return (
+            f"store the {self.rows} rows of {self.row_bytes} bytes by columns of "
+            f"{self.element_bytes}-byte elements"
+        )
+
+
+Change = Padding | XorSwizzle | ColumnMajor
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,44 +188,62 @@ class Comparison:
 
 
 def infer_buffer(trace: Trace, pc: int | None = None) -> Buffer:
-    """Return the 16-byte-aligned range of the shared accesses of one PC, or of all PCs.
+    """Return the byte range of the shared accesses of one PC grown through overlaps, or of all PCs.
 
     The range of one PC takes in the range of every other shared instruction that
     overlaps it, until none does. A load that reads part of a tile thus gets the whole
-    tile that its stores fill. A wider rounding, such as to 128-byte lines, would pull in
-    the first bytes of a neighboring array whenever an array size is no multiple of the
-    rounding.
+    tile that its stores fill. The range rounds only to the widest access in it, since a
+    wider rounding would pull in the last bytes of the array before it.
     """
     ranges = _shared_ranges(trace)
     if pc is None:
         if not ranges:
             raise ValueError("no shared access to infer a buffer from")
-        start, end = (
-            min(low for low, _ in ranges.values()),
-            max(high for _, high in ranges.values()),
-        )
-    else:
-        if pc not in ranges:
-            raise ValueError("no shared access to infer a buffer from")
-        start, end = ranges[pc]
-        grown = True
-        while grown:
-            grown = False
-            for low, high in ranges.values():
-                if low < end and start < high and (low < start or high > end):
-                    start, end, grown = min(start, low), max(end, high), True
-    start = start // ALIGNMENT * ALIGNMENT
-    end = -(-end // ALIGNMENT) * ALIGNMENT
-    return Buffer(start, end - start)
+        start = min(low for low, _, _ in ranges.values())
+        end = max(high for _, high, _ in ranges.values())
+        return _rounded(ranges, start, end)
+    return buffer_choices(trace, pc)[-1]
 
 
-def _shared_ranges(trace: Trace) -> dict[int, tuple[int, int]]:
+def buffer_choices(trace: Trace, pc: int) -> list[Buffer]:
+    """Return the range of the shared accesses of one PC, then the range grown through overlaps.
+
+    The list holds one buffer when no other instruction reaches past the range of the PC.
+    One loop that clears a tile with the arrays after it grows the range over all of them.
+    """
+    ranges = _shared_ranges(trace)
+    if pc not in ranges:
+        raise ValueError("no shared access to infer a buffer from")
+    start, end, _ = ranges[pc]
+    seed = _rounded(ranges, start, end)
+    grown = True
+    while grown:
+        grown = False
+        for low, high, _ in ranges.values():
+            if low < end and start < high and (low < start or high > end):
+                start, end, grown = min(start, low), max(end, high), True
+    whole = _rounded(ranges, start, end)
+    return [seed] if whole == seed else [seed, whole]
+
+
+def _rounded(ranges: dict[int, tuple[int, int, int]], start: int, end: int) -> Buffer:
+    widest = max(width for low, high, width in ranges.values() if low < end and start < high)
+    first = start // widest * widest
+    return Buffer(first, -(-end // widest) * widest - first)
+
+
+def _shared_ranges(trace: Trace) -> dict[int, tuple[int, int, int]]:
     shared = (trace.space == Space.SHARED)[:, None] & trace.active()
     ends = trace.addr + trace.width[:, None].astype(np.uint64)
-    ranges: dict[int, tuple[int, int]] = {}
+    ranges: dict[int, tuple[int, int, int]] = {}
     for pc in np.unique(trace.pc[shared.any(axis=1)]).tolist():
-        lanes = shared & (trace.pc == pc)[:, None]
-        ranges[int(pc)] = (int(trace.addr[lanes].min()), int(ends[lanes].max()))
+        rows = (trace.pc == pc) & shared.any(axis=1)
+        lanes = shared & rows[:, None]
+        ranges[int(pc)] = (
+            int(trace.addr[lanes].min()),
+            int(ends[lanes].max()),
+            int(trace.width[rows].max()),
+        )
     return ranges
 
 
@@ -191,35 +268,60 @@ def lanes_inside(trace: Trace, buffer: Buffer) -> np.ndarray:
     return inside
 
 
-def apply_layout_change(trace: Trace, buffer: Buffer, change: Change) -> Trace:
-    """Return the trace with every shared access inside the buffer moved by the change."""
-    change.check(buffer)
+def split_pcs(trace: Trace, buffer: Buffer) -> list[int]:
+    """Return the PCs of the rows with active shared lanes inside and outside the buffer."""
     inside = lanes_inside(trace, buffer)
     shared = (trace.space == Space.SHARED)[:, None] & trace.active()
-    width = trace.width[:, None].astype(np.uint64)
-    on_buffer = inside.any(axis=1)
-    widths = np.unique(trace.width[on_buffer]).tolist()
-    split = [size for size in widths if not change.keeps_whole(size)]
-    if split:
-        row = _first_row(on_buffer & np.isin(trace.width, split))
+    split = inside.any(axis=1) & (shared & ~inside).any(axis=1)
+    return np.unique(trace.pc[split]).tolist()
+
+
+def apply_layout_change(trace: Trace, buffer: Buffer, change: Change) -> Trace:
+    """Return the trace with every shared access inside the buffer moved by the change."""
+    return trace.with_addresses(BufferLanes(trace, buffer).moved(change))
+
+
+class BufferLanes:
+    """The shared lanes of a trace inside a buffer and above it, found once for many changes."""
+
+    def __init__(self, trace: Trace, buffer: Buffer) -> None:
+        self.trace = trace
+        self.buffer = buffer
+        self.rows, self.lanes = np.nonzero(lanes_inside(trace, buffer))
+        self.offsets = trace.addr[self.rows, self.lanes] - np.uint64(buffer.start)
+        # Every access width is a power of two, and a mask tests alignment faster than a remainder.
+        self.width_masks = trace.width[self.rows].astype(np.uint64) - np.uint64(1)
+        self.widths = np.unique(trace.width[self.rows]).tolist()
+        shared = (trace.space == Space.SHARED)[:, None] & trace.active()
+        self.above = np.nonzero(shared & (trace.addr >= buffer.end))
+
+    def moved(self, change: Change) -> np.ndarray:
+        """Return the lane addresses of the trace after the change.
+
+        Shared addresses above the buffer move up by the bytes it gains. A change that
+        splits or misaligns an access inside the buffer raises ValueError.
+        """
+        change.check(self.buffer)
+        split = [size for size in self.widths if not change.keeps_whole(size)]
+        if split:
+            self._refuse(np.isin(self.trace.width[self.rows], split), change, "splits")
+        moved = np.uint64(self.buffer.start) + change.move(self.offsets)
+        misaligned = moved & self.width_masks != 0
+        if misaligned.any():
+            self._refuse(misaligned, change, "misaligns")
+        addresses = self.trace.addr.copy()
+        addresses[self.rows, self.lanes] = moved
+        shift = later_shift(self.buffer, change)
+        if shift:
+            addresses[self.above] += np.uint64(shift)
+        return addresses
+
+    def _refuse(self, lanes: np.ndarray, change: Change, verb: str) -> None:
+        row = int(self.rows[np.argmax(lanes)])
         raise ValueError(
-            f"{change.describe()} splits the {int(trace.width[row])}-byte accesses "
-            f"of pc {int(trace.pc[row]):#x}"
+            f"{change.describe()} {verb} the {int(self.trace.width[row])}-byte accesses "
+            f"of pc {int(self.trace.pc[row]):#x}"
         )
-    addresses = trace.addr.copy()
-    start = np.uint64(buffer.start)
-    addresses[inside] = start + change.move(addresses[inside] - start)
-    shift = later_shift(buffer, change)
-    if shift:
-        addresses[shared & (trace.addr >= buffer.end)] += np.uint64(shift)
-    misaligned = inside & (addresses % width != 0)
-    if misaligned.any():
-        row = _first_row(misaligned)
-        raise ValueError(
-            f"{change.describe()} misaligns the {int(trace.width[row])}-byte accesses "
-            f"of pc {int(trace.pc[row]):#x}"
-        )
-    return trace.with_addresses(addresses)
 
 
 def compare_layout_counters(trace: Trace, buffer: Buffer, change: Change) -> list[Comparison]:

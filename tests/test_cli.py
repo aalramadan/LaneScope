@@ -16,7 +16,6 @@ from lanescope import demos, mcp_server, summary
 from lanescope.cli import main
 from lanescope.commands import nsight_check, record_program
 from lanescope.cuda import toolchain
-from lanescope.fixes import ranking
 from lanescope.gui import server as gui
 from lanescope.nsight import calibration
 from lanescope.recorder import capture
@@ -104,8 +103,9 @@ def test_suggest_names_the_global_sectors_only_of_a_change_that_alters_them(tmp_
     assert main(["suggest", str(path), "--limit", "50"]) == 0
     lines = capsys.readouterr().out.splitlines()
     (padding,) = [line for line in lines if line.startswith("pad each 128-byte row by 16 bytes")]
+    best = next(line for line in lines if line.startswith("XOR swizzle"))
     assert "excessive global sectors 0 -> 256" in padding
-    assert "sectors" not in lines[1]
+    assert best.endswith("excessive wavefronts 896 -> 0, 0 extra bytes")
 
 
 def test_report_command_writes_the_html_file(trace_path, tmp_path):
@@ -322,6 +322,8 @@ def test_record_passes_the_largest_capacity_that_the_recorder_keeps(tmp_path, mo
         (["whatif", "t.npz", "--buffer=-4:4096", "--pad", "128:4"], "a start of zero or more"),
         (["whatif", "t.npz", "--buffer", f"0:{(1 << 48) + 1}", "--pad", "128:4"], "end at or"),
         (["suggest", "t.npz", "--limit", "x"], "expected a count of zero or more"),
+        (["suggest", "t.npz", "--element", "3"], "expected an element size of 1, 2, 4, 8, or 16"),
+        (["whatif", "t.npz", "--buffer", "0:4096", "--columns", "0:4"], "with positive sizes"),
         (["report", "t.npz", "-o", "r.html", "--limit", "-1"], "expected a count of zero or more"),
         (["gui", "--port", "x"], "expected a port from 0 to 65535"),
     ],
@@ -692,21 +694,37 @@ def test_explain_gives_each_excess_as_a_part_of_the_kernel_and_marks_input_value
     assert "No layout of the buffer removes them." in out
 
 
-def test_suggest_warns_that_a_fix_for_input_values_may_help_less_on_other_inputs(tmp_path, capsys):
+def test_suggest_leaves_out_of_the_ranking_an_instruction_that_follows_the_input(tmp_path, capsys):
     path = tmp_path / "histogram.npz"
     demos.histogram_trace().save(path)
-    assert main(["suggest", str(path)]) == 0
-    assert "may help less on other inputs" in capsys.readouterr().out
-
-
-def test_suggest_explains_input_values_when_no_layout_lowers_them(tmp_path, monkeypatch, capsys):
-    path = tmp_path / "histogram.npz"
-    demos.histogram_trace().save(path)
-    monkeypatch.setattr(ranking, "suggest", lambda trace, buffer: [])
     assert main(["suggest", str(path)]) == 0
     out = capsys.readouterr().out
-    assert "no padding or swizzle lowers the excess wavefronts of this buffer" in out
+    assert "the ranking leaves out pc 0x170, whose conflicts follow the input values" in out
+    assert "paddings, swizzles, and column layouts tried lowers the excess wavefronts" in out
     assert "They fall only when each lane, or each group of lanes" in out
+
+
+def test_suggest_warns_that_a_fix_ranked_on_input_values_may_help_less_on_other_inputs(
+    tmp_path, capsys
+):
+    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
+    scatter = [
+        Access(
+            0x150,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(4 * int(k) for k in keys[cta, warp]),
+            cta,
+            warp,
+        )
+        for cta in range(16)
+        for warp in range(8)
+    ]
+    path = tmp_path / "scatter.npz"
+    Trace.from_accesses(scatter, {"arch": "sm_89"}).save(path)
+    assert main(["suggest", str(path)]) == 0
+    assert "may help less on other inputs" in capsys.readouterr().out
 
 
 def test_record_of_many_launches_counts_its_traces_and_points_to_the_summary(
@@ -774,3 +792,69 @@ def test_explain_json_gives_the_origin_for_tools(inlined_transpose, tmp_path, ca
         "line": 3,
         "text": "return tile[c][r];",
     }
+
+
+def test_whatif_stores_the_rows_of_a_buffer_by_columns(trace_path, capsys):
+    arguments = ["whatif", str(trace_path), "--buffer", "0:4096", "--columns", "128:4", "--json"]
+    assert main(arguments) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["params"] == {"kind": "columns", "row_bytes": 128, "element_bytes": 4, "rows": 32}
+    after = {item["after"]["pc"]: item["after"]["excessive"] for item in data["instructions"]}
+    assert after == {"0xb0": 3968, "0x120": 0}
+
+
+def test_whatif_names_the_instructions_that_a_buffer_splits(trace_path, capsys):
+    assert main(["whatif", str(trace_path), "--buffer", "4:4096", "--pad", "128:4"]) == 0
+    assert "pcs 0xb0 and 0x120 have lanes inside and outside the buffer." in capsys.readouterr().out
+
+
+def test_suggest_prints_the_index_expression_under_each_change(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--limit", "2"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    swizzle = lines.index(
+        "XOR swizzle Swizzle<5,2,5> on byte offsets: excessive wavefronts 3968 -> 0, 0 extra bytes"
+    )
+    assert lines[swizzle + 1] == "    index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)"
+    assert "    __shared__ T tile[32][32 + 1];" in lines
+
+
+def test_suggest_prints_the_code_for_the_element_size_it_is_given(tmp_path, capsys):
+    path = tmp_path / "matmul_tile.npz"
+    demos.matmul_tile_trace().save(path)
+    assert main(["suggest", str(path), "--limit", "1", "--element", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "code for 2-byte elements, T such as __half" in out
+    assert "    index i of 2-byte elements: i ^ ((i >> 3) & 0x38)" in out
+
+
+def test_suggest_of_a_recording_picks_the_worst_line_that_a_layout_can_fix(recording, capsys):
+    assert main(["suggest", str(recording), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"picked pc 0x120 of {recording / 'trace-0.npz'} in transpose, ")
+    assert lines[0].endswith("the line with the most excess wavefronts that a layout can remove")
+    assert lines[1].startswith("buffer 0x0+4096, the accesses of pc 0x120")
+
+
+def test_suggest_json_of_a_recording_names_the_picked_trace(recording, capsys):
+    assert main(["suggest", str(recording), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["picked"]["trace"] == str(recording / "trace-0.npz")
+    assert data["picked"]["pc"] == "0x120"
+
+
+def test_suggest_of_a_folder_without_traces_says_so(tmp_path, capsys):
+    assert main(["suggest", str(tmp_path)]) == 2
+    assert f"found no trace files in {tmp_path}" in capsys.readouterr().err
+
+
+def test_suggest_of_a_recording_whose_conflicts_follow_the_input_says_no_layout_fixes_them(
+    tmp_path, capsys
+):
+    demos.histogram_trace().save(tmp_path / "trace-0.npz")
+    assert main(["suggest", str(tmp_path)]) == 2
+    assert "has bank conflicts that a layout can remove" in capsys.readouterr().err
+
+
+def test_suggest_of_a_recording_takes_no_pc(recording, capsys):
+    assert main(["suggest", str(recording), "--pc", "0x120"]) == 2
+    assert "a recording folder takes no --pc or --buffer" in capsys.readouterr().err

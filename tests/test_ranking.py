@@ -3,7 +3,7 @@ import pytest
 
 from lanescope import demos
 from lanescope.fixes import layouts, ranking
-from lanescope.model import counters
+from lanescope.model import counters, data_dependence
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 TILE_BUFFER = layouts.Buffer(0, 4096)
@@ -13,10 +13,16 @@ LANES = np.arange(WARP_SIZE)
 def ranked_by_counting_every_row(trace, buffer):
     """Rank the candidates by moving and counting every access of the buffer for each one.
 
-    The global side of each copy into the buffer counts too, as its sectors follow the
-    shared rows that the copy writes.
+    The ranking counts the instructions with fixed lane patterns, or all of them when each
+    follows the input values. The global side of each copy into the buffer counts too, as
+    its sectors follow the shared rows that the copy writes.
     """
-    inside = layouts.lanes_inside(trace, buffer).any(axis=1)
+    on_buffer = layouts.lanes_inside(trace, buffer).any(axis=1)
+    keys = data_dependence.data_dependent(trace, counters.count_instructions(trace))
+    dependent = np.array(
+        [counters.instruction_key(trace, row) in keys for row in range(len(trace))]
+    )
+    inside = on_buffer & ~dependent if (on_buffer & ~dependent).any() else on_buffer
     partners = trace.copy_partners
     picked = inside.copy()
     picked[[partners[row] for row in np.flatnonzero(inside).tolist() if row in partners]] = True
@@ -46,7 +52,20 @@ def ranked_by_counting_every_row(trace, buffer):
             )
         )
     better = [s for s in found if s.excessive_after < s.excessive_before]
-    return sorted(better, key=ranking._suggestion_sort_key)
+    kept = [
+        s
+        for s in better
+        if not any(
+            isinstance(s.change, layouts.Padding)
+            and isinstance(other.change, layouts.Padding)
+            and other.change.row_bytes == s.change.row_bytes
+            and other.change.pad_bytes < s.change.pad_bytes
+            and other.excessive_after <= s.excessive_after
+            and other.excessive_sectors_after <= s.excessive_sectors_after
+            for other in better
+        )
+    ]
+    return tuple(sorted(kept, key=ranking.suggestion_sort_key))
 
 
 def random_trace(seed, widths, arch, rows=4000):
@@ -106,7 +125,7 @@ def test_search_ranks_the_demo_traces_as_counting_every_row_does(name, buffer):
     trace = demos.demo_traces()[name]
     expected = ranked_by_counting_every_row(trace, buffer)
     assert expected
-    assert ranking.suggest(trace, buffer) == expected
+    assert ranking.search(trace, buffer).suggestions == expected
 
 
 @pytest.mark.parametrize(
@@ -117,25 +136,27 @@ def test_search_ranks_a_large_random_trace_as_counting_every_row_does(seed, widt
     trace = random_trace(seed, widths, arch)
     expected = ranked_by_counting_every_row(trace, TILE_BUFFER)
     assert expected
-    assert ranking.suggest(trace, TILE_BUFFER) == expected
+    assert ranking.search(trace, TILE_BUFFER).suggestions == expected
 
 
 def test_search_moves_each_distinct_access_once_per_change(monkeypatch):
     sizes = []
 
-    def apply(trace, buffer, change):
-        sizes.append(len(trace))
-        return layouts.apply_layout_change(trace, buffer, change)
+    moved = layouts.BufferLanes.moved
 
-    monkeypatch.setattr(ranking, "apply_layout_change", apply)
+    def move(lanes, change):
+        sizes.append(len(lanes.trace))
+        return moved(lanes, change)
+
+    monkeypatch.setattr(layouts.BufferLanes, "moved", move)
     trace = demos.transpose_trace()
-    ranking.suggest(trace, TILE_BUFFER)
+    ranking.search(trace, TILE_BUFFER)
     shared = trace.select(trace.space == Space.SHARED)
     assert set(sizes) == {len(np.unique(counters.row_keys(shared), axis=0))}
 
 
 def test_search_finds_the_swizzle_and_the_pad_of_the_transpose():
-    found = ranking.suggest(demos.transpose_trace(), TILE_BUFFER)
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER).suggestions
     best, second = found[:2]
     assert best.change == layouts.XorSwizzle(5, 2, 5)
     assert second.change == layouts.Padding(128, 4)
@@ -143,7 +164,7 @@ def test_search_finds_the_swizzle_and_the_pad_of_the_transpose():
 
 
 def test_every_suggestion_lowers_the_excess():
-    found = ranking.suggest(demos.transpose_trace(), TILE_BUFFER)
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER).suggestions
     assert all(s.excessive_after < s.excessive_before for s in found)
 
 
@@ -159,12 +180,12 @@ def test_buffer_without_shared_accesses_is_rejected():
         [Access(0x10, Space.GLOBAL, Kind.LOAD, 4, tuple(4 * lane for lane in range(WARP_SIZE)))]
     )
     with pytest.raises(ValueError, match="inside the buffer"):
-        ranking.suggest(trace, TILE_BUFFER)
+        ranking.search(trace, TILE_BUFFER)
 
 
 def test_buffer_cutting_through_accesses_names_the_crossing():
     with pytest.raises(ValueError, match="cross the edge of the buffer"):
-        ranking.suggest(demos.transpose_trace(), layouts.Buffer(2, 1024))
+        ranking.search(demos.transpose_trace(), layouts.Buffer(2, 1024))
 
 
 def test_rows_that_are_no_power_of_two_are_tried():
@@ -178,7 +199,7 @@ def test_rows_that_are_no_power_of_two_are_tried():
         )
         for column in range(48)
     ]
-    found = ranking.suggest(Trace.from_accesses(accesses), layouts.Buffer(0, 6144))
+    found = ranking.search(Trace.from_accesses(accesses), layouts.Buffer(0, 6144)).suggestions
     assert any(s.change == layouts.Padding(192, 4) and s.excessive_after == 0 for s in found)
 
 
@@ -191,12 +212,12 @@ def test_divisors_come_in_ascending_order_once_each():
 def test_candidates_of_a_huge_buffer_come_from_its_divisors_alone():
     found = ranking.layout_candidates(layouts.Buffer(0, 1 << 40), 4)
     rows = {change.row_bytes for change in found if isinstance(change, layouts.Padding)}
-    assert rows == {1 << power for power in range(4, 41)}
+    assert rows == {1 << power for power in range(4, 40)}
 
 
 def test_search_reports_the_global_sectors_that_a_padding_adds_to_a_copy():
     # Rows of 144 bytes split the lane pairs of the 16-byte copy that fills the tile.
-    found = ranking.suggest(demos.matmul_tile_trace(), layouts.Buffer(0, 8192))
+    found = ranking.search(demos.matmul_tile_trace(), layouts.Buffer(0, 8192)).suggestions
     by_change = {item.change: item for item in found}
     best, padding = found[0], by_change[layouts.Padding(128, 16)]
     assert best.change == layouts.XorSwizzle(3, 4, 3)
@@ -205,6 +226,228 @@ def test_search_reports_the_global_sectors_that_a_padding_adds_to_a_copy():
 
 
 def test_search_ranks_equal_wavefronts_by_the_global_sectors_they_add():
-    found = ranking.suggest(demos.matmul_tile_trace(), layouts.Buffer(0, 8192))
+    found = ranking.search(demos.matmul_tile_trace(), layouts.Buffer(0, 8192)).suggestions
     keys = [(item.excessive_after, item.excessive_sectors_after) for item in found]
     assert keys == sorted(keys)
+
+
+def tile_walk(block_x, columns=32, element=4):
+    """Return a store and a load of tile[ty][tx + c] by a block of block_x by 32 // block_x lanes.
+
+    Each warp spans 32 // block_x rows of a tile of 32 rows of `columns` elements.
+    """
+    rows_per_warp = WARP_SIZE // block_x
+    accesses = []
+    for pc, kind in ((0x10, Kind.STORE), (0x20, Kind.LOAD)):
+        for warp in range(32 // rows_per_warp):
+            for first in range(0, columns, block_x):
+                lanes = tuple(
+                    element
+                    * ((warp * rows_per_warp + lane // block_x) * columns + first + lane % block_x)
+                    for lane in range(WARP_SIZE)
+                )
+                accesses.append(Access(pc, Space.SHARED, kind, element, lanes, 0, warp))
+    return Trace.from_accesses(accesses, {"arch": "sm_89"})
+
+
+@pytest.mark.parametrize(
+    ("block_x", "columns", "element", "fixes"),
+    [
+        (16, 32, 4, [layouts.XorSwizzle(1, 6, 1), layouts.Padding(128, 64)]),
+        (8, 32, 4, [layouts.XorSwizzle(2, 5, 2), layouts.Padding(128, 32)]),
+        (8, 16, 8, [layouts.XorSwizzle(1, 6, 1), layouts.Padding(128, 64)]),
+    ],
+)
+def test_search_finds_the_wide_pads_and_swizzles_of_warps_that_span_several_rows(
+    block_x, columns, element, fixes
+):
+    trace = tile_walk(block_x, columns, element)
+    found = {
+        item.change: item for item in ranking.search(trace, layouts.Buffer(0, 4096)).suggestions
+    }
+    for change in fixes:
+        assert found[change].excessive_after == 0
+
+
+def column_reads(row_bytes, rows):
+    """Return a store and a load of each column of a float tile, one lane per row."""
+    return Trace.from_accesses(
+        [
+            Access(
+                pc,
+                Space.SHARED,
+                kind,
+                4,
+                tuple(row_bytes * lane + 4 * column for lane in range(rows)),
+            )
+            for pc, kind in ((0x10, Kind.STORE), (0x20, Kind.LOAD))
+            for column in range(row_bytes // 4)
+        ],
+        {"arch": "sm_89"},
+    )
+
+
+def scatter_trace(seed=7):
+    """Return stores into a 4096-byte tile whose words follow random keys."""
+    keys = np.random.default_rng(seed).integers(0, 1024, (16, 8, WARP_SIZE))
+    return Trace.from_accesses(
+        [
+            Access(
+                0x150,
+                Space.SHARED,
+                Kind.STORE,
+                4,
+                tuple(4 * int(k) for k in keys[cta, warp]),
+                cta,
+                warp,
+            )
+            for cta in range(16)
+            for warp in range(8)
+        ],
+        {"arch": "sm_89"},
+    )
+
+
+def test_column_layout_of_a_tile_with_rows_of_96_bytes_removes_the_conflicts_without_bytes():
+    found = ranking.search(column_reads(96, 32), layouts.Buffer(0, 3072)).suggestions
+    best = found[0]
+    assert best.change == layouts.ColumnMajor(96, 4, 32)
+    assert (best.excessive_before, best.excessive_after, best.extra_bytes) == (336, 0, 0)
+    assert all(s.extra_bytes > 0 for s in found if isinstance(s.change, layouts.Padding))
+
+
+def test_column_layout_comes_before_an_equal_swizzle():
+    found = ranking.search(column_reads(96, 32), layouts.Buffer(0, 3072)).suggestions
+    zero = [s.change for s in found if s.excessive_after == 0 and s.extra_bytes == 0]
+    kinds = [type(change) for change in zero]
+    assert kinds == sorted(kinds, key=lambda kind: ranking.KIND_ORDER[kind])
+    assert layouts.XorSwizzle(3, 2, 5) in zero
+
+
+def test_search_ranks_paddings_of_equal_bytes_by_the_larger_row():
+    found = ranking.search(tile_walk(8), layouts.Buffer(0, 4096)).suggestions
+    pads = [s.change for s in found if s.excessive_after == 0 and s.extra_bytes == 1024]
+    assert pads == [layouts.Padding(128, 32), layouts.Padding(64, 16), layouts.Padding(32, 8)]
+
+
+def test_search_drops_a_padding_that_a_smaller_pad_of_its_row_matches():
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER).suggestions
+    pads = [
+        s.change.pad_bytes
+        for s in found
+        if s.change in {layouts.Padding(128, p) for p in range(4, 128, 4)}
+    ]
+    assert pads == [4]
+
+
+def test_candidates_pad_by_every_multiple_of_the_access_width_up_to_124_bytes():
+    found = ranking.layout_candidates(TILE_BUFFER, 8)
+    pads = {c.pad_bytes for c in found if isinstance(c, layouts.Padding) and c.row_bytes == 128}
+    assert pads == set(range(8, 125, 8))
+
+
+def test_candidates_reach_swizzle_base_7_and_shift_10_and_skip_swizzles_that_move_nothing():
+    found = [
+        c
+        for c in ranking.layout_candidates(layouts.Buffer(0, 1 << 16), 4)
+        if isinstance(c, layouts.XorSwizzle)
+    ]
+    assert max(c.base for c in found) == 7
+    assert max(c.shift for c in found) == 10
+    small = [
+        c for c in ranking.layout_candidates(TILE_BUFFER, 4) if isinstance(c, layouts.XorSwizzle)
+    ]
+    assert all(c.base + c.shift < 12 for c in small)
+
+
+def test_candidates_store_by_columns_of_every_element_from_the_access_width_to_16_bytes():
+    found = ranking.layout_candidates(TILE_BUFFER, 8)
+    columns = {(c.row_bytes, c.element_bytes) for c in found if isinstance(c, layouts.ColumnMajor)}
+    assert {element for _, element in columns} == {8, 16}
+    assert (128, 8) in columns
+    assert all(c.rows * c.row_bytes == 4096 for c in found if isinstance(c, layouts.ColumnMajor))
+
+
+def test_search_counts_the_changes_it_tried():
+    result = ranking.search(demos.matmul_tile_trace(), layouts.Buffer(0, 8192))
+    fits = 0
+    for change in ranking.layout_candidates(layouts.Buffer(0, 8192), 16):
+        try:
+            layouts.apply_layout_change(demos.matmul_tile_trace(), layouts.Buffer(0, 8192), change)
+        except ValueError:
+            continue
+        fits += 1
+    assert result.tried == fits
+
+
+def test_search_of_a_buffer_whose_instructions_all_follow_the_input_ranks_them():
+    result = ranking.search(scatter_trace(), TILE_BUFFER)
+    assert result.ranks_dependent
+    assert [item.pc for item in result.dependent] == [0x150]
+    assert result.dependent[0].excessive_before == result.suggestions[0].excessive_before
+    assert result.dependent[0].excessive_after == result.suggestions[0].excessive_after
+
+
+def test_search_gives_the_excess_of_an_instruction_that_follows_the_input_under_the_best_change():
+    transpose = demos.transpose_trace()
+    scatter = scatter_trace()
+    trace = Trace.from_accesses(
+        [transpose.access(row) for row in range(len(transpose))]
+        + [scatter.access(row) for row in range(len(scatter))]
+    )
+    result = ranking.search(trace, TILE_BUFFER)
+    best = result.suggestions[0].change
+    moved = layouts.apply_layout_change(scatter, TILE_BUFFER, best)
+    (after,) = counters.count_instructions(moved)
+    (before,) = counters.count_instructions(scatter)
+    assert not result.ranks_dependent
+    assert result.dependent == (
+        ranking.DependentInstruction(0x150, Kind.STORE, 4, before.excessive, after.excessive),
+    )
+
+
+def test_search_of_a_pc_keeps_the_grown_buffer_when_it_removes_as_much():
+    found = ranking.search_instruction(demos.matmul_tile_trace(), demos.PC_READ_TILE)
+    assert found.own is not None and found.grown is not None
+    assert found.own.removed == found.grown.removed
+    assert found.best is found.grown
+
+
+def test_search_of_a_pc_keeps_its_own_buffer_when_the_grown_one_removes_less():
+    # One loop clears the tile and 100 floats after it, 4,496 bytes in all.
+    cleared = [
+        Access(
+            0x60,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(
+                4 * (32 * step + lane) if 32 * step + lane < 1124 else None for lane in range(32)
+            ),
+        )
+        for step in range(36)
+    ]
+    transpose = demos.transpose_trace()
+    trace = Trace.from_accesses(
+        [*cleared, *(transpose.access(row) for row in range(len(transpose)))]
+    )
+    found = ranking.search_instruction(trace, demos.PC_LOAD_TILE)
+    assert found.best is found.own
+    assert found.best.buffer == TILE_BUFFER
+    assert found.grown is not None and found.grown.buffer == layouts.Buffer(0, 4496)
+
+
+@pytest.mark.parametrize(
+    ("trace", "buffer"),
+    [
+        (column_reads(96, 32), layouts.Buffer(0, 3072)),
+        (tile_walk(8), TILE_BUFFER),
+        (column_reads(160, 32), layouts.Buffer(0, 5120)),
+        (random_trace(5, (4, 8), "sm_89", rows=1000), TILE_BUFFER),
+    ],
+)
+def test_search_predicts_the_counts_of_the_rebuilt_trace_for_every_kind_of_change(trace, buffer):
+    expected = ranked_by_counting_every_row(trace, buffer)
+    kinds = {type(s.change) for s in expected}
+    assert kinds == {layouts.Padding, layouts.XorSwizzle, layouts.ColumnMajor}
+    assert ranking.search(trace, buffer).suggestions == expected

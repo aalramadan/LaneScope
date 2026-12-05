@@ -1,6 +1,7 @@
 import json
 import pathlib
 
+import numpy as np
 import pytest
 
 from lanescope import demos, trace_reports
@@ -129,7 +130,11 @@ def test_access_rejects_a_row_outside_the_trace():
 
 
 def test_change_params_round_trip_through_json():
-    for change in (layouts.Padding(128, 4), layouts.XorSwizzle(5, 2, 5)):
+    for change in (
+        layouts.Padding(128, 4),
+        layouts.XorSwizzle(5, 2, 5),
+        layouts.ColumnMajor(128, 4, 32),
+    ):
         params = json.loads(json.dumps(trace_reports.change_params(change)))
         assert trace_reports.change_from_params(params) == change
 
@@ -143,6 +148,7 @@ def test_change_params_round_trip_through_json():
         {"kind": "swizzle", "bits": 5, "base": 2, "shift": "5"},
         {"kind": "padding", "row_bytes": True, "pad_bytes": 4},
         {"kind": []},
+        {"kind": "columns", "row_bytes": 128, "element_bytes": 4},
     ],
 )
 def test_change_from_params_rejects_malformed_parameters(params):
@@ -179,3 +185,147 @@ def test_explain_of_a_bundled_recording_without_origins_gives_none():
     path = pathlib.Path(trace_reports.__file__).parent / "recordings" / "llama_cpp_indexer.npz"
     records = trace_reports.explain(Trace.load(path))["instructions"]
     assert records and all(record["origin"] is None for record in records)
+
+
+def transpose_accesses(tile_start, ctas):
+    """Return the tile store and the column load of a 32 by 32 float transpose at a byte offset."""
+    found = []
+    for cta in range(ctas):
+        for warp in range(8):
+            for row in range(warp, 32, 8):
+                for pc, kind, words in (
+                    (demos.PC_STORE_TILE, Kind.STORE, [row * 32 + lane for lane in range(32)]),
+                    (demos.PC_LOAD_TILE, Kind.LOAD, [lane * 32 + row for lane in range(32)]),
+                ):
+                    lanes = tuple(tile_start + 4 * word for word in words)
+                    found.append(Access(pc, Space.SHARED, kind, 4, lanes, cta, warp))
+    return found
+
+
+def carved_transpose():
+    """Return a transpose whose tile starts at byte 132 of dynamic memory, after 33 floats."""
+    counts = []
+    for cta in range(4):
+        first = tuple(4 * lane for lane in range(WARP_SIZE))
+        last = tuple(128 if lane == 0 else None for lane in range(WARP_SIZE))
+        counts += [Access(0x40, Space.SHARED, Kind.STORE, 4, lanes, cta) for lanes in (first, last)]
+    return Trace.from_accesses([*counts, *transpose_accesses(132, 4)], {"arch": "sm_89"})
+
+
+def transpose_with_init_loop():
+    """Return a transpose whose tile and a 100-float array after it one loop clears together."""
+    cleared = [
+        Access(
+            0x60,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(
+                4 * (32 * step + lane) if 32 * step + lane < 1124 else None for lane in range(32)
+            ),
+        )
+        for step in range(36)
+    ]
+    lanes = tuple(4096 + 4 * lane for lane in range(WARP_SIZE))
+    neighbor = Access(0x140, Space.SHARED, Kind.LOAD, 4, lanes)
+    return Trace.from_accesses([*cleared, *transpose_accesses(0, 4), neighbor], {"arch": "sm_89"})
+
+
+def transpose_with_random_scatter():
+    """Return a transpose and a store into the same tile whose conflicts follow random keys."""
+    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
+    scatter = [
+        Access(
+            0x150,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(4 * int(k) for k in keys[cta, warp]),
+            cta,
+            warp,
+        )
+        for cta in range(16)
+        for warp in range(8)
+    ]
+    return Trace.from_accesses([*transpose_accesses(0, 16), *scatter], {"arch": "sm_89"})
+
+
+def test_suggest_keeps_a_tile_carved_at_a_four_byte_offset_apart_from_the_array_before_it():
+    data = trace_reports.suggest(carved_transpose())
+    best = data["changes"][0]
+    assert data["buffer"] == {"start": 132, "size": 4096}
+    assert (best["excessive_before"], best["excessive_after"]) == (3968, 0)
+
+
+def test_suggest_keeps_the_tile_apart_from_an_array_that_one_init_loop_clears_with_it():
+    data = trace_reports.suggest(transpose_with_init_loop())
+    assert data["buffer"] == {"start": 0, "size": 4096}
+    assert data["changes"][0]["excessive_after"] == 0
+    assert [(item["start"], item["size"]) for item in data["passed_over"]] == [(0, 4496)]
+
+
+def test_suggest_of_an_inferred_buffer_warns_about_any_instruction_that_follows_the_input():
+    trace = transpose_with_random_scatter()
+    inferred = trace_reports.suggest(trace)
+    given = trace_reports.suggest(trace, layouts.Buffer(0, 4096))
+    assert inferred["buffer"] == {"start": 0, "size": 4096}
+    assert inferred["data_dependent"] and given["data_dependent"]
+    assert [item["pc"] for item in inferred["dependent_instructions"]] == ["0x150"]
+
+
+def test_suggest_ranks_the_changes_on_the_instructions_with_fixed_lane_patterns():
+    data = trace_reports.suggest(transpose_with_random_scatter())
+    assert data["changes"][0]["params"] == {"kind": "swizzle", "bits": 5, "base": 2, "shift": 5}
+    assert data["changes"][0]["excessive_after"] == 0
+    (scatter,) = data["dependent_instructions"]
+    assert scatter["excessive_before"] > 0
+    assert scatter["excessive_after"] > 0
+
+
+@pytest.mark.parametrize(
+    ("buffer", "split"),
+    [(layouts.Buffer(4, 4096), ["0xb0", "0x120"]), (layouts.Buffer(0, 2048), ["0x120"])],
+)
+def test_whatif_and_suggest_name_the_instructions_whose_lanes_a_buffer_splits(buffer, split):
+    whatif = trace_reports.whatif(TRANSPOSE, buffer, layouts.Padding(128, 4))
+    assert whatif["split_pcs"] == split
+    assert trace_reports.suggest(TRANSPOSE, buffer)["split_pcs"] == split
+
+
+def test_whatif_of_a_whole_tile_splits_no_instruction():
+    data = trace_reports.whatif(TRANSPOSE, layouts.Buffer(0, 4096), layouts.Padding(128, 4))
+    assert data["split_pcs"] == []
+
+
+def test_suggest_says_how_many_changes_it_tried_when_none_helps():
+    lanes = tuple(4 * lane for lane in range(WARP_SIZE))
+    trace = Trace.from_accesses([Access(0x10, Space.SHARED, Kind.LOAD, 4, lanes)])
+    data = trace_reports.suggest(trace)
+    assert (data["found"], data["changes"]) == (0, [])
+    assert data["tried"] > 0
+    assert data["note"] == (
+        f"none of the {data['tried']} paddings, swizzles, and column layouts tried lowers the "
+        "excess wavefronts of this buffer"
+    )
+
+
+def test_suggest_gives_the_code_of_each_change_for_the_width_most_accesses_use():
+    data = trace_reports.suggest(TRANSPOSE, limit=1)
+    labels = [form["label"] for form in data["changes"][0]["forms"]]
+    assert data["element_bytes"] == 4
+    assert "Index i of 4-byte elements" in labels
+
+
+def test_suggest_gives_the_code_for_a_chosen_element_size():
+    data = trace_reports.suggest(demos.matmul_tile_trace(), limit=1, element_bytes=2)
+    codes = {form["label"]: form["code"] for form in data["changes"][0]["forms"]}
+    assert data["element_bytes"] == 2
+    assert codes["CuTe"] == "Swizzle<3, 3, 3>"
+
+
+def test_suggest_names_the_instruction_and_the_line_of_an_inferred_buffer():
+    data = trace_reports.suggest(TRANSPOSE)
+    line = TRANSPOSE.source_line(demos.PC_LOAD_TILE)
+    assert line is not None
+    assert data["inferred"] == {"pc": "0x120", "grown": False, "line": 10, "source": line[1]}
+    assert trace_reports.suggest(TRANSPOSE, layouts.Buffer(0, 4096))["inferred"] is None

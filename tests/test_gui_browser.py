@@ -443,7 +443,11 @@ def test_grid_titles_stay_on_one_line_beside_a_long_count(browser, url):
     page.close()
 
 
-def test_a_ranked_padding_names_the_global_sectors_it_adds_to_a_copy(browser, tmp_path, serve):
+def test_a_ranked_padding_names_the_global_sectors_it_adds_to_a_copy(
+    browser, tmp_path, serve, monkeypatch
+):
+    # Eight swizzles of no extra bytes rank above the padding.
+    monkeypatch.setattr(gui, "SUGGESTIONS", 16)
     demos.matmul_tile_trace().save(tmp_path / "matmul_tile.npz")
     with serve([tmp_path]) as server:
         context = browser.new_context(viewport={"width": 1600, "height": 1000})

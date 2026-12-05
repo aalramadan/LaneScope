@@ -1,9 +1,10 @@
 import re
 
+import numpy as np
 import pytest
 
 from lanescope.fixes import codegen
-from lanescope.fixes.layouts import Buffer, Padding, XorSwizzle
+from lanescope.fixes.layouts import Buffer, ColumnMajor, Padding, XorSwizzle
 
 TILE = Buffer(0, 4096)
 
@@ -60,3 +61,35 @@ def test_forms_reject_an_unknown_element_size_and_a_change_that_does_not_fit():
         codegen.layout_change_code(TILE, Padding(128, 4), 3)
     with pytest.raises(ValueError, match="no whole number"):
         codegen.layout_change_code(TILE, Padding(100, 4), 4)
+
+
+def evaluate(code, name, value):
+    """Evaluate a C++ index expression on unsigned integers in Python."""
+    return eval(code.replace(" / ", " // "), {}, {name: value})
+
+
+@pytest.mark.parametrize(("row_bytes", "element", "rows"), [(96, 4, 6), (24, 8, 5), (48, 16, 3)])
+def test_column_index_expression_gives_the_move_of_every_element(row_bytes, element, rows):
+    change = ColumnMajor(row_bytes, element, rows)
+    buffer = Buffer(0, row_bytes * rows)
+    codes = _codes(codegen.layout_change_code(buffer, change, element))
+    index = codes[f"Index i of {element}-byte elements"]
+    offsets = np.arange(buffer.size, dtype=np.uint64)
+    moved = change.move(offsets).tolist()
+    for i in range(buffer.size // element):
+        assert evaluate(index, "i", i) * element == moved[i * element]
+    byte = codes["Byte offset o inside the buffer"]
+    assert [evaluate(byte, "o", o) for o in range(buffer.size)] == moved
+
+
+def test_column_declaration_swaps_the_sizes_and_the_indices():
+    codes = _codes(codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 4))
+    assert codes["Index i of 4-byte elements"] == "i % 24 * 32 + i / 24"
+    declaration = codes["Declaration"].splitlines()
+    assert declaration[1] == "__shared__ T tile[24][32];"
+    assert declaration[2] == "tile[c][r]  // in place of tile[r][c]"
+
+
+def test_column_layout_of_other_elements_keeps_only_the_byte_form():
+    found = codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 2)
+    assert [form["label"] for form in found] == ["Byte offset o inside the buffer"]

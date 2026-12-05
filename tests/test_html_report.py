@@ -140,12 +140,17 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
 
 
 def test_a_conflict_that_follows_the_input_values_says_that_fixes_may_help_less():
-    page = html_report.render_trace_report(demos.histogram_trace())
+    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
+    scatter = [
+        Access(0x150, Space.SHARED, Kind.STORE, 4, tuple(4 * int(k) for k in keys[cta, w]), cta, w)
+        for cta in range(16)
+        for w in range(8)
+    ]
+    page = html_report.render_trace_report(Trace.from_accesses(scatter, {"arch": "sm_89"}))
     assert "may help less on other inputs" in page
 
 
-def test_a_conflict_that_follows_the_input_values_without_a_fix_says_why(monkeypatch):
-    monkeypatch.setattr(html_report.trace_reports.ranking, "suggest", lambda trace, buffer: [])
+def test_a_conflict_that_follows_the_input_values_without_a_fix_says_why():
     page = html_report.render_trace_report(demos.histogram_trace())
     assert "No layout of the buffer removes them." in page
 

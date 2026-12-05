@@ -1,4 +1,4 @@
-from lanescope.fixes.layouts import Buffer, Change, Padding, XorSwizzle
+from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
 
 # Example types of each element size, named in the comments of the code.
 ELEMENT_TYPES = {1: "unsigned char", 2: "__half", 4: "float", 8: "double", 16: "float4"}
@@ -11,6 +11,8 @@ def layout_change_code(buffer: Buffer, change: Change, element_bytes: int) -> li
     change.check(buffer)
     if isinstance(change, Padding):
         return _padding_forms(buffer, change, element_bytes)
+    if isinstance(change, ColumnMajor):
+        return _column_forms(change, element_bytes)
     return _swizzle_forms(buffer, change, element_bytes)
 
 
@@ -29,6 +31,30 @@ def _padding_forms(buffer: Buffer, change: Padding, element_bytes: int) -> list[
             "Declaration",
             f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
             f"__shared__ T tile[{rows}][{columns} + {extra}];",
+        )
+    )
+    return found
+
+
+def _column_forms(change: ColumnMajor, element_bytes: int) -> list[dict]:
+    row, size, rows = change.row_bytes, change.element_bytes, change.rows
+    found = [
+        _form(
+            "Byte offset o inside the buffer",
+            f"o % {size} + (o % {row}) / {size} * {rows * size} + o / {row} * {size}",
+        )
+    ]
+    if element_bytes != size:
+        return found
+    columns = row // size
+    index = f"i % {columns} * {rows} + i / {columns}"
+    found.append(_form(f"Index i of {size}-byte elements", index))
+    found.append(
+        _form(
+            "Declaration",
+            f"// T is a {size}-byte type, such as {ELEMENT_TYPES[size]}.\n"
+            f"__shared__ T tile[{columns}][{rows}];\n"
+            "tile[c][r]  // in place of tile[r][c]",
         )
     )
     return found

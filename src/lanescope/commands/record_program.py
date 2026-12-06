@@ -2,7 +2,7 @@ import argparse
 import pathlib
 import sys
 
-from lanescope import kernel_times
+from lanescope import kernel_names, kernel_times
 from lanescope.commands import argument_types
 from lanescope.cuda.driver import Driver
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
@@ -39,6 +39,12 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         default=1 << 18,
         help="records kept per launch, up to 2^26",
     )
+    run.add_argument(
+        "--launches",
+        type=argument_types.positive_count,
+        metavar="N",
+        help="record only the first N launches of each kernel",
+    )
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- program and its arguments")
     run.set_defaults(run=_record)
 
@@ -59,11 +65,24 @@ def _record(args: argparse.Namespace) -> int:
     if not command:
         raise ValueError("give the program to record after --")
     built = build_recorder(args.out / "build", args.arch or _local_arch(), cache=cache_folder())
-    kernel_times.write_stored_command(args.out, command)
+    settings = {
+        "kernel": args.kernel,
+        "ctas": list(args.ctas),
+        "capacity": args.capacity,
+        "launches": args.launches or 0,
+    }
+    kernel_times.write_stored_command(args.out, command, settings=settings)
     status = capture.record_command(
-        command, built, args.out, capacity=args.capacity, ctas=args.ctas, kernel=args.kernel
+        command,
+        built,
+        args.out,
+        capacity=args.capacity,
+        ctas=args.ctas,
+        kernel=args.kernel,
+        launches=args.launches or 0,
     )
     launches = capture.launch_files(args.out)
+    manifest = capture.recording_manifest(args.out)
     if status:
         # subprocess reports a program that a signal kills by the negative signal number.
         ending = f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
@@ -72,17 +91,45 @@ def _record(args: argparse.Namespace) -> int:
         found = (
             f"lanescope import {args.out} turns the launch files it left into traces"
             if launches
-            else "It launched no kernel that the recorder saw"
+            else _no_launch_reason(manifest, args.kernel)
         )
         raise ValueError(f"the program {ending}. {found}")
     if not launches:
         raise ValueError(
-            f"{args.out} holds no launch files. "
-            "The program launched no kernel that the recorder saw"
+            f"{args.out} holds no launch files. {_no_launch_reason(manifest, args.kernel)}"
         )
     paths, disassembled = _import_traces(args.out)
-    _report_traces(args.out, paths, disassembled, args.capacity)
+    left_out = int(manifest.get("beyond_limit", 0)) if manifest else 0
+    _report_traces(args.out, paths, disassembled, args.capacity, (left_out, args.launches or 0))
+    unended = sum(not process["ended"] for process in manifest["processes"]) if manifest else 0
+    if unended:
+        print(
+            f"lanescope: {unended} process{'' if unended == 1 else 'es'} of the program ended "
+            "through _exit or a signal, without the exit handler of the recorder. Their launches "
+            "after their last synchronization have no launch files.",
+            file=sys.stderr,
+        )
     return 0
+
+
+def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
+    """Return why a recording holds no launch files, from the manifest of its processes."""
+    if not manifest or not manifest.get("seen"):
+        return "The program launched no kernel that the recorder saw"
+    if manifest.get("filtered") == manifest["seen"]:
+        names = kernel_names.readable(manifest.get("kernels", []))
+        listed = ", ".join(kernel_names.short_name(names[name]) for name in manifest["kernels"][:5])
+        return (
+            f"No kernel name holds {kernel!r}. The program made {manifest['seen']:,} launches "
+            f"of kernels such as {listed}"
+        )
+    if manifest.get("outside_ctas") == manifest["seen"] - manifest.get("filtered", 0):
+        first = (manifest.get("ctas") or [0])[0]
+        return (
+            f"Every launch has fewer CTAs than the first one of --ctas, {first}. "
+            "Record again with a smaller first CTA, such as --ctas 0:64"
+        )
+    return "The recorder gave no launch a buffer, for the reasons in its messages above"
 
 
 def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool]:
@@ -101,14 +148,26 @@ def _import_launch_files(args: argparse.Namespace) -> int:
 
 
 def _report_traces(
-    folder: pathlib.Path, paths: list[pathlib.Path], disassembled: bool, capacity: int = 0
+    folder: pathlib.Path,
+    paths: list[pathlib.Path],
+    disassembled: bool,
+    capacity: int = 0,
+    left_out: tuple[int, int] = (0, 0),
 ) -> None:
-    """Print the traces of a recording, what limits their counts, and the next command."""
+    """Print the traces of a recording, what limits their counts, and the next command.
+
+    `left_out` holds the launches that --launches left without a trace and its value.
+    """
     if len(paths) <= LISTED_TRACES:
         for path in paths:
             print(f"wrote {path}")
     else:
         print(f"wrote {len(paths)} traces to {folder}")
+    if left_out[0]:
+        print(
+            f"left out {left_out[0]:,} later launches, since --launches {left_out[1]} records "
+            f"the first {left_out[1]} of each kernel"
+        )
     metadata = [read_metadata(path) for path in paths]
     launches = f"{len(paths)} launches" if len(paths) != 1 else "1 launch"
     without = sum(not item.get("lines") for item in metadata)
@@ -121,15 +180,18 @@ def _report_traces(
         )
     lost = [int(item.get("dropped", 0)) for item in metadata if item.get("dropped")]
     if lost:
-        larger = (
-            f", such as --capacity {min(2 * capacity, argument_types.MAX_CAPACITY)}"
-            if capacity
-            else ""
+        # A launch needs one record for every access it made, kept or left out.
+        needed = max(int(item.get("records", 0)) + int(item.get("dropped", 0)) for item in metadata)
+        largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
+        advice = (
+            f"Record again with --capacity {min(needed, largest)}, or with fewer CTAs, such as "
+            "--ctas 0:8."
+            if capacity and capacity < largest
+            else "Record again with fewer CTAs, such as --ctas 0:8, or with --kernel."
         )
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
-            f"{sum(lost):,} accesses, therefore their counts are low. Record again with a larger "
-            f"--capacity{larger}, or with fewer CTAs, such as --ctas 0:8.",
+            f"{sum(lost):,} accesses, therefore their counts are low. {advice}",
             file=sys.stderr,
         )
     timing = (

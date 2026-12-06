@@ -278,6 +278,189 @@ def test_pcs_outside_the_kernel_stay_absolute(tmp_path):
     assert int(trace.pc[0]) == BASE_PC + 0x400
 
 
+def write_process(out_dir, pid, started, launches, **counts):
+    """Write the folder of one recorded process with one-record launches of the given kernels."""
+    folder = out_dir / f"process-{pid}"
+    folder.mkdir(parents=True)
+    for index, kernel in enumerate(launches):
+        write_launch(folder, index, [row(0x10, [4 * lane for lane in range(WARP_SIZE)])],
+                     kernel=kernel, module=0, pid=pid)  # fmt: skip
+    (folder / "module-0.cubin").write_bytes(f"cubin of {pid}".encode())
+    manifest = {"pid": pid, "started": started, "ended": True, "kernel": "", "ctas": [0, 64]}
+    (folder / "process.json").write_text(json.dumps(manifest | counts))
+    return folder
+
+
+def test_import_of_many_small_launches_in_processes_keeps_their_order_rows_and_warnings(tmp_path):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    count = capture.PROCESS_LAUNCHES * 2 + 1
+    for index in range(count):
+        write_launch(tmp_path, index, [row(0x10 * (index % 7 + 1), lanes)] * (index % 5 + 1))
+    (tmp_path / "launch-3.bin").write_bytes(b"short")
+    with pytest.warns(UserWarning, match="launch-3"):
+        paths = capture.import_recording(tmp_path)
+    assert [path.name for path in paths] == [
+        f"trace-{index}.npz" for index in range(count) if index != 3
+    ]
+    for path in paths:
+        index = int(path.stem.split("-")[1])
+        trace = Trace.load(path)
+        assert len(trace) == index % 5 + 1
+        assert set(trace.pc.tolist()) == {0x10 * (index % 7 + 1)}
+
+
+def test_import_numbers_the_launches_of_all_processes_in_the_order_they_started(tmp_path):
+    write_process(tmp_path, 900, started=20, launches=["child_a", "child_b"])
+    write_process(tmp_path, 1200, started=10, launches=["parent"])
+    paths = capture.import_recording(tmp_path)
+    assert [path.name for path in paths] == ["trace-0.npz", "trace-1.npz", "trace-2.npz"]
+    traces = [Trace.load(path) for path in paths]
+    assert [trace.metadata["kernel"] for trace in traces] == ["parent", "child_a", "child_b"]
+    assert [trace.metadata["pid"] for trace in traces] == [1200, 900, 900]
+
+
+def test_import_pairs_each_launch_with_the_module_of_its_own_process(tmp_path, monkeypatch):
+    write_process(tmp_path, 1, started=1, launches=["a"])
+    write_process(tmp_path, 2, started=2, launches=["b"])
+    listed = {}
+
+    def listing(disassemblers, cubin, kernels=()):
+        listed[cubin.read_text()] = set(kernels)
+        return "".join(f".text.{name}:\n        /*0010*/ LDS R0, [R1] ;\n" for name in kernels)
+
+    monkeypatch.setattr(capture.line_info, "module_listing", listing)
+    paths = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    assert listed == {"cubin of 1": {"a"}, "cubin of 2": {"b"}}
+    assert all(Trace.load(path).metadata["listing"] for path in paths)
+
+
+def test_a_trace_says_when_the_listing_of_its_kernel_was_not_read(tmp_path):
+    write_process(tmp_path, 1, started=1, launches=["a"])
+    (path,) = capture.import_recording(tmp_path)
+    assert Trace.load(path).metadata["listing"] is False
+
+
+def test_import_merges_the_manifests_of_the_processes_into_one(tmp_path):
+    unfinished = {"kernel": "scan", "exited": 5, "threads": 9, "cause": "exit"}
+    write_process(tmp_path, 1, started=1, launches=["a"], seen=4, saved=1, filtered=3,
+                  kernels=["a", "b"])  # fmt: skip
+    write_process(tmp_path, 2, started=2, launches=[], seen=2, memory_limit=1,
+                  unfinished=[unfinished], kernels=["c"])  # fmt: skip
+    capture.import_recording(tmp_path)
+    manifest = json.loads((tmp_path / "recording.json").read_text())
+    assert (manifest["seen"], manifest["saved"], manifest["filtered"]) == (6, 1, 3)
+    assert manifest["memory_limit"] == 1
+    assert manifest["unfinished"] == [unfinished]
+    assert manifest["kernels"] == ["a", "b", "c"]
+    assert manifest["processes"] == [{"pid": 1, "ended": True}, {"pid": 2, "ended": True}]
+    assert manifest["ctas"] == [0, 64]
+
+
+def test_a_recording_without_process_folders_has_no_manifest(tmp_path):
+    write_launch(tmp_path, 0, [row(0x10, [4 * lane for lane in range(WARP_SIZE)])])
+    assert capture.recording_manifest(tmp_path) is None
+    capture.import_recording(tmp_path)
+    assert not (tmp_path / "recording.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["cut description", "missing records", "cut records"])
+def test_one_damaged_launch_file_leaves_the_others_to_the_import(tmp_path, damage):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    write_launch(tmp_path, 0, [row(0x10, lanes)])
+    bad = write_launch(tmp_path, 1, [row(0x10, lanes)])
+    if damage == "cut description":
+        bad.write_text(bad.read_text()[:20])
+    elif damage == "missing records":
+        bad.with_suffix(".bin").unlink()
+    else:
+        bad.with_suffix(".bin").write_bytes(b"x" * 100)
+    with pytest.warns(UserWarning, match="launch-1.*leaves this launch out"):
+        paths = capture.import_recording(tmp_path)
+    assert [path.name for path in paths] == ["trace-0.npz"]
+
+
+def test_import_warns_about_records_files_shorter_than_their_description(tmp_path):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    write_launch(tmp_path, 0, [row(0x10, lanes)] * 2, records=4)
+    with pytest.warns(UserWarning, match="holds 2 of the 4 records"):
+        (path,) = capture.import_recording(tmp_path)
+    assert len(Trace.load(path)) == 2
+
+
+def test_records_inside_the_kernel_keep_their_lines_when_another_lies_outside(
+    tmp_path, monkeypatch
+):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    rows = [row(0x40, lanes), row(0x400, lanes)]
+    write_launch(tmp_path, 0, rows, module=0, function_size=0x100)
+    (tmp_path / "module-0.cubin").write_bytes(b"cubin")
+    listing = (
+        '.text.k:\n\t//## File "/src/k.cu", line 7\n        /*0040*/ LDSM.16.M88.4 R0, [R1] ;\n'
+    )
+    monkeypatch.setattr(capture.line_info, "module_listing", lambda *_: listing)
+    (path,) = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    trace = Trace.load(path)
+    assert trace.pc.tolist() == [0x40, BASE_PC + 0x400]
+    assert trace.metadata["pc_base"] == BASE_PC
+    assert trace.metadata["lines"] == {"0x40": 7}
+    assert trace.metadata["opcodes"] == {"0x40": "LDSM.16.M88.4"}
+
+
+def test_the_trace_keeps_the_facts_of_its_launch_under_their_names(tmp_path):
+    facts = {
+        "pid": 7,
+        "cluster": [2, 1, 1],
+        "static_shared_bytes": 16384,
+        "max_dynamic_shared_bytes": 32768,
+        "registers": 18,
+        "exited": 256,
+        "threads": 256,
+        "device": {"shared_bytes_per_sm": 102400, "sm_count": 36},
+    }
+    info = write_launch(tmp_path, 0, [row(0x10, [4 * lane for lane in range(WARP_SIZE)])], **facts)
+    trace = capture.to_trace(*capture.load_launch(info))
+    assert {key: trace.metadata[key] for key in facts} == facts
+    path = tmp_path / "t.npz"
+    trace.save(path)
+    assert Trace.load(path).metadata["device"] == facts["device"]
+
+
+def test_a_trace_of_an_older_launch_file_has_no_launch_facts(tmp_path):
+    info = write_launch(tmp_path, 0, [row(0x10, [4 * lane for lane in range(WARP_SIZE)])])
+    trace = capture.to_trace(*capture.load_launch(info))
+    assert not set(capture.LAUNCH_FACTS) & set(trace.metadata)
+
+
+def test_record_refuses_a_capacity_whose_buffer_the_host_cannot_pin(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "largest_capacity", lambda: 1000)
+    build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
+    with pytest.raises(ValueError, match="--capacity 1001 needs .* GB of pinned memory"):
+        capture.record_command([sys.executable, "-c", ""], build, tmp_path / "out", capacity=1001)
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_largest_capacity_takes_at_most_half_the_memory_of_the_host():
+    host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    largest = capture.largest_capacity()
+    assert capture.BUFFER_BYTES + largest * capture.RECORD_DTYPE.itemsize <= host // 2
+    assert capture.BUFFER_BYTES + (largest + 1) * capture.RECORD_DTYPE.itemsize > host // 2
+
+
+def test_record_removes_the_process_folders_of_an_earlier_recording(tmp_path):
+    write_process(tmp_path, 5, started=1, launches=["old"])
+    (tmp_path / "recording.json").write_text("{}")
+    build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
+    assert capture.record_command([sys.executable, "-c", ""], build, tmp_path) == 0
+    assert sorted(path.name for path in tmp_path.iterdir()) == []
+
+
+def test_environment_passes_the_launch_limit_only_when_set(tmp_path):
+    build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
+    assert "LANESCOPE_LAUNCHES" not in capture.environment(build, tmp_path, base={})
+    env = capture.environment(build, tmp_path, launches=3, base={})
+    assert env["LANESCOPE_LAUNCHES"] == "3"
+
+
 def _has_gpu() -> bool:
     try:
         Driver().close()
@@ -293,10 +476,10 @@ needs_gpu = pytest.mark.skipif(
 )
 
 
-def record_script(tmp_path, text, **settings):
+def record_script(tmp_path, text, arch=None, **settings):
     """Run a launch script under a new recorder and return its traces and their folder."""
     driver = Driver()
-    arch = driver.arch()
+    arch = arch or driver.arch()
     driver.close()
     build = build_recorder(tmp_path / "build", arch, TOOLS)
     script = tmp_path / "launch.py"
@@ -411,8 +594,11 @@ driver.close()
 def test_recorder_leaves_a_module_without_the_named_kernel_unpatched(tmp_path):
     traces, out_dir = record_script(tmp_path, TWO_MODULES_LAUNCH, kernel="recorded")
     assert [trace.metadata["kernel"] for trace in traces] == ["recorded_tile"]
-    module = json.loads((out_dir / "launch-0.json").read_text())["module"]
-    assert [path.name for path in out_dir.glob("module-*.cubin")] == [f"module-{module}.cubin"]
+    (launch,) = capture.launch_files(out_dir)
+    module = json.loads(launch.read_text())["module"]
+    assert [path.name for path in launch.parent.glob("module-*.cubin")] == [
+        f"module-{module}.cubin"
+    ]
 
 
 ZERO_FILL_LAUNCH = r'''
@@ -479,9 +665,12 @@ driver.close()
 
 
 @needs_gpu
-def test_recorder_records_only_the_ctas_of_its_window(tmp_path):
-    (trace,), _ = record_script(tmp_path, EIGHT_CTAS_LAUNCH, ctas=(2, 3))
-    assert sorted(trace.cta.tolist()) == [2, 3, 4]
+@pytest.mark.parametrize(
+    ("ctas", "recorded"), [((2, 3), [2, 3, 4]), ((0, 1 << 32), list(range(8)))]
+)
+def test_recorder_records_only_the_ctas_of_its_window(tmp_path, ctas, recorded):
+    (trace,), _ = record_script(tmp_path, EIGHT_CTAS_LAUNCH, ctas=ctas)
+    assert sorted(trace.cta.tolist()) == recorded
 
 
 QUEUED_LAUNCHES = r'''
@@ -645,6 +834,409 @@ def test_recorder_keeps_the_lanes_of_two_diverged_loads_in_records_of_their_own(
     assert set(loads) == {0x55555555, 0xAAAAAAAA}
 
 
+# Each warp of count_tile makes iters + 2 records: one shared store, iters shared loads, and
+# one global store. A launch of one CTA of 64 threads therefore makes 2 * (iters + 2).
+COUNT_PRELUDE = r'''
+import ctypes
+import os
+import subprocess
+import sys
+import threading
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver, _pointers
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = """
+extern "C" __global__ void count_tile(float* out, int iters) {
+    __shared__ float tile[64];
+    volatile float* v = tile;
+    const int t = threadIdx.x;
+    v[t] = t;
+    __syncthreads();
+    float acc = 0;
+    for (int i = 0; i < iters; ++i) acc += v[(t + i) & 63];
+    out[blockIdx.x * blockDim.x + t] = acc;
+}
+"""
+
+
+def count_kernel(driver, name="count_tile"):
+    options = [f"--gpu-architecture={driver.arch()}", "-lineinfo"]
+    source = SOURCE.replace("count_tile", name)
+    program = nvrtc.compile_cuda(source, f"{name}.cu", options, find_toolchain().nvrtc)
+    return driver.function(driver.load(program.cubin), name)
+
+
+def launch(driver, kernel, out, iters, stream=None):
+    values = [ctypes.c_uint64(out), ctypes.c_int32(iters)]
+    arguments = _pointers(values)
+    driver._call_driver_function(
+        "cuLaunchKernel", kernel, 1, 1, 1, 64, 1, 1, 0, stream, arguments, None
+    )
+'''
+
+
+def count_records(iters):
+    return 2 * (iters + 2)
+
+
+def record_counts(traces):
+    return [len(trace) for trace in traces]
+
+
+def recording_manifest(out_dir):
+    return json.loads((out_dir / "recording.json").read_text())
+
+
+# The copy waits for the second launch, and _exit then skips every exit handler.
+LAUNCH_BEFORE_A_COPY = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+launch(driver, kernel, out, 5)
+driver._call_driver_function("cuCtxSynchronize")
+launch(driver, kernel, out, 20)
+driver.download(out, 4 * 64)
+os._exit(0)
+"""
+)
+
+
+@needs_gpu
+def test_recorder_saves_the_last_launch_before_a_blocking_copy(tmp_path):
+    traces, _ = record_script(tmp_path, LAUNCH_BEFORE_A_COPY)
+    assert record_counts(traces) == [count_records(5), count_records(20)]
+
+
+LAUNCH_BEFORE_THE_END = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+launch(driver, kernel, out, 2000)
+"""
+)
+
+
+@needs_gpu
+def test_recorder_saves_the_last_launch_of_a_program_that_ends_without_a_synchronization(
+    tmp_path,
+):
+    traces, out_dir = record_script(tmp_path, LAUNCH_BEFORE_THE_END)
+    assert record_counts(traces) == [count_records(2000)]
+    assert traces[0].metadata["exited"] == traces[0].metadata["threads"] == 64
+    assert recording_manifest(out_dir)["unfinished"] == []
+
+
+# Each thread calls the driver directly, which leaves the others the most room to launch
+# between the start of a launch and its submission.
+FOUR_THREADS_LAUNCH = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64 * 4)
+
+
+start = threading.Barrier(4)
+
+
+def run(thread):
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    stream = ctypes.c_void_p()
+    driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 1)
+    values = [ctypes.c_uint64(out + 4 * 64 * thread), ctypes.c_int32(5 + 10 * thread)]
+    arguments = _pointers(values)
+    start.wait()
+    for _ in range(100):
+        driver._lib.cuLaunchKernel(kernel, 1, 1, 1, 64, 1, 1, 0, stream, arguments, None)
+    driver._call_driver_function("cuStreamSynchronize", stream)
+    driver._call_driver_function("cuStreamDestroy_v2", stream)
+
+
+threads = [threading.Thread(target=run, args=(thread,)) for thread in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_gives_each_of_the_concurrent_launches_of_four_threads_its_own_buffer(tmp_path):
+    traces, _ = record_script(tmp_path, FOUR_THREADS_LAUNCH)
+    expected = [count_records(5 + 10 * thread) for thread in range(4) for _ in range(100)]
+    assert sorted(record_counts(traces)) == sorted(expected)
+
+
+# A graph of one kernel and a graph of two, each replayed, then a launch outside the graphs.
+GRAPH_LAUNCH = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+stream = ctypes.c_void_p()
+driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 1)
+
+
+def capture(iterations):
+    driver._call_driver_function("cuStreamBeginCapture_v2", stream, 0)
+    for iters in iterations:
+        launch(driver, kernel, out, iters, stream)
+    graph, instance = ctypes.c_void_p(), ctypes.c_void_p()
+    driver._call_driver_function("cuStreamEndCapture", stream, ctypes.byref(graph))
+    driver._call_driver_function("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
+    return instance
+
+
+one, two = capture([10]), capture([10, 15])
+for instance in (one, one, one, two, two):
+    driver._call_driver_function("cuGraphLaunch", instance, stream)
+launch(driver, kernel, out, 3, stream)
+driver._call_driver_function("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_records_the_replays_of_a_one_kernel_graph_and_counts_the_others(tmp_path):
+    traces, out_dir = record_script(tmp_path, GRAPH_LAUNCH)
+    assert record_counts(traces) == [count_records(10)] * 3 + [count_records(3)]
+    assert recording_manifest(out_dir)["graph_not_recorded"] == 4
+
+
+CHILD_PROCESS_LAUNCH = (
+    COUNT_PRELUDE
+    + r"""
+if sys.argv[1:] == ["child"]:
+    driver = Driver()
+    kernel = count_kernel(driver, "child_tile")
+    out = driver.alloc(4 * 64)
+    for iters in (3, 4):
+        launch(driver, kernel, out, iters)
+    driver._call_driver_function("cuCtxSynchronize")
+    driver.close()
+else:
+    subprocess.run([sys.executable, __file__, "child"], check=True)
+    driver = Driver()
+    kernel = count_kernel(driver, "parent_tile")
+    out = driver.alloc(4 * 64)
+    launch(driver, kernel, out, 9)
+    driver._call_driver_function("cuCtxSynchronize")
+    driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_keeps_the_launches_and_modules_of_two_processes_apart(tmp_path):
+    traces, out_dir = record_script(tmp_path, CHILD_PROCESS_LAUNCH)
+    kernels = [trace.metadata["kernel"] for trace in traces]
+    assert kernels == ["child_tile", "child_tile", "parent_tile"]
+    assert record_counts(traces) == [count_records(3), count_records(4), count_records(9)]
+    assert len({trace.metadata["pid"] for trace in traces}) == 2
+    assert all(trace.metadata["listing"] and trace.metadata["lines"] for trace in traces)
+    assert len(capture.process_folders(out_dir)) == 2
+
+
+CONTEXT_REPLACED_WHILE_RUNNING = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+launch(driver, kernel, out, 3000)
+driver.close()
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+launch(driver, kernel, out, 7)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_saves_a_launch_whose_context_goes_while_it_runs_and_records_the_next(tmp_path):
+    traces, _ = record_script(tmp_path, CONTEXT_REPLACED_WHILE_RUNNING)
+    assert record_counts(traces) == [count_records(3000), count_records(7)]
+
+
+@needs_gpu
+def test_recorder_skips_and_counts_launches_whose_patches_failed_across_a_new_context(tmp_path):
+    driver = Driver()
+    other_arch = "sm_86" if driver.arch() == "sm_80" else "sm_80"
+    driver.close()
+    traces, out_dir = record_script(tmp_path, CONTEXT_REPLACED_WHILE_RUNNING, arch=other_arch)
+    assert traces == []
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["without_patches"], manifest["unfinished"]) == (2, 2, [])
+
+
+SHARED_SIZES_LAUNCH = r'''
+import ctypes
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver, _pointers
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = """
+extern "C" __global__ void static_tile(float* out) {
+    __shared__ float tile[4096];
+    volatile float* v = tile;
+    v[threadIdx.x * 16] = threadIdx.x;
+    out[threadIdx.x] = v[4095 - threadIdx.x];
+}
+
+extern "C" __global__ void dynamic_tile(float* out) {
+    extern __shared__ float tile[];
+    volatile float* v = tile;
+    v[threadIdx.x * 16] = threadIdx.x;
+    out[threadIdx.x] = v[4095 - threadIdx.x];
+}
+"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+module = driver.load(nvrtc.compile_cuda(SOURCE, "tiles.cu", options, find_toolchain().nvrtc).cubin)
+out = driver.alloc(4 * 64)
+values = [ctypes.c_uint64(out)]
+for name, dynamic in (("static_tile", 0), ("dynamic_tile", 16384)):
+    kernel = driver.function(module, name)
+    driver._call_driver_function(
+        "cuLaunchKernel", kernel, 1, 1, 1, 64, 1, 1, dynamic, None, _pointers(values), None
+    )
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+'''
+# The device limits that each launch file gives, with their numbers in CUdevice_attribute.
+DEVICE_LIMITS = {
+    "shared_bytes_per_sm": 81,
+    "shared_bytes_per_block": 8,
+    "shared_bytes_per_block_optin": 97,
+    "reserved_shared_bytes_per_block": 111,
+    "threads_per_sm": 39,
+    "blocks_per_sm": 106,
+    "registers_per_sm": 82,
+    "sm_count": 16,
+}
+
+
+def device_attribute(driver, attribute):
+    value = ctypes.c_int()
+    driver._call_driver_function("cuDeviceGetAttribute", ctypes.byref(value), attribute, 0)
+    return value.value
+
+
+@needs_gpu
+def test_recorder_gives_the_shared_memory_and_device_limits_of_each_launch(tmp_path):
+    traces, _ = record_script(tmp_path, SHARED_SIZES_LAUNCH)
+    static, dynamic = (trace.metadata for trace in traces)
+    assert (static["kernel"], dynamic["kernel"]) == ("static_tile", "dynamic_tile")
+    assert (static["static_shared_bytes"], dynamic["static_shared_bytes"]) == (16384, 0)
+    driver = Driver()
+    try:
+        limits = {name: device_attribute(driver, number) for name, number in DEVICE_LIMITS.items()}
+    finally:
+        driver.close()
+    block = limits["shared_bytes_per_block"]
+    assert static["max_dynamic_shared_bytes"] == block - 16384
+    assert dynamic["max_dynamic_shared_bytes"] == block
+    for metadata in (static, dynamic):
+        assert metadata["device"] == limits
+        assert metadata["registers"] > 0
+        # A launch without clusters gives no cluster sizes.
+        assert metadata["cluster"] == [0, 0, 0]
+        assert metadata["exited"] == metadata["threads"] == 64
+        assert metadata["listing"] is bool(TOOLS.disassemblers)
+
+
+REPEATED_LAUNCHES = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver, "scale_rows")
+out = driver.alloc(4 * 64)
+for iters in range(1, 6):
+    launch(driver, kernel, out, iters)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_records_only_the_first_launches_of_a_kernel_up_to_its_limit(tmp_path):
+    traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, launches=2)
+    assert record_counts(traces) == [count_records(1), count_records(2)]
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["saved"], manifest["beyond_limit"]) == (5, 2, 3)
+
+
+@needs_gpu
+def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
+    traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")
+    assert traces == []
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["filtered"], manifest["kernels"]) == (5, 5, ["scale_rows"])
+
+
+@needs_gpu
+def test_recorder_counts_the_accesses_past_the_capacity_as_dropped(tmp_path):
+    traces, _ = record_script(tmp_path, REPEATED_LAUNCHES, capacity=2, launches=1)
+    taken = count_records(1)
+    assert [(len(trace), trace.metadata["dropped"]) for trace in traces] == [(2, taken - 2)]
+
+
+# The program ends after an event synchronization and keeps its context, as a program of the
+# CUDA runtime does at exit.
+EVENT_SYNCHRONIZED_LAUNCHES = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+driver.time_launches(kernel, (1, 1, 1), (64, 1, 1), [ctypes.c_uint64(out), ctypes.c_int32(4)], 3)
+os._exit(0)
+"""
+)
+
+
+@needs_gpu
+def test_recorder_saves_the_launches_that_an_event_synchronization_finished(tmp_path):
+    traces, _ = record_script(tmp_path, EVENT_SYNCHRONIZED_LAUNCHES)
+    assert record_counts(traces) == [count_records(4)] * 3
+
+
+CPP_KERNEL_LAUNCH = (
+    COUNT_PRELUDE.replace('extern "C" ', "")
+    + r"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+program = nvrtc.compile_cuda(SOURCE, "count.cu", options, find_toolchain().nvrtc)
+kernel = driver.function(driver.load(program.cubin), "_Z10count_tilePfi")
+out = driver.alloc(4 * 64)
+launch(driver, kernel, out, 1)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_matches_its_kernel_filter_with_the_cpp_name_of_a_kernel(tmp_path):
+    traces, _ = record_script(tmp_path, CPP_KERNEL_LAUNCH, kernel="count_tile(float")
+    assert [trace.metadata["kernel"] for trace in traces] == ["_Z10count_tilePfi"]
+
+
 SPLIT_SOURCE = """
 #include "patches.cu"
 
@@ -665,19 +1257,21 @@ def test_patches_split_the_lanes_of_one_call_by_pc():
         program = nvrtc.compile_cuda(SPLIT_SOURCE, "two_pcs.cu", options, TOOLS.nvrtc)
         assert program.cubin is not None
         kernel = driver.function(driver.load(program.cubin), "two_pcs")
-        size = 40 + 4 * capture.RECORD_DTYPE.itemsize
+        size = capture.BUFFER_BYTES + 4 * capture.RECORD_DTYPE.itemsize
         buffer = driver.alloc(size)
-        # capacity, first CTA, CTA count, reserved, the address of the two counters, and the
-        # address of the records, then the counters, count and dropped, then the records.
-        header = struct.pack("<4I2Q", 4, 0, 1, 0, buffer + 32, buffer + 40)
-        driver.upload(buffer, header + struct.pack("<2I", 0, 0))
+        # The first CTA, the CTA count, the address of the counters, the address of the
+        # records, the records taken, the exits, the capacity, and a reserved word, then the
+        # counters, count and exited.
+        header = struct.pack("<6Q2I", 0, 1, buffer + 56, buffer + 72, 0, 0, 4, 0)
+        driver.upload(buffer, header + struct.pack("<2Q", 0, 0))
         driver.launch(kernel, (1, 1, 1), (32, 1, 1), [ctypes.c_uint64(buffer)])
         data = driver.download(buffer, size)
         driver.free(buffer)
     finally:
         driver.close()
-    (count,) = struct.unpack_from("<I", data, 32)
-    records = np.frombuffer(data[40:], dtype=capture.RECORD_DTYPE)[:count]
+    # Without a block exit, which gives the host the count, the header holds the records taken.
+    (count,) = struct.unpack_from("<Q", data, 32)
+    records = np.frombuffer(data[capture.BUFFER_BYTES :], dtype=capture.RECORD_DTYPE)[:count]
     assert sorted(zip(records["pc"].tolist(), records["mask"].tolist(), strict=True)) == [
         (0x1000, 0x55555555),
         (0x1010, 0xAAAAAAAA),

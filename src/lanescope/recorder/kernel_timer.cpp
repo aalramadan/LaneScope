@@ -1,3 +1,5 @@
+#include "cubin.h"
+
 #include <cupti.h>
 #include <unistd.h>
 
@@ -11,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -25,16 +28,22 @@ constexpr auto kFlushPeriod = std::chrono::milliseconds(100);
 // name, so this view reads the records of older and newer CUPTI versions alike.
 using KernelRecord = CUpti_ActivityKernel4;
 
+// The block size, the static and dynamic shared memory, and the registers of a launch.
+using LaunchResources = std::tuple<int, int, int, int, int, int>;
+
 struct KernelTimes {
     u64 launches = 0;
     u64 nanoseconds = 0;
     u64 shortest = 0;
     u64 longest = 0;
+    std::map<LaunchResources, u64> resources;
 };
 
 // Never destroyed, since the flush thread can still run while the process exits.
 std::mutex& times_lock = *new std::mutex;
 std::map<std::string, KernelTimes>& kernels = *new std::map<std::string, KernelTimes>;
+// The modules that the process loaded with a function of each name.
+std::map<std::string, u64, std::less<>>& modules_of_name = *new std::map<std::string, u64, std::less<>>;
 u64 skipped = 0;
 u64 dropped = 0;
 pid_t owner_pid = 0;
@@ -78,11 +87,24 @@ void WriteTimesLocked(bool exited) {
                        ", \"dropped\": " + std::to_string(dropped) + ", \"kernels\": {";
     bool first = true;
     for (const auto& [name, times] : kernels) {
+        std::string resources;
+        for (const auto& [launch, count] : times.resources) {
+            const auto& [x, y, z, static_shared, dynamic_shared, registers] = launch;
+            resources += std::string(resources.empty() ? "" : ", ") + "{\"block\": [" + std::to_string(x) + ", " +
+                         std::to_string(y) + ", " + std::to_string(z) +
+                         "], \"static_shared_bytes\": " + std::to_string(static_shared) +
+                         ", \"dynamic_shared_bytes\": " + std::to_string(dynamic_shared) +
+                         ", \"registers\": " + std::to_string(registers) +
+                         ", \"launches\": " + std::to_string(count) + "}";
+        }
+        const auto modules = modules_of_name.find(name);
         text += (first ? "" : ", ") + JsonText(name) +
                 ": {\"launches\": " + std::to_string(times.launches) +
                 ", \"nanoseconds\": " + std::to_string(times.nanoseconds) +
                 ", \"shortest\": " + std::to_string(times.shortest) +
-                ", \"longest\": " + std::to_string(times.longest) + "}";
+                ", \"longest\": " + std::to_string(times.longest) +
+                ", \"modules\": " + std::to_string(modules == modules_of_name.end() ? 1 : modules->second) +
+                ", \"launch_resources\": [" + resources + "]}";
         first = false;
     }
     text += "}}\n";
@@ -118,6 +140,8 @@ void CUPTIAPI BufferCompleted(CUcontext context, uint32_t stream, uint8_t* buffe
         times.longest = std::max(times.longest, duration);
         times.nanoseconds += duration;
         ++times.launches;
+        ++times.resources[{kernel->blockX, kernel->blockY, kernel->blockZ, kernel->staticSharedMemory,
+                           kernel->dynamicSharedMemory, kernel->registersPerThread}];
     }
     size_t lost = 0;
     if (cuptiActivityGetNumDroppedRecords(context, stream, &lost) == CUPTI_SUCCESS) dropped += lost;
@@ -132,6 +156,23 @@ void FlushOnPeriod() {
         std::this_thread::sleep_for(kFlushPeriod);
         if (!exiting) cuptiActivityFlushAll(0);
     }
+}
+
+// Kernels of the same name in several modules share one row of times, which the count of
+// their modules lets a reader flag.
+void CUPTIAPI CountModules(void*, CUpti_CallbackDomain domain, CUpti_CallbackId id, const void* data) {
+    if (domain != CUPTI_CB_DOMAIN_RESOURCE || id != CUPTI_CBID_RESOURCE_MODULE_LOADED) return;
+    const auto* resource = static_cast<const CUpti_ResourceData*>(data);
+    const auto* module = static_cast<const CUpti_ModuleResourceData*>(resource->resourceDescriptor);
+    std::lock_guard<std::mutex> guard(times_lock);
+    lanescope::ForEachFunctionName(module->pCubin, module->cubinSize, [](std::string_view name) {
+        auto found = modules_of_name.find(name);
+        if (found == modules_of_name.end()) {
+            modules_of_name.emplace(std::string(name), 1);
+        } else {
+            ++found->second;
+        }
+    });
 }
 
 void WriteTimes() {
@@ -153,6 +194,17 @@ extern "C" int InitializeInjection(void) {
         cuptiGetResultString(result, &text);
         Warn(std::string("CUPTI cannot time kernels: ") + (text ? text : "unknown error"));
         return 0;
+    }
+    CUpti_SubscriberHandle subscriber;
+    if (cuptiSubscribe(&subscriber, CountModules, nullptr) != CUPTI_SUCCESS ||
+        cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED) !=
+            CUPTI_SUCCESS) {
+        Warn("CUPTI cannot count the modules of each kernel name");
+    }
+    {
+        // A process that ends before its first flush still counts as one without an exit handler.
+        std::lock_guard<std::mutex> guard(times_lock);
+        WriteTimesLocked(false);
     }
     std::atexit(WriteTimes);
     std::thread(FlushOnPeriod).detach();

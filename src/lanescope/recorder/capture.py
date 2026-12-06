@@ -1,9 +1,12 @@
 import concurrent.futures
 import dataclasses
+import functools
 import json
+import multiprocessing
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import warnings
 from collections.abc import Mapping, Sequence
@@ -32,6 +35,11 @@ LAUNCH_NAME = re.compile(r"launch-(\d+)\.json")
 # that import at once keep their records within this many bytes together.
 IMPORT_BYTES = 1 << 29
 IMPORT_THREADS = 8
+# Past this many launches of at most PROCESS_BYTES of records each, the import runs in
+# processes, since the interpreter lock holds threads back on the many small steps of a
+# small launch. Large launches spend their time in NumPy and zlib, which threads share well.
+PROCESS_LAUNCHES = 64
+PROCESS_BYTES = 1 << 23
 # The source lines, the origins of inlined instructions, and the counted opcodes of each
 # kernel of a module.
 ModuleLines = tuple[
@@ -40,7 +48,25 @@ ModuleLines = tuple[
     dict[str, dict[int, str]],
 ]
 # The files that a recording and its import write, which the next recording replaces.
-RECORDING_FILE = re.compile(r"launch-\d+\.(json|bin)|module-\d+\.cubin|trace-\d+\.npz")
+RECORDING_FILE = re.compile(
+    r"launch-\d+\.(json|bin)|module-\d+\.cubin|trace-\d+\.npz|recording\.json"
+)
+# Each process of a recording writes its launches, modules, and manifest into a folder of its own.
+PROCESS_FOLDER = re.compile(r"process-(\d+)")
+PROCESS_MANIFEST = "process.json"
+MANIFEST = "recording.json"
+# The counts of the manifest of a process, which the manifest of the recording sums.
+MANIFEST_COUNTS = (
+    "seen", "saved", "filtered", "outside_ctas", "beyond_limit", "memory_limit",
+    "allocation_failed", "without_patches", "modules_without_patches", "graph_not_recorded",
+)  # fmt: skip
+# The facts of a launch that its trace keeps under the same names.
+LAUNCH_FACTS = (
+    "pid", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes", "registers",
+    "exited", "threads", "device",
+)  # fmt: skip
+# The header and the counters of a launch in pinned memory, before its records.
+BUFFER_BYTES = 72
 # Without the SASS of each kernel, a trace cannot tell ldmatrix, cp.async, or the kind of an
 # atomic from a plain access.
 NO_DISASSEMBLER = (
@@ -56,6 +82,7 @@ def environment(
     capacity: int = 1 << 18,
     ctas: tuple[int, int] = (0, 64),
     kernel: str = "",
+    launches: int = 0,
     base: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Return the environment that loads the recorder into a child process.
@@ -85,7 +112,28 @@ def environment(
     env["LANESCOPE_CTAS"] = f"{ctas[0]}:{ctas[1]}"
     if kernel:
         env["LANESCOPE_KERNEL"] = kernel
+    if launches:
+        env["LANESCOPE_LAUNCHES"] = str(launches)
     return env
+
+
+def largest_capacity() -> int:
+    """Return the most records per launch whose buffer takes at most half the memory of the host."""
+    host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return max(1, (host // 2 - BUFFER_BYTES) // RECORD_DTYPE.itemsize)
+
+
+def check_capacity(capacity: int) -> None:
+    """Raise ValueError for a capacity whose record buffer the host cannot pin for one launch."""
+    largest = largest_capacity()
+    if capacity > largest:
+        needed = BUFFER_BYTES + capacity * RECORD_DTYPE.itemsize
+        host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        raise ValueError(
+            f"--capacity {capacity} needs {needed / 1e9:.1f} GB of pinned memory for each launch, "
+            f"more than half of the {host / 1e9:.1f} GB of this machine. A capacity up to "
+            f"{largest} fits, and --ctas records fewer CTAs."
+        )
 
 
 def record_command(
@@ -97,25 +145,93 @@ def record_command(
     recording in the folder. The recorder numbers the launches of each run from 0,
     so a run with fewer launches would otherwise leave older ones behind.
     """
+    check_capacity(settings.get("capacity", 1 << 18))
     out_dir.mkdir(parents=True, exist_ok=True)
     env = environment(build, out_dir, **settings)
     for path in out_dir.iterdir():
         if RECORDING_FILE.fullmatch(path.name) and path.is_file():
             path.unlink()
+        elif PROCESS_FOLDER.fullmatch(path.name) and path.is_dir():
+            shutil.rmtree(path)
     return subprocess.run(list(command), env=env, check=False).returncode
 
 
 def launch_files(out_dir: pathlib.Path) -> list[pathlib.Path]:
     """Return the launch-<n>.json files of a recording, in launch order.
 
-    Other names, such as launch-1.orig.json for a copy, hold no launch of the recording.
+    A recording of version 1.2 or older keeps them in its folder. A newer one keeps those
+    of each process in a folder of the process, and the processes follow in the order in
+    which they started. Other names, such as launch-1.orig.json for a copy, hold no launch.
     """
+    files = _numbered_launches(out_dir)
+    for folder in process_folders(out_dir):
+        files += _numbered_launches(folder)
+    return files
+
+
+def _numbered_launches(folder: pathlib.Path) -> list[pathlib.Path]:
     numbered = [
         (int(match.group(1)), path)
-        for path in out_dir.glob("launch-*.json")
+        for path in folder.glob("launch-*.json")
         if (match := LAUNCH_NAME.fullmatch(path.name))
     ]
     return [path for _, path in sorted(numbered)]
+
+
+def process_folders(out_dir: pathlib.Path) -> list[pathlib.Path]:
+    """Return the folders of the processes of a recording, in the order in which they started."""
+    if not out_dir.is_dir():
+        return []
+    found = [
+        (_process_manifest(path).get("started", 0), int(match.group(1)), path)
+        for path in out_dir.iterdir()
+        if (match := PROCESS_FOLDER.fullmatch(path.name)) and path.is_dir()
+    ]
+    return [path for *_, path in sorted(found, key=lambda item: item[:2])]
+
+
+def _process_manifest(folder: pathlib.Path) -> dict:
+    try:
+        manifest = json.loads((folder / PROCESS_MANIFEST).read_text())
+    except (OSError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def recording_manifest(out_dir: pathlib.Path) -> dict | None:
+    """Merge the manifests of the processes of a recording into recording.json and return it.
+
+    The manifest sums the fates of the launches of every process. A recording without
+    process folders, from version 1.2 or older, has none and gives None.
+    """
+    processes = [_process_manifest(folder) for folder in process_folders(out_dir)]
+    processes = [manifest for manifest in processes if manifest]
+    if not processes:
+        return None
+    first = processes[0]
+    merged = {
+        "format": 1,
+        "processes": [
+            {"pid": manifest.get("pid"), "ended": bool(manifest.get("ended"))}
+            for manifest in processes
+        ],
+        "kernel": first.get("kernel", ""),
+        "ctas": first.get("ctas"),
+        "capacity": first.get("capacity"),
+        "launch_limit": first.get("launch_limit", 0),
+    }
+    for key in MANIFEST_COUNTS:
+        merged[key] = sum(int(manifest.get(key, 0)) for manifest in processes)
+    merged["unfinished"] = [
+        launch for manifest in processes for launch in manifest.get("unfinished", [])
+    ]
+    merged["kernels"] = sorted(
+        {name for manifest in processes for name in manifest.get("kernels", [])}
+    )
+    staged = out_dir / f".{MANIFEST}.part"
+    staged.write_text(json.dumps(merged, indent=1) + "\n")
+    os.replace(staged, out_dir / MANIFEST)
+    return merged
 
 
 def load_launch(info_path: pathlib.Path) -> tuple[dict, np.ndarray]:
@@ -145,12 +261,17 @@ def _launch_records(info_path: pathlib.Path) -> np.ndarray:
 
 
 def to_trace(info: dict, records: np.ndarray) -> Trace:
-    """Return the trace of one launch, with PCs relative to the kernel."""
+    """Return the trace of one launch, with the PCs inside the kernel relative to its start.
+
+    A PC outside the kernel, such as one of a device function that the compiler kept out
+    of line, stays absolute.
+    """
     keep = (records["mask"] != 0) & np.isin(records["width"], WIDTHS)
     kept = records if keep.all() else records[keep]
     base = int(info.get("function_pc", 0))
     end = base + int(info.get("function_size", 0)) if info.get("function_size") else 2**64
-    relative = base > 0 and bool(((kept["pc"] >= base) & (kept["pc"] < end)).all())
+    inside = (kept["pc"] >= base) & (kept["pc"] < end)
+    relative = base > 0 and (bool(inside.any()) or not len(kept))
     lanes = (kept["mask"][:, None] >> np.arange(WARP_SIZE, dtype=np.uint32)) & 1
     metadata = {
         "kernel": str(info.get("kernel", "")),
@@ -163,8 +284,9 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
         "skipped": int(len(records) - len(kept)),
         "pc_base": base if relative else 0,
     }
+    metadata |= {key: info[key] for key in LAUNCH_FACTS if key in info}
     return Trace(
-        pc=kept["pc"] - np.uint64(base) if relative else kept["pc"],
+        pc=np.where(inside, kept["pc"] - np.uint64(base), kept["pc"]) if relative else kept["pc"],
         space=kept["space"],
         kind=kept["kind"],
         width=kept["width"],
@@ -180,49 +302,101 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
 def import_recording(
     out_dir: pathlib.Path, disassemblers: Sequence[pathlib.Path] = ()
 ) -> list[pathlib.Path]:
-    """Write trace-<n>.npz next to each launch file of a recording and return their paths.
+    """Write trace-<n>.npz into a recording for each of its launch files and return their paths.
 
-    With nvdisasm among the disassemblers, each trace also maps its PCs to the
-    source lines of its kernel. The modules and the launches go through threads, since
-    nvdisasm, NumPy, and the compression of a trace spend most of their time outside
-    the interpreter lock.
+    The traces number the launches of all processes in turn. With nvdisasm among the
+    disassemblers, each trace also maps its PCs to the source lines of its kernel. A
+    damaged launch file gets a warning and no trace. The modules and large launches go
+    through threads, since nvdisasm, NumPy, and the compression of a trace spend most of
+    their time outside the interpreter lock, and many small launches go through processes.
     """
-    paths = launch_files(out_dir)
-    infos = [_launch_info(path) for path in paths]
-    modules = _module_listings(out_dir, infos, disassemblers)
-    with concurrent.futures.ThreadPoolExecutor(_import_worker_count(paths)) as pool:
-        saved = list(
-            pool.map(lambda path, info: _save_trace(out_dir, path, info, modules), paths, infos)
-        )
+    recording_manifest(out_dir)
+    launches = []
+    for path, number in _trace_numbers(out_dir, launch_files(out_dir)):
+        try:
+            launches.append((path, number, _launch_info(path)))
+        except (OSError, ValueError) as error:
+            warnings.warn(f"{error}. The import leaves this launch out.", stacklevel=2)
+    modules = _module_listings(launches, disassemblers)
+    paths = [path for path, _, _ in launches]
+    save = functools.partial(_save_trace, out_dir, modules=modules)
+    workers = _import_worker_count(paths)
+    columns = zip(*launches, strict=True)
+    if (
+        len(paths) > PROCESS_LAUNCHES
+        and _largest_launch_bytes(paths) <= PROCESS_BYTES
+        and workers > 1
+    ):
+        context = multiprocessing.get_context("forkserver")
+        with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
+            # A few batches per worker spare each small launch a call of its own.
+            batch = max(1, len(paths) // (4 * workers))
+            saved = list(pool.map(save, *columns, chunksize=batch))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            saved = list(pool.map(save, *columns))
+    for _, _, problem in saved:
+        if problem:
+            warnings.warn(problem, stacklevel=2)
     # A module that nvdisasm cannot read leaves the traces that would take its lines without them.
-    for module in dict.fromkeys(module for _, module in saved if module is not None):
+    for module in dict.fromkeys(module for _, module, _ in saved if module is not None):
         if isinstance(failed := modules[module], ValueError):
             warnings.warn(f"{failed}. Its traces carry no source lines.", stacklevel=2)
-    return [path for path, _ in saved]
+    return [path for path, _, _ in saved if path is not None]
+
+
+def _trace_numbers(
+    out_dir: pathlib.Path, paths: Sequence[pathlib.Path]
+) -> list[tuple[pathlib.Path, int]]:
+    """Pair each launch file with the number of its trace.
+
+    A launch file at the top of the recording keeps its own number, and the launches of
+    the processes follow in turn.
+    """
+    numbered = []
+    following = 0
+    for path in paths:
+        if path.parent == out_dir:
+            number = int(path.stem.split("-")[1])
+        else:
+            number = following
+        following = max(following, number + 1)
+        numbered.append((path, number))
+    return numbered
 
 
 def _import_worker_count(info_paths: Sequence[pathlib.Path]) -> int:
-    records = (path.with_suffix(".bin") for path in info_paths)
-    largest = max((path.stat().st_size for path in records if path.is_file()), default=0)
+    largest = _largest_launch_bytes(info_paths)
     return max(1, min(IMPORT_THREADS, os.cpu_count() or 1, IMPORT_BYTES // max(largest, 1)))
 
 
+def _largest_launch_bytes(info_paths: Sequence[pathlib.Path]) -> int:
+    records = (path.with_suffix(".bin") for path in info_paths)
+    return max((path.stat().st_size for path in records if path.is_file()), default=0)
+
+
+def _module_path(info_path: pathlib.Path, info: dict) -> pathlib.Path | None:
+    """Return the module of a launch, which lies in the folder of its own process."""
+    module = info.get("module")
+    if not isinstance(module, int) or not info.get("function_pc"):
+        return None
+    path = info_path.parent / f"module-{module}.cubin"
+    return path if path.is_file() else None
+
+
 def _module_listings(
-    out_dir: pathlib.Path, infos: Sequence[dict], disassemblers: Sequence[pathlib.Path]
-) -> dict[int, ModuleLines | ValueError]:
-    kernels: dict[int, set[str]] = {}
-    for info in infos:
-        module = info.get("module")
-        if isinstance(module, int) and info.get("function_pc"):
-            if (out_dir / f"module-{module}.cubin").is_file():
-                kernels.setdefault(module, set()).add(str(info.get("kernel", "")))
+    launches: Sequence[tuple[pathlib.Path, int, dict]], disassemblers: Sequence[pathlib.Path]
+) -> dict[pathlib.Path, ModuleLines | ValueError]:
+    kernels: dict[pathlib.Path, set[str]] = {}
+    for path, _, info in launches:
+        if (module := _module_path(path, info)) is not None:
+            kernels.setdefault(module, set()).add(str(info.get("kernel", "")))
     if not disassemblers or not kernels:
         return {}
 
-    def listing(module: int) -> ModuleLines | ValueError:
-        cubin = out_dir / f"module-{module}.cubin"
+    def listing(cubin: pathlib.Path) -> ModuleLines | ValueError:
         try:
-            text = line_info.module_listing(disassemblers, cubin, kernels[module])
+            text = line_info.module_listing(disassemblers, cubin, kernels[cubin])
         except ValueError as error:
             return error
         return line_info.parse_line_listing(text), line_info.origins(text), line_info.opcodes(text)
@@ -234,21 +408,36 @@ def _module_listings(
 def _save_trace(
     out_dir: pathlib.Path,
     info_path: pathlib.Path,
+    number: int,
     info: dict,
-    modules: dict[int, ModuleLines | ValueError],
-) -> tuple[pathlib.Path, int | None]:
-    """Save the trace of one launch and return its path with the module whose lines it takes."""
-    trace = to_trace(info, _launch_records(info_path))
-    module = info.get("module")
-    if not (trace.metadata["pc_base"] and isinstance(module, int) and module in modules):
+    modules: dict[pathlib.Path, ModuleLines | ValueError],
+) -> tuple[pathlib.Path | None, pathlib.Path | None, str]:
+    """Save the trace of one launch and return its path, the module whose lines it takes, and
+    a warning about the launch file, or no path for a launch file that it cannot read."""
+    try:
+        records = _launch_records(info_path)
+    except (OSError, ValueError) as error:
+        return None, None, f"{error}. The import leaves this launch out."
+    problem = ""
+    if len(records) < int(info.get("records", 0)):
+        problem = (
+            f"{info_path.with_suffix('.bin')} holds {len(records)} of the {info['records']} "
+            "records that its launch description names. Its trace has these alone."
+        )
+    trace = to_trace(info, records)
+    module = _module_path(info_path, info)
+    listed = False
+    if not (trace.metadata["pc_base"] and module in modules):
         module = None
     elif not isinstance(found := modules[module], ValueError):
         kernel = str(info.get("kernel", ""))
         lines, inlined, codes = found
+        listed = kernel in codes
         data = line_info.metadata(lines.get(kernel, {}), inlined.get(kernel))
         if kernel_codes := codes.get(kernel):
             data["opcodes"] = {f"{offset:#x}": opcode for offset, opcode in kernel_codes.items()}
         trace = dataclasses.replace(trace, metadata=trace.metadata | data)
-    path = out_dir / f"trace-{info_path.stem.split('-')[1]}.npz"
+    trace = dataclasses.replace(trace, metadata=trace.metadata | {"listing": listed})
+    path = out_dir / f"trace-{number}.npz"
     trace.save(path)
-    return path, module
+    return path, module, problem

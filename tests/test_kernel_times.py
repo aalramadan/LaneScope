@@ -136,9 +136,11 @@ def test_timing_writes_the_launches_and_nanoseconds_of_each_round(tmp_path):
     assert len(written["wall_seconds"]) == 2
     assert all(seconds > 0 for seconds in written["wall_seconds"])
     assert written["untimed_launches"] == [0, 0]
+    plain = {"modules": 1, "launch_resources": []}
     assert written["kernels"] == {
-        "j": {"launches": [1, 1], "nanoseconds": [50, 60], "shortest": 50, "longest": 60},
-        "k": {"launches": [2, 2], "nanoseconds": [300, 280], "shortest": 100, "longest": 200},
+        "j": {"launches": [1, 1], "nanoseconds": [50, 60], "shortest": 50, "longest": 60} | plain,
+        "k": {"launches": [2, 2], "nanoseconds": [300, 280], "shortest": 100, "longest": 200}
+        | plain,
     }
 
 
@@ -177,8 +179,84 @@ def test_the_times_of_every_process_of_a_run_add_up(tmp_path):
         "nanoseconds": [400],
         "shortest": 100,
         "longest": 300,
+        "modules": 1,
+        "launch_resources": [],
     }
     assert result["untimed_launches"] == [6]
+
+
+def resources(block, static_shared, launches, dynamic_shared=0, registers=32):
+    return {
+        "block": block,
+        "static_shared_bytes": static_shared,
+        "dynamic_shared_bytes": dynamic_shared,
+        "registers": registers,
+        "launches": launches,
+    }
+
+
+def test_a_timing_keeps_the_launches_of_each_launch_configuration_of_a_kernel(tmp_path):
+    first = times(3, 30) | {
+        "modules": 2,
+        "launch_resources": [resources([256, 1, 1], 4096, 2), resources([128, 1, 1], 0, 1)],
+    }
+    second = times(3, 33) | {"modules": 2, "launch_resources": [resources([256, 1, 1], 4096, 3)]}
+    folder = fake_folder(tmp_path, "run", [{"k": first}, {"k": second}, {"k": first}])
+    (result,) = kernel_times.time_folders([folder], tmp_path / "timer.so", 3)
+    assert result["kernels"]["k"]["launch_resources"] == [
+        resources([128, 1, 1], 0, 1),
+        resources([256, 1, 1], 4096, 2),
+    ]
+    (kernel,) = kernel_times.ranked(result)
+    assert kernel.modules == 2
+    assert kernel.launch_resources[1] == kernel_times.LaunchResources(
+        block=(256, 1, 1),
+        static_shared_bytes=4096,
+        dynamic_shared_bytes=0,
+        registers=32,
+        launches=2,
+    )
+
+
+def test_the_launch_configurations_of_every_process_of_a_run_add_up(tmp_path):
+    folder = tmp_path / "run"
+    script = tmp_path / "two_processes.py"
+    script.write_text(
+        "import json, os\n"
+        "base = os.environ['LANESCOPE_KERNEL_TIMES']\n"
+        "for pid, modules in ((101, 1), (102, 2)):\n"
+        "    used = {'block': [64, 1, 1], 'static_shared_bytes': 0, 'dynamic_shared_bytes': 512,\n"
+        "            'registers': 20, 'launches': 1}\n"
+        "    kernels = {'k': {'launches': 1, 'nanoseconds': 9, 'shortest': 9, 'longest': 9,\n"
+        "                     'modules': modules, 'launch_resources': [used]}}\n"
+        "    with open(f'{base}.{pid}', 'w') as file:\n"
+        "        json.dump({'format': 1, 'exited': True, 'kernels': kernels}, file)\n"
+    )
+    kernel_times.write_stored_command(folder, [sys.executable, str(script)])
+    (result,) = kernel_times.time_folders([folder], tmp_path / "timer.so", 1)
+    assert result["kernels"]["k"]["modules"] == 2
+    assert result["kernels"]["k"]["launch_resources"] == [resources([64, 1, 1], 0, 2, 512, 20)]
+
+
+def test_kernel_times_of_an_older_version_read_without_launch_resources(tmp_path):
+    older = {
+        "format": 1,
+        "rounds": 1,
+        "kernels": {"k": {"launches": [1], "nanoseconds": [5], "shortest": 5, "longest": 5}},
+    }
+    (tmp_path / "kernel-times.json").write_text(json.dumps(older))
+    result = kernel_times.read_times(tmp_path)
+    assert result is not None
+    (kernel,) = kernel_times.ranked(result)
+    assert (kernel.launch_resources, kernel.modules) == ((), 1)
+
+
+def test_read_times_rejects_launch_resources_of_another_shape(tmp_path):
+    kernel = {"launches": [1], "nanoseconds": [5], "launch_resources": [{"block": [1, 1]}]}
+    written = {"format": 1, "rounds": 1, "kernels": {"k": kernel}}
+    (tmp_path / "kernel-times.json").write_text(json.dumps(written))
+    with pytest.raises(ValueError, match="holds no kernel times"):
+        kernel_times.read_times(tmp_path)
 
 
 @pytest.mark.parametrize(("status", "ending"), [(3, "exited with status 3"), (-9, "signal 9")])
@@ -448,3 +526,56 @@ def test_the_timer_keeps_the_times_of_a_pool_worker_that_ends_without_exit_handl
     }
     assert in_worker["unfinished_processes"] == [1]
     assert alone["unfinished_processes"] == [0]
+
+
+SAME_NAME_PROGRAM = r'''
+import ctypes
+import os
+import subprocess
+import sys
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = """
+extern "C" __global__ void tile_sum(float* out, int iters) {
+    __shared__ float tile[64];
+    tile[threadIdx.x] = threadIdx.x;
+    __syncthreads();
+    float acc = 0;
+    for (int i = 0; i < iters * ROUNDS; ++i) acc += tile[(threadIdx.x + i) & 63];
+    out[threadIdx.x] = acc;
+}
+"""
+if sys.argv[1:] == ["child"]:
+    Driver()
+    os._exit(0)
+subprocess.run([sys.executable, __file__, "child"], check=True)
+driver = Driver()
+out = driver.alloc(4 * 64)
+for rounds in (1, 50):
+    options = [f"--gpu-architecture={driver.arch()}", f"-DROUNDS={rounds}"]
+    program = nvrtc.compile_cuda(SOURCE, "tile_sum.cu", options, find_toolchain().nvrtc)
+    kernel = driver.function(driver.load(program.cubin), "tile_sum")
+    for _ in range(2):
+        driver.launch(kernel, (1, 1, 1), (64, 1, 1), [ctypes.c_uint64(out), ctypes.c_int32(10)])
+driver.close()
+'''
+
+
+@needs_gpu
+def test_the_timer_counts_the_modules_and_launch_resources_of_a_kernel_name(tmp_path):
+    script = tmp_path / "same_name.py"
+    script.write_text(SAME_NAME_PROGRAM)
+    folder = tmp_path / "run"
+    kernel_times.write_stored_command(folder, [sys.executable, str(script)])
+    timer = build_kernel_timer(tmp_path / "build", TOOLS)
+    (result,) = kernel_times.time_folders([folder], timer, 1)
+    (kernel,) = kernel_times.ranked(result)
+    assert (kernel.name, kernel.launches, kernel.modules) == ("tile_sum", 4, 2)
+    (used,) = kernel.launch_resources
+    assert (used.block, used.static_shared_bytes, used.dynamic_shared_bytes) == ((64, 1, 1), 256, 0)
+    assert used.registers > 0 and used.launches == 4
+    # The child started CUDA and left through _exit before any flush of its times.
+    assert result["unfinished_processes"] == [1]

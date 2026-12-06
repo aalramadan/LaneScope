@@ -21,11 +21,28 @@ PROCESS_FILE = re.compile(re.escape(PROCESS_TIMES) + r"\.\d+")
 QUOTED_LINES = 5
 # The period of the kernel timer, kFlushPeriod, on which each process writes its times.
 FLUSH_SECONDS = 0.1
+# The counts of each launch configuration of a kernel besides its block size.
+RESOURCE_COUNTS = ("static_shared_bytes", "dynamic_shared_bytes", "registers", "launches")
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchResources:
+    """One launch configuration of a kernel, with the launches of a round that used it."""
+
+    block: tuple[int, int, int]
+    static_shared_bytes: int
+    dynamic_shared_bytes: int
+    registers: int
+    launches: int
 
 
 @dataclasses.dataclass(frozen=True)
 class KernelTime:
-    """The time of one kernel over the rounds of a timing."""
+    """The time of one kernel over the rounds of a timing.
+
+    The times of kernels that share a name in several modules add up in one row, which
+    `modules` counts. A file of version 1.2 or older gives no launch resources and one module.
+    """
 
     name: str
     launches: int
@@ -33,14 +50,23 @@ class KernelTime:
     fastest_round_ns: int
     slowest_round_ns: int
     even_launches: bool
+    launch_resources: tuple[LaunchResources, ...] = ()
+    modules: int = 1
 
 
 def write_stored_command(
-    folder: pathlib.Path, command: Sequence[str], cwd: pathlib.Path | None = None
+    folder: pathlib.Path,
+    command: Sequence[str],
+    cwd: pathlib.Path | None = None,
+    settings: dict | None = None,
 ) -> None:
-    """Store the command of a folder and remove the kernel times of an earlier command."""
+    """Store the command of a folder and remove the kernel times of an earlier command.
+
+    The settings of a recording, such as its --kernel, --ctas, and --capacity, join the command.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     run = {"format": FILE_FORMAT, "command": list(command), "cwd": str(cwd or pathlib.Path.cwd())}
+    run |= settings or {}
     (folder / TIMES_FILE).unlink(missing_ok=True)
     _replace_json(folder / RUN_FILE, run)
 
@@ -163,6 +189,17 @@ def ranked(result: dict) -> list[KernelTime]:
             fastest_round_ns=min(kernel["nanoseconds"]),
             slowest_round_ns=max(kernel["nanoseconds"]),
             even_launches=len(set(kernel["launches"])) == 1,
+            launch_resources=tuple(
+                LaunchResources(
+                    block=tuple(resources["block"]),
+                    static_shared_bytes=resources["static_shared_bytes"],
+                    dynamic_shared_bytes=resources["dynamic_shared_bytes"],
+                    registers=resources["registers"],
+                    launches=resources["launches"],
+                )
+                for resources in kernel.get("launch_resources", [])
+            ),
+            modules=kernel.get("modules", 1),
         )
         for name, kernel in result["kernels"].items()
     ]
@@ -260,15 +297,34 @@ def _merge_process_times(scratch: pathlib.Path) -> _ProcessTimes:
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ValueError(f"the kernel timer wrote an unreadable file ({error})") from error
         for name, times in found.items():
+            resources = times.get("launch_resources", [])
             if name not in merged.kernels:
-                merged.kernels[name] = dict(times)
+                merged.kernels[name] = dict(times) | {
+                    "launch_resources": _add_launch_resources({}, resources)
+                }
                 continue
             kept = merged.kernels[name]
             kept["launches"] += times["launches"]
             kept["nanoseconds"] += times["nanoseconds"]
             kept["shortest"] = min(kept["shortest"], times["shortest"])
             kept["longest"] = max(kept["longest"], times["longest"])
+            # Each process loads its own copy of a module, which adds no other kernel.
+            kept["modules"] = max(kept.get("modules", 1), times.get("modules", 1))
+            _add_launch_resources(kept["launch_resources"], resources)
     return merged
+
+
+def _add_launch_resources(counts: dict[tuple, int], found: Sequence[dict]) -> dict[tuple, int]:
+    """Add the launches of each launch configuration that the timer wrote to `counts`."""
+    for resources in found:
+        configuration = (
+            tuple(resources["block"]),
+            resources["static_shared_bytes"],
+            resources["dynamic_shared_bytes"],
+            resources["registers"],
+        )
+        counts[configuration] = counts.get(configuration, 0) + resources["launches"]
+    return counts
 
 
 def _valid_times(result: object) -> bool:
@@ -285,7 +341,25 @@ def _valid_times(result: object) -> bool:
             and all(isinstance(value, int) and value >= 0 for value in kernel[name])
             for name in ("launches", "nanoseconds")
         )
+        and isinstance(kernel.get("modules", 1), int)
+        and _valid_launch_resources(kernel.get("launch_resources", []))
         for kernel in kernels.values()
+    )
+
+
+def _valid_launch_resources(found: object) -> bool:
+    return isinstance(found, list) and all(
+        isinstance(resources, dict)
+        and isinstance(resources.get("block"), list)
+        and len(resources["block"]) == 3
+        and all(
+            isinstance(value, int)
+            for value in (
+                *resources["block"],
+                *(resources.get(name) for name in RESOURCE_COUNTS),
+            )
+        )
+        for resources in found
     )
 
 
@@ -294,10 +368,32 @@ def _times_by_kernel(per_round: Sequence[dict[str, dict]]) -> dict[str, dict]:
     result = {}
     for name in names:
         present = [kernels[name] for kernels in per_round if name in kernels]
+        configurations = sorted(
+            {configuration for times in present for configuration in times["launch_resources"]}
+        )
         result[name] = {
             "launches": [kernels.get(name, {}).get("launches", 0) for kernels in per_round],
             "nanoseconds": [kernels.get(name, {}).get("nanoseconds", 0) for kernels in per_round],
             "shortest": min(times["shortest"] for times in present),
             "longest": max(times["longest"] for times in present),
+            "modules": max(times.get("modules", 1) for times in present),
+            # A configuration gives the median of its launches over the rounds.
+            "launch_resources": [
+                {
+                    "block": list(block),
+                    "static_shared_bytes": static_shared,
+                    "dynamic_shared_bytes": dynamic_shared,
+                    "registers": registers,
+                    "launches": round(
+                        statistics.median(
+                            kernels.get(name, {})
+                            .get("launch_resources", {})
+                            .get((block, static_shared, dynamic_shared, registers), 0)
+                            for kernels in per_round
+                        )
+                    ),
+                }
+                for block, static_shared, dynamic_shared, registers in configurations
+            ],
         }
     return result

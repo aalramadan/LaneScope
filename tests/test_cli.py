@@ -279,16 +279,78 @@ def test_record_imports_each_launch_of_a_program_that_succeeds(tmp_path, monkeyp
     ]
 
 
-def test_record_stores_its_command_for_the_timing_and_drops_earlier_times(tmp_path, monkeypatch):
+def test_record_stores_its_command_and_settings_for_the_timing_and_drops_earlier_times(
+    tmp_path, monkeypatch
+):
     fake_recorder(monkeypatch, status=0, launches=1)
     (tmp_path / "kernel-times.json").write_text("{}")
-    assert run_record(tmp_path) == 0
+    assert run_record(tmp_path, "--kernel", "gemm", "--ctas", "4:8", "--launches", "3") == 0
     assert json.loads((tmp_path / "run.json").read_text()) == {
         "format": 1,
         "command": ["./app"],
         "cwd": os.getcwd(),
+        "kernel": "gemm",
+        "ctas": [4, 8],
+        "capacity": 1 << 18,
+        "launches": 3,
     }
     assert not (tmp_path / "kernel-times.json").exists()
+
+
+def write_process_manifest(out_dir, **counts):
+    """Write the manifest of one recorded process with the given counts of its launches."""
+    folder = out_dir / "process-100"
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = {"pid": 100, "started": 1, "ended": True, "ctas": [0, 64], "kernels": []} | counts
+    (folder / "process.json").write_text(json.dumps(manifest))
+
+
+def test_record_counts_the_processes_that_ended_without_the_exit_handler(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    write_process_manifest(tmp_path, seen=1, saved=1, ended=False)
+    assert run_record(tmp_path) == 0
+    assert "1 process of the program ended through _exit or a signal" in capsys.readouterr().err
+
+
+def test_record_names_the_kernels_when_its_kernel_filter_matches_none(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=0)
+    write_process_manifest(tmp_path, seen=3, filtered=3, kernels=["_Z4gemmPf", "softmax"])
+    assert run_record(tmp_path, "--kernel", "attention") == 2
+    err = capsys.readouterr().err
+    assert "No kernel name holds 'attention'. The program made 3 launches of kernels such as" in err
+    assert "gemm" in err and "softmax" in err
+    assert "launched no kernel that the recorder saw" not in err
+
+
+def test_record_says_when_every_launch_lies_before_the_first_cta(tmp_path, monkeypatch, capsys):
+    fake_recorder(monkeypatch, status=0, launches=0)
+    write_process_manifest(tmp_path, seen=2, outside_ctas=2, ctas=[100, 8])
+    assert run_record(tmp_path, "--ctas", "100:8") == 2
+    assert "fewer CTAs than the first one of --ctas, 100" in capsys.readouterr().err
+
+
+def test_record_without_buffers_points_to_the_messages_of_the_recorder(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=0)
+    write_process_manifest(tmp_path, seen=3, allocation_failed=3)
+    assert run_record(tmp_path) == 2
+    assert (
+        "gave no launch a buffer, for the reasons in its messages above" in capsys.readouterr().err
+    )
+
+
+def test_record_says_how_many_launches_its_launch_limit_left_out(tmp_path, monkeypatch, capsys):
+    settings = fake_recorder(monkeypatch, status=0, launches=2)
+    write_process_manifest(tmp_path, seen=10, saved=2, beyond_limit=8)
+    assert run_record(tmp_path, "--launches", "2") == 0
+    assert settings["launches"] == 2
+    out = capsys.readouterr().out
+    assert "left out 8 later launches, since --launches 2 records the first 2 of each kernel" in out
 
 
 @pytest.mark.parametrize("capacity", ["0", str((1 << 26) + 1), "many"])
@@ -749,12 +811,29 @@ def test_record_with_lost_records_advises_a_larger_capacity(tmp_path, monkeypatc
     fake_recorder(monkeypatch, status=0, launches=2)
     original = capture.to_trace
     monkeypatch.setattr(
-        capture, "to_trace", lambda info, records: original(info | {"dropped": 7}, records)
+        capture,
+        "to_trace",
+        lambda info, records: original(info | {"records": 1000, "dropped": 7}, records),
     )
     assert run_record(tmp_path, "--capacity", "1000") == 0
     err = capsys.readouterr().err
     assert "the record buffer filled up in 2 of 2 launches and left out 14 accesses" in err
-    assert "such as --capacity 2000" in err
+    assert "Record again with --capacity 1007, or with fewer CTAs" in err
+
+
+def test_record_at_the_largest_capacity_advises_fewer_ctas_alone(tmp_path, monkeypatch, capsys):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    monkeypatch.setattr(capture, "largest_capacity", lambda: 5000)
+    original = capture.to_trace
+    monkeypatch.setattr(
+        capture,
+        "to_trace",
+        lambda info, records: original(info | {"records": 5000, "dropped": 9000}, records),
+    )
+    assert run_record(tmp_path, "--capacity", "5000") == 0
+    err = capsys.readouterr().err
+    assert "Record again with fewer CTAs, such as --ctas 0:8, or with --kernel." in err
+    assert "--capacity 5000" not in err
 
 
 def test_record_with_a_disassembler_but_no_line_tables_advises_lineinfo(

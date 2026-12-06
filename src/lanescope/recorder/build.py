@@ -15,9 +15,9 @@ RECORDER_DIR = pathlib.Path(__file__).parent
 LIBRARY_NAME = "liblanescope_recorder.so"
 SANITIZER_LIBRARY = "libsanitizer-public.so"
 # A change to one of these files makes a cached build stale. This file holds the options.
-SOURCES = ("recorder.cpp", "record.h", "cubin.h", "patches.cu", "build.py")
+SOURCES = ("recorder.cpp", "record.h", "cubin.h", "launch_facts.h", "patches.cu", "build.py")
 TIMER_LIBRARY = "liblanescope_kernel_timer.so"
-TIMER_SOURCES = ("kernel_timer.cpp", "build.py")
+TIMER_SOURCES = ("kernel_timer.cpp", "cubin.h", "build.py")
 
 
 class BuildError(RuntimeError):
@@ -133,8 +133,8 @@ def _compile_timer(library: pathlib.Path, tools: Toolchain) -> pathlib.Path:
     assert tools.crt_include
     _run([
         str(tools.compiler), "-std=c++17", "-O2", "-fPIC", "-shared",
-        f"-I{tools.cupti_include}", f"-I{tools.cuda_include}", f"-I{tools.crt_include}",
-        str(RECORDER_DIR / "kernel_timer.cpp"),
+        f"-I{RECORDER_DIR}", f"-I{tools.cupti_include}", f"-I{tools.cuda_include}",
+        f"-I{tools.crt_include}", str(RECORDER_DIR / "kernel_timer.cpp"),
         str(tools.cupti_lib), f"-Wl,-rpath,{tools.cupti_lib.parent}",
         "-o", str(library),
     ])  # fmt: skip

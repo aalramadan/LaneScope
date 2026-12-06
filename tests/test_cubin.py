@@ -72,3 +72,15 @@ def test_a_kernel_matches_by_any_part_of_its_mangled_name(names_function):
 @pytest.mark.parametrize("data", [b"", b"\x7fELF\x02" + bytes(64), b"no cubin" * 16])
 def test_a_file_that_is_no_cubin_keeps_its_module_patched(names_function, data):
     assert names_function(data, "any_kernel")
+
+
+@needs_compiler
+@pytest.mark.skipif(TOOLS.nvrtc is None, reason="NVRTC is needed")
+def test_a_kernel_matches_by_any_part_of_its_cpp_name(names_function):
+    assert TOOLS.nvrtc is not None
+    cubin = nvrtc.compile_cuda(
+        KERNELS, "kernels.cu", ["--gpu-architecture=sm_89"], TOOLS.nvrtc
+    ).cubin
+    assert cubin is not None
+    assert names_function(cubin, "at::native::vectorized_elementwise_kernel<4>(float*)")
+    assert not names_function(cubin, "vectorized_elementwise_kernel<8>")

@@ -10,8 +10,8 @@ constexpr u32 kFlagRead = 0x1;
 constexpr u32 kFlagWrite = 0x2;
 constexpr u32 kFlagPrefetch = 0x8;
 
-__device__ u32 linear_cta() {
-    return blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+__device__ u64 linear_cta() {
+    return blockIdx.x + static_cast<u64>(gridDim.x) * (blockIdx.y + static_cast<u64>(gridDim.y) * blockIdx.z);
 }
 
 __device__ u32 linear_thread() {
@@ -29,7 +29,7 @@ __device__ u8 kind_of(u32 flags, bool value_known) {
 }
 
 template <int Site>
-__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u32 cta, u64 pc,
+__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u64 cta, u64 pc,
                                                        u64 address, u32 width, u8 space,
                                                        u8 kind);
 
@@ -45,7 +45,7 @@ __device__ __forceinline__ PatchResult record_in_cta_window(void* userdata, u64 
         return kPatchSuccess;
     }
     // Every thread of a warp sees the same CTA, so the warp leaves together.
-    const u32 cta = linear_cta();
+    const u64 cta = linear_cta();
     if (cta - buffer->cta_first >= buffer->cta_count) {
         return kPatchSuccess;
     }
@@ -53,7 +53,7 @@ __device__ __forceinline__ PatchResult record_in_cta_window(void* userdata, u64 
 }
 
 template <int Site>
-__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u32 cta, u64 pc,
+__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u64 cta, u64 pc,
                                                        u64 address, u32 width, u8 space,
                                                        u8 kind) {
 #if __CUDA_ARCH__ >= 700
@@ -66,22 +66,19 @@ __device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u3
     const u32 thread = linear_thread();
     const u32 lane = thread % kWarpSize;
     const u32 leader = __ffs(mask) - 1;
-    u32 slot = 0;
+    u64 slot = 0;
     if (lane == leader) {
-        slot = atomicAdd(&buffer->counters->count, 1u);
+        slot = atomicAdd(&buffer->taken, 1ull);
     }
     slot = __shfl_sync(mask, slot, leader);
     if (slot >= buffer->capacity) {
-        if (lane == leader) {
-            atomicAdd(&buffer->counters->dropped, 1u);
-        }
         return kPatchSuccess;
     }
     Record& out = buffer->records[slot];
     out.addr[lane] = address;
     if (lane == leader) {
         out.pc = pc;
-        out.cta = cta;
+        out.cta = static_cast<u32>(cta);
         out.warp = thread / kWarpSize;
         out.mask = mask;
         out.width = static_cast<u16>(width);
@@ -135,17 +132,31 @@ extern "C" __device__ __noinline__ PatchResult LaneScopeMatrixAccess(
     return record_in_cta_window<4>(userdata, pc, address, accessSize, kShared, kind);
 }
 
-// Every thread of the grid counts its exit, after its records, so the host knows when a
-// launch has finished without a wait.
+// Every thread of the grid counts its exit after its records. The host sees the exits of each
+// 64th part of the threads, which tell it that the launch still runs, and the last warp to exit
+// gives it the records taken and then every exit, which tell it that the launch has finished.
 extern "C" __device__ __noinline__ PatchResult LaneScopeBlockExit(void* userdata, u64 /*pc*/) {
     LaunchHeader* buffer = static_cast<LaunchHeader*>(userdata);
     if (buffer == nullptr) {
         return kPatchSuccess;
     }
+    // The records of this warp reach the host before its exit counts.
     __threadfence_system();
     const u32 mask = __activemask();
     if (linear_thread() % kWarpSize == static_cast<u32>(__ffs(mask) - 1)) {
-        atomicAdd(&buffer->counters->exited, static_cast<u64>(__popc(mask)));
+        const u64 threads = static_cast<u64>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x *
+                            blockDim.y * blockDim.z;
+        const u64 part = threads / 64 + 1;
+        const u64 lanes = __popc(mask);
+        const u64 before = atomicAdd(&buffer->exits, lanes);
+        const u64 after = before + lanes;
+        if (after == threads) {
+            buffer->counters->count = atomicAdd(&buffer->taken, 0ull);
+            __threadfence_system();
+            atomicMax(&buffer->counters->exited, threads);
+        } else if (after / part != before / part) {
+            atomicMax(&buffer->counters->exited, after);
+        }
     }
     return kPatchSuccess;
 }

@@ -237,8 +237,9 @@ def suggest(
         raise ValueError(NO_LAUNCH_FACTS)
     inferred = None
     passed_over = []
+    searches = searches or ranking.SearchCache()
     if buffer is None:
-        pc = worst_shared_pc(trace) if pc is None else pc
+        pc = worst_shared_pc(searches.shared_rows(trace)) if pc is None else pc
         found = ranking.search_instruction(trace, pc, launch_resources, searches)
         chosen = found.best
         line = trace.source_line(pc)

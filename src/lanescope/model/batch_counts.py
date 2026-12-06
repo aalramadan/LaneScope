@@ -1,9 +1,11 @@
+import copy
 import dataclasses
+import functools
 from collections.abc import Callable
 
 import numpy as np
 
-from lanescope.model import async_copy, global_memory, shared_memory
+from lanescope.model import async_copy, shared_memory
 from lanescope.model.global_memory import SECTOR_BYTES
 from lanescope.model.shared_memory import BANKS, WAVEFRONT_BYTES, WORD_BYTES
 from lanescope.trace import WARP_SIZE, WIDTHS, Kind, Space, Trace
@@ -27,6 +29,36 @@ _FIRST_HALF = np.array(shared_memory._HALVES[0])
 _SECOND_HALF = np.array(shared_memory._HALVES[1])
 _LANES_PER_BLOCK = len(shared_memory._FOURS[0])
 _FIRST_HALF_BLOCKS = len(shared_memory._HALVES[0]) // _LANES_PER_BLOCK
+# The most phases of one row: the quarters of a 16-byte access or the matrices of an ldmatrix.
+_MOST_GROUPS = WARP_SIZE // _MATRIX_LANES
+# Copy rows compare every two lanes, which takes 32 times the memory of the row.
+_COPY_CHUNK_ROWS = 1024
+_LANE_NUMBERS = _LANES.astype(np.uint64)
+# _EARLIER[i, j] tells whether lane j comes before lane i.
+_EARLIER = _LANES[None, :] < _LANES[:, None]
+_EIGHT = async_copy.GROUP_LANES
+# The lanes of the eight of each lane from the nearest, the later one first on a tie, as
+# shared_memory._nearest_reader picks a lane with data.
+_NEAREST_IN_EIGHT = np.array(
+    [
+        sorted(
+            range(lane // _EIGHT * _EIGHT, lane // _EIGHT * _EIGHT + _EIGHT),
+            key=lambda other, lane=lane: (abs(other - lane), other < lane),
+        )
+        for lane in _LANES.tolist()
+    ]
+)
+# Bit k of _SECTOR_MAP_BITS[s, t] tells whether sector map k of async_copy takes sector s to t.
+_SECTOR_MAP_BITS = np.array(
+    [
+        [
+            sum(1 << k for k, mapping in enumerate(async_copy.SECTOR_MAPS) if mapping[s] == t)
+            for t in range(async_copy.SECTORS)
+        ]
+        for s in range(async_copy.SECTORS)
+    ],
+    dtype=np.uint8,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,75 +71,343 @@ class RowCounts:
     conflicts: np.ndarray
 
 
+class RowShapes:
+    """What the counts of some rows of a trace read besides their lane addresses.
+
+    These are the space, kind, width, and active lanes of each row, the rule of its opcode,
+    and the other side of each copy. The counts follow from them and the addresses alone,
+    therefore one RowShapes counts its rows under many layouts.
+    """
+
+    def __init__(self, trace: Trace, rows: np.ndarray | None = None) -> None:
+        picked = np.arange(len(trace)) if rows is None else np.asarray(rows, dtype=np.intp)
+        self.addresses = trace.addr[picked]
+        self.active = trace.active()[picked]
+        self.width = trace.width[picked]
+        self.arch = str(trace.metadata.get("arch", ""))
+        opcodes = _row_opcodes(trace, picked)
+        self.opcode_names, codes = np.unique(np.array(opcodes, dtype=str), return_inverse=True)
+        self.codes = codes.reshape(-1)
+        names = self.opcode_names.tolist()
+
+        def flags(test: Callable[[str], bool]) -> np.ndarray:
+            return np.array([test(name) for name in names], dtype=bool)[self.codes]
+
+        matrix = flags(lambda code: _opcode_base(code) in shared_memory._MATRIX_OPCODES)
+        atomic_code = flags(lambda code: _opcode_base(code) == shared_memory._ATOMIC_OPCODE)
+        copy_code = flags(lambda code: _opcode_base(code) == shared_memory._ASYNC_COPY_OPCODE)
+        self.bypass = flags(lambda code: _BYPASS in code)
+        self.swap = flags(lambda code: shared_memory._SWAP_SUFFIX in code)
+        self.matrices = np.select(
+            [flags(lambda code: code.endswith(".4")), flags(lambda code: code.endswith(".2"))],
+            [4, 2],
+            1,
+        )
+        space, kind = trace.space[picked], trace.kind[picked]
+        shared = space == Space.SHARED
+        self.atomic = shared & ~matrix & ((kind == Kind.ATOMIC) | atomic_code)
+        merging = np.isin(self.width, list(shared_memory._MERGE_SPANS)) & (kind == Kind.LOAD)
+        stores = copy_code & (kind == Kind.STORE)
+        self.distinct = shared & ~matrix & ~self.atomic & ~stores & ~merging
+        self.loads = shared & ~matrix & ~self.atomic & merging
+        self.matrix = shared & matrix
+        self.copies = shared & ~matrix & ~self.atomic & stores
+        self.sources, self.sourced = _lane_columns(trace.copy_sources, picked)
+        self.copy_rows = shared & np.isin(picked, list(trace.copy_sources))
+        self.destinations, self.destined = _lane_columns(trace.copy_destinations, picked)
+        # Only the global side of a 16-byte cp.async that bypasses L1 counts from its writes.
+        self.writes = (
+            ~shared
+            & self.bypass
+            & (self.width == async_copy.ROW_BYTES)
+            & np.isin(picked, list(trace.copy_destinations))
+        )
+        self.sectors = ~shared & ~self.writes
+        # The shared row of each global row of a copy among the picked rows, else -1.
+        self.partners = np.full(picked.size, -1, dtype=np.intp)
+        copy_rows = np.flatnonzero(self.copy_rows)
+        place = dict(zip(picked[copy_rows].tolist(), copy_rows.tolist(), strict=True))
+        partners = trace.copy_partners
+        for index in np.flatnonzero(self.writes).tolist():
+            self.partners[index] = place.get(partners.get(int(picked[index]), -1), -1)
+        self._repeats: dict[int, RowShapes] = {}
+
+    def __len__(self) -> int:
+        return len(self.width)
+
+    def counts(self, addresses: np.ndarray | None = None) -> RowCounts:
+        """Return the counts of the rows at their recorded addresses or at the ones given.
+
+        The addresses given may hold several layouts of the rows one after another, the
+        rows of each layout in their order.
+        """
+        if addresses is None:
+            return self._count(self.addresses)
+        return self._repeated(len(addresses) // max(len(self), 1))._count(addresses)
+
+    def copy_read_excess(self, addresses: np.ndarray | None = None) -> np.ndarray:
+        """Return the excess sectors of the global reads of each cp.async that writes a shared row.
+
+        Every other row gets zero, as global_memory.copy_reads gives it no reads. The
+        addresses are those that counts takes.
+        """
+        if addresses is not None:
+            return self._repeated(len(addresses) // max(len(self), 1))._read_excess(addresses)
+        return self._read_excess(self.addresses)
+
+    @functools.cached_property
+    def counts_by_banks(self) -> bool:
+        """Return whether bank_counts counts every row.
+
+        That holds for plain, atomic, and matrix accesses of four bytes or more on shared memory.
+        """
+        plain = (self.distinct | self.atomic | self.matrix) & (self.width >= WORD_BYTES)
+        return bool(plain.all())
+
+    def bank_counts(self, addresses: np.ndarray) -> RowCounts:
+        """Return what counts gives for addresses that keep the lanes of a layout change apart.
+
+        The counts then follow from the bank of the first word of each lane alone, which is
+        faster. The addresses may hold several layouts of the rows one after another. Each
+        must move whole accesses and keep apart the lanes that the recorded addresses keep
+        apart, as every layout change does, and counts_by_banks must hold.
+        """
+        # The repeated shapes take the phases of these rows in place of finding them again.
+        _ = self._bank_groups
+        return self._repeated(len(addresses) // max(len(self), 1))._count_banks(addresses)
+
+    def _count_banks(self, addresses: np.ndarray) -> RowCounts:
+        _, _, _, needed = self._bank_groups
+        lanes, cells, phases = self._bank_cells
+        flat = addresses.reshape(-1)
+        found = [
+            cells[word]
+            + ((flat[at] // np.uint64(WORD_BYTES) + np.uint64(word)) % np.uint64(BANKS)).astype(
+                np.intp
+            )
+            for word, at in enumerate(lanes)
+        ]
+        count = len(self)
+        passes = np.bincount(np.concatenate(found), minlength=count * phases * BANKS)
+        passes = passes.reshape(count, phases, BANKS).max(axis=2)
+        achieved = passes.sum(axis=1)
+        ideal = np.where(
+            self.atomic,
+            needed,
+            np.minimum(needed, np.where(self.matrix, (passes > 0).sum(axis=1), achieved)),
+        )
+        conflicts = np.maximum(passes - 1, 0).sum(axis=1)
+        # A compare-and-swap repeats every pass, its ideal included.
+        repeats = np.where(self.atomic & self.swap, 2, 1)
+        achieved, ideal, conflicts = achieved * repeats, ideal * repeats, conflicts * repeats
+        return RowCounts(achieved, ideal, np.maximum(achieved - ideal, 0), conflicts)
+
+    @functools.cached_property
+    def _bank_cells(self) -> tuple[list[np.ndarray], list[np.ndarray], int]:
+        """Return the lanes of each word that count, the cell of their phase, and the phases."""
+        groups, live, words, _ = self._bank_groups
+        phases = int(groups.max(initial=0)) + 1
+        cells = ((np.arange(len(self))[:, None] * phases + groups) * BANKS).reshape(-1)
+        lanes = [
+            np.flatnonzero(live & (word < words)[:, None])
+            for word in range(int(words.max(initial=0)))
+        ]
+        return lanes, [cells[at] for at in lanes], phases
+
+    @functools.cached_property
+    def _bank_groups(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return the phase of each lane, the lanes that count, the words of a lane, and the ideal.
+
+        These are what _bank_counts, _atomic_counts, and _matrix_counts find. A lane that
+        shares the address of another lane of its phase adds no word, except in an atomic.
+        """
+        width = self.width.astype(np.int64)
+        plain, atomic = (
+            np.array([lanes.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
+            for lanes in (_GROUP_LANES, _ATOMIC_GROUP_LANES)
+        )
+        lanes = np.select([self.matrix, self.atomic], [_MATRIX_LANES, atomic], plain)
+        groups = _LANES[None, :] // lanes[:, None]
+        moving = self.active & ~(
+            self.matrix[:, None] & (_LANES // _MATRIX_LANES >= self.matrices[:, None])
+        )
+        # Idle lanes sort into a phase of their own past every real one.
+        phases = np.where(moving, groups, _MOST_GROUPS)
+        order = np.lexsort((self.addresses, phases), axis=-1)
+        ordered = np.take_along_axis(self.addresses, order, axis=1)
+        sorted_phases = np.take_along_axis(phases, order, axis=1)
+        repeat = np.zeros(order.shape, dtype=bool)
+        repeat[:, 1:] = (ordered[:, 1:] == ordered[:, :-1]) & (
+            sorted_phases[:, 1:] == sorted_phases[:, :-1]
+        )
+        repeated = np.empty_like(repeat)
+        np.put_along_axis(repeated, order, repeat, axis=1)
+        live = moving & ~(repeated & ~self.atomic[:, None])
+        words = np.maximum(width // WORD_BYTES, 1)
+        needed = -(-self.active.sum(axis=1) * width // WAVEFRONT_BYTES)
+        return groups, live, words, needed
+
+    def _repeated(self, times: int) -> "RowShapes":
+        """Return these shapes repeated for `times` layouts of the rows, one after another."""
+        if times == 1:
+            return self
+        if times not in self._repeats:
+            repeated = copy.copy(self)
+            # The arrays of rows repeat, and the cells of the banks follow the rows anew.
+            for name, value in vars(self).items():
+                if isinstance(value, np.ndarray):
+                    setattr(repeated, name, _tiled(value, times))
+            if "_bank_groups" in vars(self):
+                groups, live, words, needed = self._bank_groups
+                repeated._bank_groups = (
+                    _tiled(groups, times),
+                    _tiled(live, times),
+                    _tiled(words, times),
+                    _tiled(needed, times),
+                )
+            vars(repeated).pop("_bank_cells", None)
+            # Each layout pairs the rows of its own copies.
+            offsets = np.repeat(np.arange(times) * len(self), len(self))
+            repeated.partners = np.where(repeated.partners >= 0, repeated.partners + offsets, -1)
+            repeated._repeats = {}
+            self._repeats[times] = repeated
+        return self._repeats[times]
+
+    def _count(self, addresses: np.ndarray) -> RowCounts:
+        found = np.zeros((4, len(self)), dtype=np.int64)
+        active, width = self.active, self.width
+        zero_pass = shared_memory._zero_pass(self.arch)
+        for positions, chunk_rows, counted in (
+            (
+                self.distinct,
+                _CHUNK_ROWS,
+                lambda at: _bank_counts(addresses[at], active[at], width[at]),
+            ),
+            (
+                self.atomic,
+                _CHUNK_ROWS,
+                lambda at: _atomic_counts(addresses[at], active[at], width[at], self.swap[at]),
+            ),
+            (
+                self.sectors,
+                _CHUNK_ROWS,
+                lambda at: _sector_counts(addresses[at], active[at], width[at]),
+            ),
+            (
+                self.loads,
+                _CHUNK_ROWS,
+                lambda at: _load_counts(addresses[at], active[at], width[at], self.arch),
+            ),
+            (
+                self.matrix,
+                _CHUNK_ROWS,
+                lambda at: _matrix_counts(addresses[at], active[at], width[at], self.matrices[at]),
+            ),
+            (
+                self.copies,
+                _COPY_CHUNK_ROWS,
+                lambda at: self._copy_store_counts(addresses, at, zero_pass),
+            ),
+            (
+                self.writes,
+                _COPY_CHUNK_ROWS,
+                lambda at: _write_sector_counts(
+                    addresses[at], active[at], *self._written(addresses, at)
+                ),
+            ),
+        ):
+            rows = np.flatnonzero(positions)
+            for start in range(0, rows.size, chunk_rows):
+                at = rows[start : start + chunk_rows]
+                found[:, at] = counted(at)
+        return RowCounts(*found)
+
+    def _written(self, addresses: np.ndarray, at: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the shared address of each lane of the global copy rows, and its presence."""
+        partners = self.partners[at]
+        known = partners >= 0
+        place = np.where(known, partners, 0)
+        lanes = np.where(known[:, None], addresses[place], self.destinations[at])
+        present = np.where(known[:, None], self.active[place], self.destined[at])
+        return lanes, present
+
+    def _copy_store_counts(self, addresses: np.ndarray, at: np.ndarray, zero_pass: bool):
+        """Return the counts of the shared rows of a cp.async, on the scalar model where needed."""
+        lanes, active, width = addresses[at], self.active[at], self.width[at]
+        sources, sourced = self.sources[at], self.sourced[at]
+        found = np.zeros((4, at.size), dtype=np.int64)
+        rows = (width == async_copy.ROW_BYTES) & self.bypass[at]
+        through = np.flatnonzero(~rows)
+        if through.size:
+            found[:, through] = _through_l1_counts(
+                lanes[through],
+                active[through],
+                width[through],
+                sources[through],
+                sourced[through],
+                zero_pass,
+            )
+        bypass = np.flatnonzero(rows)
+        if bypass.size:
+            counts, unknown = _bypass_copy_counts(
+                lanes[bypass], active[bypass], sources[bypass], sourced[bypass], zero_pass
+            )
+            found[:, bypass] = counts
+            scalar = bypass[unknown]
+            if scalar.size:
+                found[:, scalar] = self._scalar_copy_counts(addresses, at[scalar])
+        return found
+
+    def _scalar_copy_counts(self, addresses: np.ndarray, at: np.ndarray) -> np.ndarray:
+        """Return the counts of copy rows on the scalar model, once per distinct row."""
+        columns = (
+            self.codes[at],
+            addresses[at],
+            self.active[at],
+            self.sources[at],
+            self.sourced[at],
+        )
+        keys = np.column_stack([column.astype(np.uint64) for column in columns])
+        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        counts = np.zeros((4, first.size), dtype=np.int64)
+        for index, row in enumerate(at[first].tolist()):
+            lanes = _lane_tuple(addresses[row], self.active[row])
+            access = shared_memory.analyze(
+                lanes,
+                int(self.width[row]),
+                store=True,
+                arch=self.arch,
+                opcode=str(self.opcode_names[self.codes[row]]),
+                sources=_lane_tuple(self.sources[row], self.sourced[row]),
+            )
+            counts[:, index] = (access.wavefronts, access.ideal, access.excessive, access.conflicts)
+        return counts[:, inverse.reshape(-1)]
+
+    def _read_excess(self, addresses: np.ndarray) -> np.ndarray:
+        found = np.zeros(len(self), dtype=np.int64)
+        rows = np.flatnonzero(self.copy_rows)
+        for start in range(0, rows.size, _COPY_CHUNK_ROWS):
+            at = rows[start : start + _COPY_CHUNK_ROWS]
+            sources, sourced = self.sources[at], self.sourced[at]
+            writes = (self.width[at] == async_copy.ROW_BYTES) & self.bypass[at]
+            by_writes = _write_sector_counts(sources, sourced, addresses[at], self.active[at])[2]
+            by_sectors = _sector_counts(sources, sourced, self.width[at])[2]
+            found[at] = np.where(writes, by_writes, np.where(sourced.any(axis=1), by_sectors, 0))
+        return found
+
+
+def _tiled(rows: np.ndarray, times: int) -> np.ndarray:
+    return np.tile(rows, (times,) + (1,) * (rows.ndim - 1))
+
+
 def row_counts(trace: Trace, rows: np.ndarray | None = None) -> RowCounts:
     """Return what counters.count_row gives for each of the rows, or for every row of the trace.
 
-    The shared row of a cp.async and the global row of a 16-byte one that bypasses L1 go
-    through the scalar model once per distinct pattern. Every other row counts in NumPy.
+    Every row counts in NumPy but the shared row of a 16-byte cp.async that bypasses L1 on
+    an RTX 5070 whose lanes that fill zeros follow no one stride of the lanes with data,
+    which goes through the scalar model once per distinct row.
     """
-    picked = np.arange(len(trace)) if rows is None else np.asarray(rows, dtype=np.intp)
-    found = np.zeros((4, picked.size), dtype=np.int64)
-    if picked.size == 0:
-        return RowCounts(*found)
-    space, kind, width = trace.space[picked], trace.kind[picked], trace.width[picked]
-    addresses, active = trace.addr[picked], trace.active()[picked]
-    opcodes = _row_opcodes(trace, picked)
-    matrix = _opcode_flags(
-        opcodes, lambda code: _opcode_base(code) in shared_memory._MATRIX_OPCODES
-    )
-    atomic_code = _opcode_flags(
-        opcodes, lambda code: _opcode_base(code) == shared_memory._ATOMIC_OPCODE
-    )
-    copy = _opcode_flags(
-        opcodes, lambda code: _opcode_base(code) == shared_memory._ASYNC_COPY_OPCODE
-    )
-    shared = space == Space.SHARED
-    atomic = shared & ~matrix & ((kind == Kind.ATOMIC) | atomic_code)
-    merging = np.isin(width, list(shared_memory._MERGE_SPANS)) & (kind == Kind.LOAD)
-    distinct = shared & ~matrix & ~atomic & ~(copy & (kind == Kind.STORE)) & ~merging
-    loads = shared & ~matrix & ~atomic & merging
-    matrices = np.select(
-        [
-            _opcode_flags(opcodes, lambda code: code.endswith(".4")),
-            _opcode_flags(opcodes, lambda code: code.endswith(".2")),
-        ],
-        [4, 2],
-        1,
-    )
-    arch = str(trace.metadata.get("arch", ""))
-    # Only the global side of a 16-byte cp.async that bypasses L1 counts from its writes.
-    bypass = _opcode_flags(opcodes, lambda code: _BYPASS in code)
-    writes = (
-        ~shared
-        & bypass
-        & (width == async_copy.ROW_BYTES)
-        & np.isin(picked, list(trace.copy_destinations))
-    )
-    sectors = ~shared & ~writes
-    swap = _opcode_flags(opcodes, lambda code: shared_memory._SWAP_SUFFIX in code)
-    for positions, counted in (
-        (np.flatnonzero(distinct), lambda at: _bank_counts(addresses[at], active[at], width[at])),
-        (
-            np.flatnonzero(atomic),
-            lambda at: _atomic_counts(addresses[at], active[at], width[at], swap[at]),
-        ),
-        (np.flatnonzero(sectors), lambda at: _sector_counts(addresses[at], active[at], width[at])),
-        (
-            np.flatnonzero(loads),
-            lambda at: _load_counts(addresses[at], active[at], width[at], arch),
-        ),
-        (
-            np.flatnonzero(shared & matrix),
-            lambda at: _matrix_counts(addresses[at], active[at], width[at], matrices[at]),
-        ),
-    ):
-        for start in range(0, positions.size, _CHUNK_ROWS):
-            at = positions[start : start + _CHUNK_ROWS]
-            found[:, at] = counted(at)
-    scalar = np.flatnonzero(~(distinct | atomic | sectors | loads | (shared & matrix)))
-    if scalar.size:
-        found[:, scalar] = _scalar_counts(trace, picked[scalar], [opcodes[i] for i in scalar])
-    return RowCounts(*found)
+    return RowShapes(trace, rows).counts()
 
 
 def copy_read_excess(trace: Trace) -> np.ndarray:
@@ -115,17 +415,7 @@ def copy_read_excess(trace: Trace) -> np.ndarray:
 
     Every other row gets zero, as global_memory.copy_reads gives it no reads.
     """
-    found = np.zeros(len(trace), dtype=np.int64)
-    rows = np.array(sorted(trace.copy_sources), dtype=np.intp)
-    if rows.size == 0:
-        return found
-    first, inverse = _distinct_copies(trace, rows, _row_opcodes(trace, rows), with_kind=False)
-    excess = np.zeros(first.size, dtype=np.int64)
-    for index, row in enumerate(rows[first].tolist()):
-        reads = global_memory.copy_reads(trace, row)
-        excess[index] = reads.excessive if reads is not None else 0
-    found[rows] = excess[inverse]
-    return found
+    return RowShapes(trace).copy_read_excess()
 
 
 def _bank_counts(
@@ -323,117 +613,296 @@ def _sector_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray)
     return np.stack([sectors, ideal, np.maximum(sectors - ideal, 0), np.zeros_like(sectors)])
 
 
-def _scalar_counts(trace: Trace, rows: np.ndarray, opcodes: list[str]) -> np.ndarray:
-    # The rows of a cp.async go through the scalar model once per distinct pattern.
-    arch = str(trace.metadata.get("arch", ""))
-    found = np.zeros((4, rows.size), dtype=np.int64)
-    shared = trace.space[rows] == Space.SHARED
-    for side in (shared, ~shared):
-        at = np.flatnonzero(side)
-        if at.size == 0:
-            continue
-        picked = rows[at]
-        codes = [opcodes[index] for index in at.tolist()]
-        first, inverse = _distinct_copies(trace, picked, codes, with_kind=True)
-        counts = np.zeros((4, first.size), dtype=np.int64)
-        for index, place in enumerate(first.tolist()):
-            counts[:, index] = _copy_row_counts(trace, int(picked[place]), codes[place], arch)
-        found[:, at] = counts[:, inverse]
+def _through_l1_counts(
+    addresses: np.ndarray,
+    active: np.ndarray,
+    width: np.ndarray,
+    sources: np.ndarray,
+    sourced: np.ndarray,
+    zero_pass: bool,
+) -> np.ndarray:
+    # As shared_memory._async_copy through L1: the lanes that read one global line write
+    # together, in turns that keep equal reads apart, and a bank serves every lane.
+    joins = (width == async_copy.ROW_BYTES) & (active & sourced).any(axis=1) & (not zero_pass)
+    joining = active & ~sourced & joins[:, None]
+    readers = active & ~joining
+    reads = np.where(sourced, sources, width.astype(np.uint64)[:, None] * _LANE_NUMBERS)
+    same = (reads[:, :, None] == reads[:, None, :]) & readers[:, None, :] & _EARLIER
+    turns = same.sum(axis=2).astype(np.uint64)
+    nearest, near = _nearest_lanes(active & sourced)
+    line_shift = np.uint64(6)
+    keys = np.where(
+        readers,
+        reads // np.uint64(WAVEFRONT_BYTES) << line_shift | turns << np.uint64(1),
+        np.where(
+            near,
+            np.take_along_axis(sources, nearest, axis=1) // np.uint64(WAVEFRONT_BYTES)
+            << line_shift,
+            _LANE_NUMBERS // np.uint64(_EIGHT) << line_shift | np.uint64(1),
+        ),
+    )
+    found = np.zeros((4, width.size), dtype=np.int64)
+    for size in np.unique(width).tolist():
+        at = np.flatnonzero(width == size)
+        unit = max(size, WORD_BYTES)
+        units = addresses[at] // np.uint64(unit) % np.uint64(WAVEFRONT_BYTES // unit)
+        achieved, conflicts, phases = _unit_passes(
+            keys[at], active[at], units, WAVEFRONT_BYTES // unit
+        )
+        needed = -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES)
+        found[0, at] = achieved
+        found[1, at] = np.minimum(needed, phases)
+        found[3, at] = conflicts
+    found[2] = np.maximum(found[0] - found[1], 0)
     return found
 
 
-def _copy_row_counts(trace: Trace, row: int, opcode: str, arch: str) -> tuple[int, int, int, int]:
-    # A move of every lane by whole 128-byte lines keeps the banks, the equal words, and the
-    # offsets inside global lines, therefore a row counts as its lanes moved to the origin.
-    lanes = _moved_to_origin(trace.lane_addresses(row))
-    if trace.space[row] != Space.SHARED:
-        copied = global_memory.copy_sectors(lanes, _moved_to_origin(trace.copy_destinations[row]))
-        return copied.sectors, copied.ideal, copied.excessive, 0
-    sources = trace.copy_sources.get(row)
-    if sources is not None and _every_lane_has_source(lanes, sources):
-        sources = _moved_to_origin(sources)
-    kind = int(trace.kind[row])
-    access = shared_memory.analyze(
-        lanes,
-        int(trace.width[row]),
-        store=kind == Kind.STORE,
-        atomic=kind == Kind.ATOMIC,
-        arch=arch,
-        opcode=opcode,
-        sources=sources,
-    )
-    return access.wavefronts, access.ideal, access.excessive, access.conflicts
-
-
-def _distinct_copies(
-    trace: Trace, rows: np.ndarray, opcodes: list[str], with_kind: bool
+def _bypass_copy_counts(
+    addresses: np.ndarray,
+    active: np.ndarray,
+    sources: np.ndarray,
+    sourced: np.ndarray,
+    zero_pass: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return the first of each class of copy rows that count alike, and the class of each row.
+    """Return the counts of 16-byte copies that bypass L1, and the rows left to the scalar model.
 
-    Rows of one class share the opcode, width, and kind, their lanes moved to the origin by
-    whole lines, and the other side of the copy, moved alike when every active lane has it.
+    As shared_memory._async_copy_rows, a GPU with a zero pass writes every active lane of a
+    copy with a lane that fills zeros before the data, by global lines. Without one, such a
+    lane takes the address of the stride of the lanes with data.
     """
-    active = trace.active()[rows]
-    lanes = _origin_lanes(trace.addr[rows], active)
-    shared = trace.space[rows] == Space.SHARED
-    other, known = _other_sides(trace, rows, shared)
-    present = other != _NO_WORD
-    # A lane without a global address does not move with the others, which keeps them in place.
-    moves = shared & known & ~(active & ~present).any(axis=1) | ~shared
-    other = np.where(moves[:, None], _origin_lanes(other, present), other)
-    _, codes = np.unique(np.array(opcodes, dtype=object).astype(str), return_inverse=True)
-    columns = [codes.reshape(-1), trace.width[rows], known, shared]
-    if with_kind:
-        columns.append(trace.kind[rows])
-    keys = np.column_stack([np.column_stack(columns).astype(np.uint64), lanes, other])
-    found = np.ascontiguousarray(keys).view(np.dtype((np.void, keys.shape[1] * 8))).reshape(-1)
-    _, first, inverse = np.unique(found, return_index=True, return_inverse=True)
-    return first, inverse.reshape(-1)
+    left = np.zeros(len(addresses), dtype=bool)
+    if zero_pass:
+        zeros = active & ~sourced
+    else:
+        sources, sourced, left = _layout_sources(sources, sourced, active)
+        zeros = np.zeros_like(active)
+    same_address = (addresses[:, :, None] == addresses[:, None, :]) & active[:, None, :]
+    first = same_address.argmax(axis=2)
+    data = active & ~zeros & ~np.take_along_axis(zeros, first, axis=1)
+    quads = addresses // np.uint64(async_copy.ROW_BYTES) % np.uint64(async_copy.ROWS_PER_LINE)
+    found = np.zeros((4, len(addresses)), dtype=np.int64)
+    with_zeros = zeros.any(axis=1)
+    if with_zeros.any():
+        nearest, near = _nearest_lanes(active & ~zeros)
+        lines = sources // np.uint64(WAVEFRONT_BYTES)
+        keys = np.where(
+            zeros,
+            np.where(
+                near,
+                np.take_along_axis(lines, nearest, axis=1) << np.uint64(1),
+                _LANE_NUMBERS // np.uint64(_EIGHT) << np.uint64(1) | np.uint64(1),
+            ),
+            lines << np.uint64(1),
+        )
+        achieved, conflicts, _ = _unit_passes(
+            keys, active & with_zeros[:, None], quads, async_copy.ROWS_PER_LINE
+        )
+        found[0] += achieved
+        found[3] += conflicts
+    achieved, conflicts, rows = _copy_wave_passes(addresses, data, sources, sourced)
+    found[0] += achieved
+    found[3] += conflicts
+    every_row = (active & (first == _LANES)).sum(axis=1)
+    found[1] = -(-rows // async_copy.ROWS_PER_LINE)
+    found[1] += np.where(with_zeros, -(-every_row // async_copy.ROWS_PER_LINE), 0)
+    found[2] = np.maximum(found[0] - found[1], 0)
+    return found, left
 
 
-def _origin_lanes(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
-    # The lanes moved down by whole 128-byte lines until the lowest active one sits in the
-    # first line, with _NO_WORD for each inactive lane.
-    lowest = np.where(active, addresses, _NO_WORD).min(axis=1)
-    base = np.where(active.any(axis=1), lowest // np.uint64(WAVEFRONT_BYTES), 0)
-    moved = addresses - base[:, None] * np.uint64(WAVEFRONT_BYTES)
-    return np.where(active, moved, _NO_WORD)
+def _layout_sources(
+    sources: np.ndarray, sourced: np.ndarray, active: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    # As async_copy.layout_sources when the lanes with data follow one stride or one lane
+    # alone has data. The rows whose lanes with data follow none come back as left.
+    data = active & sourced
+    count = data.sum(axis=1)
+    missing = (active & ~sourced).any(axis=1) & (count > 0)
+    every = np.arange(len(sources))
+    first = data.argmax(axis=1)
+    later = data.copy()
+    later[every, first] = False
+    second = later.argmax(axis=1)
+    start = sources[every, first]
+    gap = (sources[every, second] - start).view(np.int64)
+    span = np.maximum(second - first, 1)
+    lone = count == 1
+    step = np.where(lone, async_copy.ROW_BYTES, gap // span)
+    offsets = (step[:, None] * (_LANES - first[:, None])).view(np.uint64)
+    expected = start[:, None] + offsets
+    follows = (lone | (gap % span == 0)) & ~(data & (sources != expected)).any(axis=1)
+    filled = active & ~sourced & (missing & follows)[:, None]
+    return np.where(filled, expected, sources), sourced | filled, missing & ~follows
 
 
-def _other_sides(
-    trace: Trace, rows: np.ndarray, shared: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the addresses of the other side of each copy row, and whether the trace has it."""
-    found = np.full((rows.size, WARP_SIZE), _NO_WORD, dtype=np.uint64)
-    known = np.zeros(rows.size, dtype=bool)
-    arrays: dict[tuple[int | None, ...], np.ndarray] = {}
-    sides = (trace.copy_sources, trace.copy_destinations)
-    for index, (row, on_shared) in enumerate(zip(rows.tolist(), shared.tolist(), strict=True)):
-        lanes = sides[0 if on_shared else 1].get(row)
-        if lanes is None:
+def _copy_wave_passes(
+    addresses: np.ndarray, data: np.ndarray, sources: np.ndarray, sourced: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the passes and conflicts of the writes of 16-byte copies, and their rows.
+
+    The writes are those of async_copy.copies on the lanes with data, in wavefronts as
+    async_copy.wavefronts makes them. Each wavefront takes as many passes as the most rows
+    that its writes fill in one bank.
+    """
+    rows = addresses // np.uint64(async_copy.ROW_BYTES)
+    # A lane without its global address reads the row of its lane number.
+    reads = np.where(sourced, sources, np.uint64(async_copy.ROW_BYTES) * _LANE_NUMBERS)
+    seen = ((rows[:, :, None] == rows[:, None, :]) & data[:, None, :] & _EARLIER).any(axis=2)
+    new = data & ~seen
+    paired = np.repeat(_formed_pairs(reads, rows, data, seen), 2, axis=1)
+    writes = new & (~paired | (_LANES % 2 == 0))
+    first, second = slice(0, None, 2), slice(1, None, 2)
+    source = np.where(
+        paired, np.repeat(np.minimum(reads[:, first], reads[:, second]), 2, axis=1), reads
+    )
+    row = np.where(paired, np.repeat(np.minimum(rows[:, first], rows[:, second]), 2, axis=1), rows)
+    crossed = (reads[:, first] < reads[:, second]) != (rows[:, first] < rows[:, second])
+    one = np.uint64(1)
+    swapped = np.where(
+        paired,
+        np.repeat(crossed, 2, axis=1),
+        reads // np.uint64(async_copy.ROW_BYTES) % 2 != rows % 2,
+    )
+    half = np.where(paired, np.uint64(0), rows % np.uint64(2))
+    groups = (
+        row // np.uint64(async_copy.ROWS_PER_LINE) << np.uint64(3)
+        | paired.astype(np.uint64) << np.uint64(2)
+        | swapped.astype(np.uint64) << one
+        | half
+    )
+    allowed = _SECTOR_MAP_BITS[
+        (source % np.uint64(async_copy.LINE_BYTES) // np.uint64(async_copy.SECTOR_BYTES)).astype(
+            np.intp
+        ),
+        (row % np.uint64(async_copy.ROWS_PER_LINE) // np.uint64(2)).astype(np.intp),
+    ]
+    waves = _copy_wavefronts(writes, source // np.uint64(async_copy.LINE_BYTES), groups, allowed)
+    # The rows of the second lane of a pair come from the write at the first.
+    writers = np.take_along_axis(waves, np.where(paired, _LANES & ~1, _LANES), axis=1)
+    quads = rows % np.uint64(async_copy.ROWS_PER_LINE)
+    achieved, conflicts, _ = _unit_passes(
+        writers.astype(np.uint64), new, quads, async_copy.ROWS_PER_LINE
+    )
+    return achieved, conflicts, new.sum(axis=1)
+
+
+def _formed_pairs(
+    reads: np.ndarray, rows: np.ndarray, lanes: np.ndarray, seen: np.ndarray
+) -> np.ndarray:
+    # Two lanes of a pair write together when they copy the two halves of one global sector
+    # into the two halves of one aligned shared sector, and no earlier write filled either row.
+    first, second = slice(0, None, 2), slice(1, None, 2)
+    sector = np.uint64(async_copy.SECTOR_BYTES)
+    return (
+        lanes[:, first]
+        & lanes[:, second]
+        & ~seen[:, first]
+        & ~seen[:, second]
+        & (reads[:, first] // sector == reads[:, second] // sector)
+        & (reads[:, first] != reads[:, second])
+        & (rows[:, first] // np.uint64(2) == rows[:, second] // np.uint64(2))
+        & (rows[:, first] != rows[:, second])
+    )
+
+
+def _copy_wavefronts(
+    writes: np.ndarray, lines: np.ndarray, groups: np.ndarray, allowed: np.ndarray
+) -> np.ndarray:
+    """Return the wavefront of the write at each lane, or -1 where no write starts.
+
+    Each write joins the first wavefront of its group and global line whose sector maps
+    still allow it, as async_copy.wavefronts does, one lane at a time for all rows at once.
+    """
+    count = len(writes)
+    wave_lines = np.zeros((count, WARP_SIZE), dtype=np.uint64)
+    wave_groups = np.zeros((count, WARP_SIZE), dtype=np.uint64)
+    wave_maps = np.zeros((count, WARP_SIZE), dtype=np.uint8)
+    opened = np.zeros(count, dtype=np.intp)
+    found = np.full((count, WARP_SIZE), -1, dtype=np.intp)
+    for lane in range(WARP_SIZE):
+        rows = np.flatnonzero(writes[:, lane])
+        if rows.size == 0:
             continue
-        known[index] = True
+        maps = allowed[rows, lane]
+        fits = (
+            (_LANES < opened[rows, None])
+            & (wave_lines[rows] == lines[rows, lane, None])
+            & (wave_groups[rows] == groups[rows, lane, None])
+            & (wave_maps[rows] & maps[:, None] != 0)
+        )
+        joined = fits.any(axis=1)
+        wave = np.where(joined, fits.argmax(axis=1), opened[rows])
+        wave_maps[rows, wave] = np.where(joined, wave_maps[rows, wave] & maps, maps)
+        wave_lines[rows, wave] = lines[rows, lane]
+        wave_groups[rows, wave] = groups[rows, lane]
+        opened[rows] += ~joined
+        found[rows, lane] = wave
+    return found
+
+
+def _write_sector_counts(
+    sources: np.ndarray, sourced: np.ndarray, destinations: np.ndarray, destined: np.ndarray
+) -> np.ndarray:
+    # As global_memory.copy_sectors: a 16-byte copy that bypasses L1 reads one sector for
+    # each of its writes, against an ideal of two shared rows to a sector.
+    reading = sourced & destined
+    rows = destinations // np.uint64(async_copy.ROW_BYTES)
+    seen = ((rows[:, :, None] == rows[:, None, :]) & reading[:, None, :] & _EARLIER).any(axis=2)
+    distinct = (reading & ~seen).sum(axis=1)
+    writes = distinct - _formed_pairs(sources, rows, reading, seen).sum(axis=1)
+    ideal = -(-distinct * async_copy.ROW_BYTES // SECTOR_BYTES)
+    return np.stack([writes, ideal, np.maximum(writes - ideal, 0), np.zeros_like(writes)])
+
+
+def _nearest_lanes(candidates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the nearest candidate lane in the eight of each lane, and whether one exists."""
+    ordered = candidates[:, _NEAREST_IN_EIGHT]
+    return _NEAREST_IN_EIGHT[_LANES, ordered.argmax(axis=2)], ordered.any(axis=2)
+
+
+def _unit_passes(
+    keys: np.ndarray, live: np.ndarray, units: np.ndarray, unit_count: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the passes, the conflicts, and the groups of the live lanes of each row.
+
+    The lanes of equal keys form a group, which takes as many passes as the most lanes it
+    puts in one unit of banks, every lane counted.
+    """
+    count = len(keys)
+    ranked = np.where(live, keys, _NO_WORD)
+    order = np.argsort(ranked, axis=1, kind="stable")
+    ordered = np.take_along_axis(ranked, order, axis=1)
+    starts = np.ones(ordered.shape, dtype=np.intp)
+    starts[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
+    groups = np.empty_like(order)
+    np.put_along_axis(groups, order, np.cumsum(starts, axis=1) - 1, axis=1)
+    cells = (np.arange(count)[:, None] * WARP_SIZE + groups) * unit_count + units.astype(np.intp)
+    passes = np.bincount(cells[live], minlength=count * WARP_SIZE * unit_count)
+    passes = passes.reshape(count, WARP_SIZE, unit_count).max(axis=2)
+    return passes.sum(axis=1), np.maximum(passes - 1, 0).sum(axis=1), (passes > 0).sum(axis=1)
+
+
+def _lane_columns(
+    lanes_by_row: dict[int, tuple[int | None, ...]], picked: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the lane addresses that a map gives each picked row, and which lanes have one."""
+    found = np.zeros((picked.size, WARP_SIZE), dtype=np.uint64)
+    present = np.zeros((picked.size, WARP_SIZE), dtype=bool)
+    arrays: dict[tuple[int | None, ...], tuple[np.ndarray, np.ndarray]] = {}
+    for index in np.flatnonzero(np.isin(picked, list(lanes_by_row))).tolist():
+        lanes = lanes_by_row[int(picked[index])]
         if lanes not in arrays:
-            arrays[lanes] = np.array(
-                [_NO_WORD if lane is None else lane for lane in lanes], dtype=np.uint64
+            arrays[lanes] = (
+                np.array([0 if lane is None else lane for lane in lanes], dtype=np.uint64),
+                np.array([lane is not None for lane in lanes], dtype=bool),
             )
-        found[index] = arrays[lanes]
-    return found, known
+        found[index], present[index] = arrays[lanes]
+    return found, present
 
 
-def _moved_to_origin(lanes: tuple[int | None, ...]) -> tuple[int | None, ...]:
-    present = [address for address in lanes if address is not None]
-    if not present:
-        return lanes
-    base = min(present) // WAVEFRONT_BYTES * WAVEFRONT_BYTES
-    return tuple(None if address is None else address - base for address in lanes)
-
-
-def _every_lane_has_source(rows: tuple[int | None, ...], sources: tuple[int | None, ...]) -> bool:
-    # A lane without a global address reads at a fixed offset of its lane number or fills
-    # zeros, neither of which moves with the other sources.
-    return all(
-        source is not None for row, source in zip(rows, sources, strict=True) if row is not None
+def _lane_tuple(addresses: np.ndarray, present: np.ndarray) -> tuple[int | None, ...]:
+    return tuple(
+        int(address) if on else None
+        for address, on in zip(addresses.tolist(), present.tolist(), strict=True)
     )
 
 
@@ -441,11 +910,6 @@ def _row_opcodes(trace: Trace, rows: np.ndarray) -> list[str]:
     pcs, which = np.unique(trace.pc[rows], return_inverse=True)
     codes = [trace.opcode(pc) for pc in pcs.tolist()]
     return [codes[index] for index in which.reshape(-1).tolist()]
-
-
-def _opcode_flags(opcodes: list[str], test: Callable[[str], bool]) -> np.ndarray:
-    flags = {code: test(code) for code in set(opcodes)}
-    return np.array([flags[code] for code in opcodes], dtype=bool)
 
 
 def _opcode_base(opcode: str) -> str:

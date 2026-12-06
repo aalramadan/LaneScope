@@ -357,3 +357,36 @@ def test_copies_repeated_by_whole_lines_and_by_part_of_one_count_as_the_scalar_m
 def test_row_counts_of_no_rows_are_empty():
     found = batch_counts.row_counts(demos.transpose_trace(), np.array([], dtype=np.intp))
     assert found.achieved.shape == (0,)
+
+
+@pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
+def test_copy_rows_of_every_form_count_in_numpy_as_the_scalar_model(arch):
+    rng = random.Random(23)
+    accesses = []
+    for index in range(1500):
+        accesses += copy_accesses(rng, index // 4, index % 4)
+    opcodes = {f"{pc:#x}": opcode for pc, (opcode, _) in COPY_OPCODES.items()}
+    trace = Trace.from_accesses(accesses, {"opcodes": opcodes, "arch": arch})
+    found = batch_counts.row_counts(trace)
+    expected = np.array([count_row(trace, row) for row in range(len(trace))]).reshape(-1, 4)
+    for column, name in enumerate(("achieved", "ideal", "excessive", "conflicts")):
+        np.testing.assert_array_equal(getattr(found, name), expected[:, column], err_msg=name)
+
+
+@pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
+def test_bank_counts_of_a_moved_layout_equal_the_counts_of_its_addresses(arch):
+    trace = generated_trace(5, arch)
+    shapes = batch_counts.RowShapes(trace)
+    plain = (shapes.distinct | shapes.atomic | shapes.matrix) & (shapes.width >= 4)
+    rows = trace.select(np.flatnonzero(plain))
+    shapes = batch_counts.RowShapes(rows)
+    assert shapes.counts_by_banks
+    units = rows.addr // np.uint64(16)
+    distinct, inverse = np.unique(units, return_inverse=True)
+    target = np.random.default_rng(5).permutation(3 * distinct.size)[: distinct.size]
+    moved = target.astype(np.uint64)[inverse.reshape(units.shape)] * np.uint64(16)
+    moved += rows.addr % np.uint64(16)
+    twice = np.concatenate([moved, rows.addr])
+    by_banks, by_addresses = shapes.bank_counts(twice), shapes.counts(twice)
+    for name in ("achieved", "ideal", "excessive", "conflicts"):
+        np.testing.assert_array_equal(getattr(by_banks, name), getattr(by_addresses, name))

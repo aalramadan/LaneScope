@@ -15,7 +15,6 @@ from lanescope.fixes.layouts import (
     buffer_choices,
     lanes_inside,
     later_shift,
-    rows_of_instructions,
     split_pcs,
 )
 from lanescope.model import batch_counts, launch_limits
@@ -230,6 +229,8 @@ class SearchCache:
         self._trace: Trace | None = None
         self._shared = Trace.from_accesses([])
         self._searches: dict[tuple[Buffer, bool], LayoutSearch | ValueError] = {}
+        self._judged: dict[InstructionKey, bool] = {}
+        self._instructions: tuple[list[InstructionKey], np.ndarray] | None = None
 
     def shared_rows(self, trace: Trace) -> Trace:
         """Return the shared rows of the trace with the metadata that their counts read.
@@ -242,9 +243,31 @@ class SearchCache:
                 key: trace.metadata[key] for key in COUNTED_METADATA if key in trace.metadata
             }
             lean = dataclasses.replace(trace, metadata=counted)
-            self._trace, self._searches = trace, {}
+            self._trace, self._searches, self._judged = trace, {}, {}
+            self._instructions = None
             self._shared = lean.select(lean.space == Space.SHARED)
         return self._shared
+
+    def dependent_rows(self, picked: np.ndarray) -> np.ndarray:
+        """Return the rows of the instructions of the picked rows that follow the input values.
+
+        The rows are those of shared_rows, of the trace it last took. Each instruction is
+        judged once on all its rows and no other instruction.
+        """
+        shared = self._shared
+        if self._instructions is None:
+            keys = np.column_stack([shared.pc, shared.space, shared.kind, shared.width])
+            found, group = np.unique(keys.astype(np.uint64), axis=0, return_inverse=True)
+            self._instructions = [tuple(key) for key in found.tolist()], group.reshape(-1)
+        named, group = self._instructions
+        wanted = np.unique(group[picked])
+        unknown = [index for index in wanted.tolist() if named[index] not in self._judged]
+        if unknown:
+            rows = shared.select(np.isin(group, unknown))
+            found = data_dependent(rows, count_instructions(rows))
+            self._judged |= {named[index]: named[index] in found for index in unknown}
+        follows = np.array([self._judged.get(key, False) for key in named], dtype=bool)
+        return follows[group] & np.isin(group, wanted)
 
     def search(
         self,
@@ -261,7 +284,7 @@ class SearchCache:
         if (buffer, values) not in self._searches:
             try:
                 launch = launch_check(trace, launch_resources)
-                self._searches[buffer, values] = _search(shared, buffer, launch, values)
+                self._searches[buffer, values] = _search(shared, buffer, launch, values, self)
             except ValueError as error:
                 self._searches[buffer, values] = error
         found = self._searches[buffer, values]
@@ -362,16 +385,23 @@ def search(
     return (searches or SearchCache()).search(trace, buffer, launch_resources)
 
 
-def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None, values: bool) -> LayoutSearch:
+def _search(
+    trace: Trace,
+    buffer: Buffer,
+    launch: LaunchCheck | None,
+    values: bool,
+    searches: SearchCache,
+) -> LayoutSearch:
     """Return the search of a buffer in the shared rows of a trace.
 
     `values` ranks the changes on the recorded values of the instructions that follow the
     input values as well. Otherwise the ranking counts the other instructions alone.
+    `searches` judges the instructions of these rows, which it holds.
     """
     on_buffer = lanes_inside(trace, buffer).any(axis=1)
     if not on_buffer.any():
         raise ValueError("no shared access of the trace falls inside the buffer")
-    dependent = on_buffer & _dependent_rows(trace, on_buffer)
+    dependent = on_buffer & searches.dependent_rows(on_buffer)
     fixed = on_buffer & ~dependent
     ranks_dependent = values or not fixed.any()
     changes: list[Change | None] = [
@@ -397,7 +427,9 @@ def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None, values: bo
     if found_values is not None:
         shortlist = SHORTLIST if ranks_dependent else FIXED_SHORTLIST
         exact = found_values.exact(
-            _value_choices(counted, estimates, fitting, found_values, shortlist)
+            _value_choices(
+                counted if fixed_counts else None, estimates, fitting, found_values, shortlist
+            )
         )
     if ranks_dependent:
         assert found_values is not None
@@ -441,7 +473,8 @@ def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None, values: bo
     best = changes.index(better[0].change) if better else 0
     instructions: list[DependentInstruction] = []
     if found_values is not None:
-        exact |= found_values.exact([best])
+        if best not in exact:
+            exact |= found_values.exact([best])
         instructions = found_values.dependent_instructions(exact, best, changes, len(fitting))
     return LayoutSearch(
         buffer=buffer,
@@ -505,7 +538,7 @@ def _counts_above(
 
 
 def _value_choices(
-    counted: Sequence[tuple[np.ndarray, ...] | None],
+    counted: Sequence[tuple[np.ndarray, ...] | None] | None,
     estimates: Sequence[tuple[np.ndarray, ...] | None],
     fitting: list[int],
     found: "_ValueCounts",
@@ -515,18 +548,19 @@ def _value_choices(
 
     These are the best `shortlist` changes of the estimates by the excess of each instruction
     that follows the input values, of all of them, and of every row they count, and the best
-    change of the other rows.
+    change of the other rows, which `counted` gives, or None without other rows.
     """
     if not fitting:
         return [0]
     excess = np.array([estimates[place][1] for place in fitting])  # type: ignore[index]
-    others = np.array([counted[place][1].sum() for place in fitting])  # type: ignore[index]
     picked = excess[:, found.dependent_groups]
     orders = [*picked.T, picked.sum(axis=1), excess.sum(axis=1)]
     chosen = {
         fitting[at] for order in orders for at in np.argsort(order, kind="stable")[:shortlist]
     }
-    chosen.add(fitting[int(np.argmin(others))])
+    if counted is not None:
+        others = [counted[place][1].sum() for place in fitting]  # type: ignore[index]
+        chosen.add(fitting[int(np.argmin(others))])
     return [0, *sorted(chosen)]
 
 
@@ -550,7 +584,7 @@ def search_instruction(
     searches = searches or SearchCache()
     shared = searches.shared_rows(trace)
     # A search from an instruction that follows the input values ranks on the recorded values.
-    values = bool(_dependent_rows(shared, shared.pc == pc).any())
+    values = bool(searches.dependent_rows(shared.pc == pc).any())
     found: list[LayoutSearch | None] = []
     error = None
     for buffer in buffer_choices(shared, pc):
@@ -631,7 +665,10 @@ class _CandidateCounts:
         # weighted by its repeats. Recordings repeat each access in many CTAs.
         rows, self.classes = row_classes(accesses)
         self.accesses = accesses.select(rows)
+        self.shapes = batch_counts.RowShapes(self.accesses)
         self.lanes = BufferLanes(self.accesses, buffer)
+        # Most accesses count from the bank of each lane alone, which a change finds faster.
+        self.by_banks = self.shapes.counts_by_banks
         groups = np.zeros(len(accesses), dtype=np.intp) if groups is None else groups
         # Whole repeats keep the product in integers, which NumPy sums without BLAS threads.
         self.repeats = np.zeros((len(rows), int(groups.max(initial=0)) + 1), dtype=np.int64)
@@ -647,9 +684,11 @@ class _CandidateCounts:
         stands for the layout as it lies. With a label per row, the excess per label follows.
         """
         found: list[tuple[np.ndarray, ...] | None] = [None] * len(changes)
-        for places, stacked in self._stacks(changes):
-            # Every row is a shared access, as only those fall inside a buffer.
-            measured = batch_counts.row_counts(stacked)
+        for places, moved in self._stacks(changes):
+            if self.by_banks:
+                measured = self.shapes.bank_counts(moved)
+            else:
+                measured = self.shapes.counts(moved)
             achieved = self._per_change(measured.achieved, len(places))
             excessive = self._per_change(measured.excessive, len(places))
             rows = measured.excessive.reshape(len(places), -1)
@@ -668,8 +707,8 @@ class _CandidateCounts:
         found = [0] * len(changes)
         if not self.accesses.copy_sources:
             return found
-        for places, stacked in self._stacks(changes):
-            reads = self._per_change(batch_counts.copy_read_excess(stacked), len(places))
+        for places, moved in self._stacks(changes):
+            reads = self._per_change(self.shapes.copy_read_excess(moved), len(places))
             for index, place in enumerate(places):
                 found[place] = int(round(reads[index].sum()))
         return found
@@ -679,8 +718,8 @@ class _CandidateCounts:
 
     def _stacks(
         self, changes: Sequence[Change | None]
-    ) -> Generator[tuple[list[int], Trace], None, None]:
-        """Yield the changes that fit, by their place, with the rows they move, stacked.
+    ) -> Generator[tuple[list[int], np.ndarray], None, None]:
+        """Yield the changes that fit, by their place, with the addresses of their moves stacked.
 
         One count of many changes spares the setup of a count per change, which costs more
         than the count of the few rows of a buffer.
@@ -695,21 +734,10 @@ class _CandidateCounts:
                 continue
             places.append(place)
             if len(moves) == per_stack:
-                yield places, self._stacked(moves)
+                yield places, np.concatenate(moves)
                 places, moves = [], []
         if moves:
-            yield places, self._stacked(moves)
-
-    def _stacked(self, moves: list[np.ndarray]) -> Trace:
-        """Return the accesses once per move, each copy with the addresses of its move."""
-        rows = len(self.accesses)
-        stacked = self.accesses.select(np.tile(np.arange(rows), len(moves)))
-        sources = self.accesses.copy_sources
-        # Trace.select keeps the global side of each copy for one row, and a stack repeats it.
-        stacked.__dict__["copy_sources"] = {
-            copy * rows + row: lanes for copy in range(len(moves)) for row, lanes in sources.items()
-        }
-        return stacked.with_addresses(np.concatenate(moves))
+            yield places, np.concatenate(moves)
 
 
 class _ValueCounts:
@@ -854,14 +882,3 @@ class _ValueCounts:
         counts = np.zeros(len(self.instructions) * self.warp_count)
         counts[: by_label.size] = by_label
         return counts.reshape(len(self.instructions), self.warp_count)
-
-
-def _dependent_rows(trace: Trace, on_buffer: np.ndarray) -> np.ndarray:
-    """Return the rows of the instructions of the buffer whose conflicts follow the input values."""
-    # The judgment of an instruction reads all its rows and no other instruction.
-    instructions = trace.select(rows_of_instructions(trace, on_buffer))
-    found = np.zeros(len(trace), dtype=bool)
-    for pc, space, kind, width in data_dependent(instructions, count_instructions(instructions)):
-        place = (trace.pc == pc) & (trace.space == space)
-        found |= place & (trace.kind == kind) & (trace.width == width)
-    return found

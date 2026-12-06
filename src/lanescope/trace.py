@@ -117,8 +117,15 @@ class Trace:
         )
 
     def active(self) -> np.ndarray:
-        """Return a boolean array of shape (rows, 32) that marks the active lanes."""
-        return (self.mask.astype(np.uint64)[:, None] & _LANE_BITS) != 0
+        """Return a read-only boolean array of shape (rows, 32) that marks the active lanes."""
+        return self._active_lanes
+
+    @functools.cached_property
+    def _active_lanes(self) -> np.ndarray:
+        # Analyses ask for the lanes of one trace many times, and no one changes a column.
+        lanes = (self.mask.astype(np.uint64)[:, None] & _LANE_BITS) != 0
+        lanes.flags.writeable = False
+        return lanes
 
     def lane_addresses(self, row: int) -> tuple[int | None, ...]:
         """Return the address of each lane of one row, with None for inactive lanes."""
@@ -171,9 +178,14 @@ class Trace:
         The rows of a cp.async keep the addresses of the other side of the copy even when
         the subset leaves that side out.
         """
-        picked = dataclasses.replace(
-            self, **{name: getattr(self, name)[rows] for name in _COLUMN_DTYPES}
-        )
+        # The rows of a checked trace pass every check, the metadata included, which costs
+        # more than the subset for a kernel with many source lines.
+        picked = object.__new__(Trace)
+        for name in _COLUMN_DTYPES:
+            object.__setattr__(picked, name, getattr(self, name)[rows])
+        object.__setattr__(picked, "metadata", self.metadata)
+        if picked.pc.ndim != 1:
+            raise ValueError("rows must be a mask or an array of row numbers")
         new_index = {int(old): new for new, old in enumerate(np.arange(len(self))[rows])}
         for name in ("copy_sources", "copy_destinations"):
             picked.__dict__[name] = {
@@ -441,7 +453,9 @@ def _check_trace_columns(trace: Trace) -> None:
     if (trace.mask == 0).any():
         raise ValueError("every row needs at least one active lane")
     # CUDA faults on misaligned accesses, so a misaligned lane marks a broken trace.
-    misaligned = trace.active() & (trace.addr % trace.width[:, None].astype(np.uint64) != 0)
+    # Every width is a power of two, and a mask tests alignment faster than a remainder.
+    masks = trace.width[:, None].astype(np.uint64) - np.uint64(1)
+    misaligned = trace.active() & (trace.addr & masks != 0)
     if misaligned.any():
         row = int(np.argwhere(misaligned)[0][0])
         raise ValueError(

@@ -1,4 +1,5 @@
 import dataclasses
+import functools
 
 import numpy as np
 
@@ -11,6 +12,7 @@ MAX_OFFSET_BITS = 48
 MAX_OFFSET = 1 << MAX_OFFSET_BITS
 # Later buffers keep the alignment of the widest access, 16 bytes.
 ALIGNMENT = 16
+_MASK_BITS = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -311,16 +313,27 @@ class BufferLanes:
         split = [size for size in self.widths if not change.keeps_whole(size)]
         if split:
             self._refuse(np.isin(self.trace.width[self.rows], split), change, "splits")
-        moved = np.uint64(self.buffer.start) + change.move(self.offsets)
-        misaligned = moved & self.width_masks != 0
+        # Lanes of many rows share an offset, which moves once.
+        offsets, masks, inverse = self._distinct_offsets
+        moved = np.uint64(self.buffer.start) + change.move(offsets)
+        misaligned = moved & masks != 0
         if misaligned.any():
-            self._refuse(misaligned, change, "misaligns")
+            self._refuse(misaligned[inverse], change, "misaligns")
         addresses = self.trace.addr.copy()
-        addresses[self.rows, self.lanes] = moved
+        addresses[self.rows, self.lanes] = moved[inverse]
         shift = later_shift(self.buffer, change)
         if shift:
             addresses[self.above] += np.uint64(shift)
         return addresses
+
+    @functools.cached_property
+    def _distinct_offsets(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the distinct offsets and width masks of the lanes inside, and each lane's own."""
+        # Offsets stay below 2**48 and width masks below 16, which packs both in one integer.
+        packed = self.offsets << np.uint64(_MASK_BITS) | self.width_masks
+        found, inverse = np.unique(packed, return_inverse=True)
+        mask = np.uint64((1 << _MASK_BITS) - 1)
+        return found >> np.uint64(_MASK_BITS), found & mask, inverse.reshape(-1)
 
     def _refuse(self, lanes: np.ndarray, change: Change, verb: str) -> None:
         row = int(self.rows[np.argmax(lanes)])

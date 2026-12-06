@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 
+from lanescope.commands.argument_types import MAX_CAPACITY
 from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, version_text
 from lanescope.cuda.toolchain import Toolchain, cache_folder, find_toolchain
@@ -20,6 +21,9 @@ from lanescope.trace import Kind, Space, Trace
 
 TRACE_NAME = re.compile(r"trace-(\d+)")
 SUMMARY = "validation.json"
+# A check of a program records every CTA of each launch by default, as Nsight Compute counts them.
+EVERY_CTA = (0, 1 << 30)
+DEFAULT_CAPACITY = 1 << 18
 # Each layout kernel of the bench with the plain kernel it is predicted from, its change,
 # and the opcodes of its shared stores and loads.
 PREDICTIONS = (
@@ -227,12 +231,18 @@ def validate_program(
     arch: str | None = None,
     tools: Toolchain | None = None,
     progress: Callable[[str], None] | None = None,
+    capacity: int = DEFAULT_CAPACITY,
+    ctas: tuple[int, int] = EVERY_CTA,
+    launches: int = 0,
 ) -> pathlib.Path:
     """Record a program, profile it with Nsight Compute, and compare the two launch by launch.
 
-    Both tools see every CTA of each launch of the kernels whose names hold `kernel`,
-    so a small run of the program keeps the check fast. Returns the path of the summary.
-    `progress` hears the name of each stage as it starts, as for the bench.
+    Both tools see each launch of the kernels whose names hold `kernel`, up to the first
+    `launches` of each kernel when it is above zero. The recorder keeps `capacity` records
+    of the CTAs `ctas` of each launch, every CTA by default, as Nsight Compute counts
+    them. A recording whose record buffer filled up stops the check before the profile.
+    Returns the path of the summary. `progress` hears the name of each stage as it starts,
+    as for the bench.
     """
     progress = progress or _quiet
     tools = tools or find_toolchain()
@@ -250,7 +260,16 @@ def validate_program(
     progress("recording")
     build = build_recorder(out_dir / "build", arch, tools, cache=cache_folder())
     record_dir = out_dir / "record"
-    if capture.record_command(command, build, record_dir, ctas=(0, 1 << 30), kernel=kernel) != 0:
+    status = capture.record_command(
+        command,
+        build,
+        record_dir,
+        capacity=capacity,
+        ctas=ctas,
+        kernel=kernel,
+        launches=launches,
+    )
+    if status != 0:
         raise ValidationError(f"the recorded run failed. Its launch files are in {record_dir}.")
     paths = capture.import_recording(record_dir, tools.disassemblers)
     if not paths:
@@ -258,17 +277,25 @@ def validate_program(
             f"the recorder saw no launch of a kernel whose name holds {kernel!r}."
         )
     traces = [Trace.load(path) for path in paths]
+    _stop_on_dropped_records(traces)
     names = [str(trace.metadata.get("kernel", "")) for trace in traces]
     report = out_dir / "ncu" / "program.ncu-rep"
     progress("nsight")
-    _profile_with_ncu(tools, command, report, kernel)
+    if launches:
+        # No kernel had more recorded launches, and a later run would profile none.
+        launches = max(collections.Counter(names).values())
+    _profile_with_ncu(tools, command, report, kernel, launches)
     progress("comparing")
-    kernels = counter_comparison.read_report(report)
+    if launches:
+        found = [counter_comparison.read_report(_nth_report(report, n)) for n in range(launches)]
+        kernels = _in_launch_order(names, found)
+    else:
+        kernels = counter_comparison.read_report(report)
     counter_comparison.dump_source_counters(kernels, out_dir / "ncu-metrics.json")
-    launches, problems = _match_launch(traces, kernels, names, names)
+    paired, problems = _match_launch(traces, kernels, names, names)
     rows = [
         row
-        for launch in launches
+        for launch in paired
         if launch.trace is not None and launch.counters is not None
         for row in counter_comparison.compare_launch_counters(
             launch.index, launch.trace, launch.counters
@@ -278,15 +305,63 @@ def validate_program(
     # mangled one.
     labels = [
         launch.counters.kernel.split("(")[0].strip() if launch.counters else name
-        for launch, name in zip(launches, names, strict=True)
+        for launch, name in zip(paired, names, strict=True)
     ]
     lines = [f"# LaneScope validation of {' '.join(command)} on {gpu}", ""]
-    lines += [*_trace_lines(traces, labels), ""]
+    lines += [*_trace_lines(traces, labels), *_cta_lines(traces, ctas), ""]
     if not tools.disassemblers:
         lines += [capture.NO_DISASSEMBLER, ""]
     lines += [*problems, "", *_metric_lines(kernels), ""]
     lines += [*_summary_lines(rows, []), "", *_mismatch_lines(rows, labels)]
     return _write_validation_files(out_dir, lines, rows, [])
+
+
+def _stop_on_dropped_records(traces: list[Trace]) -> None:
+    """Raise ValidationError when a full record buffer left accesses out of a launch.
+
+    Counts with accesses left out fall short of those of Nsight Compute, which a comparison
+    would report as misses. The error names the capacity that the largest launch needs.
+    """
+    lost = [trace for trace in traces if int(trace.metadata.get("dropped", 0))]
+    if not lost:
+        return
+    dropped = sum(int(trace.metadata["dropped"]) for trace in lost)
+    needed = max(
+        int(trace.metadata.get("records", 0)) + int(trace.metadata["dropped"]) for trace in lost
+    )
+    largest = min(MAX_CAPACITY, capture.largest_capacity())
+    advice = (
+        f"The largest launch needs --capacity {needed}. Run lanescope validate again with "
+        f"--capacity {needed}, or on a smaller run of the program."
+        if needed <= largest
+        else f"The largest launch needs {needed:,} records, more than the {largest:,} that one "
+        "launch can keep. Check a smaller run of the program, such as one on a smaller input."
+    )
+    raise ValidationError(
+        f"the record buffer filled up in {len(lost)} of {_launches(len(traces))} and left out "
+        f"{dropped:,} accesses, therefore their counts would fall short of those of Nsight "
+        f"Compute. {advice}"
+    )
+
+
+def _cta_lines(traces: list[Trace], ctas: tuple[int, int]) -> list[str]:
+    """Return the line on the launches whose CTAs a --ctas range left out, if any."""
+    first, count = ctas
+    cut = sum(
+        first > 0 or first + count < math.prod(trace.metadata.get("grid") or [0])
+        for trace in traces
+    )
+    if not cut:
+        return []
+    return [
+        f"The recorder kept CTAs {first} to {first + count - 1} of each launch, while Nsight "
+        f"Compute counts every CTA, therefore the counts of {_launches(cut)} with more CTAs "
+        "fall short."
+    ]
+
+
+def _launches(count: int) -> str:
+    return f"{count} launch{'' if count == 1 else 'es'}"
 
 
 def _quiet(stage: str) -> None:
@@ -400,17 +475,67 @@ def predict_layouts(launches: list[Launch]) -> list[Prediction]:
 
 
 def _profile_with_ncu(
-    tools: Toolchain, command: list[str], report: pathlib.Path, kernel: str = ""
+    tools: Toolchain,
+    command: list[str],
+    report: pathlib.Path,
+    kernel: str = "",
+    launches: int = 0,
 ) -> None:
+    """Profile the launches of a program whose kernel names hold `kernel` into `report`.
+
+    With `launches` above zero, Nsight Compute profiles only the first `launches` of each
+    kernel, as the recorder keeps them. It counts launches per kernel only for a single
+    invocation, therefore each invocation takes a run of its own and a report of its own,
+    which _nth_report names.
+    """
     report.parent.mkdir(parents=True, exist_ok=True)
+    (report.parent / "ncu.log").unlink(missing_ok=True)
+    pattern = f".*{re.escape(kernel)}.*" if kernel else ".*"
+    if not launches:
+        # The recorder keeps a launch when any part of its mangled name holds the text, and
+        # Nsight Compute matches the whole name, by default without namespaces or parameters.
+        names = ["--kernel-name-base", "mangled", "--kernel-name", f"regex:{pattern}"]
+        _run_ncu(tools, command, report, names if kernel else [])
+        return
+    # The fields of a kernel id end at each colon, which the pattern therefore leaves out.
+    pattern = pattern.replace(":", ".")
+    for index in range(launches):
+        names = ["--kernel-name-base", "mangled", "--kernel-id", f"::regex:{pattern}:{index + 1}"]
+        _run_ncu(tools, command, _nth_report(report, index), names)
+
+
+def _nth_report(report: pathlib.Path, index: int) -> pathlib.Path:
+    """Return the report of the launch `index` (from 0) of each kernel beside `report`."""
+    return report.with_name(f"{report.stem}-launch-{index + 1}{report.suffix}")
+
+
+def _in_launch_order(
+    names: list[str], reports: list[list[counter_comparison.KernelCounters]]
+) -> list[counter_comparison.KernelCounters]:
+    """Return the counters of reports that each hold one launch of every kernel, in the order
+    of the recorded launches, which `names` gives by their kernel.
+
+    Counters that no recorded launch takes follow at the end, where the pairing names them.
+    """
+    pending = [list(found) for found in reports]
+    seen: collections.Counter[str] = collections.Counter()
+    ordered = []
+    for name in names:
+        index = seen[name]
+        seen[name] += 1
+        found = pending[index] if index < len(pending) else []
+        match = next(
+            (item for item in found if name in (item.mangled, item.kernel.split("(")[0].strip())),
+            None,
+        )
+        if match is not None:
+            found.remove(match)
+            ordered.append(match)
+    return ordered + [item for found in pending for item in found]
+
+
+def _run_ncu(tools: Toolchain, command: list[str], report: pathlib.Path, names: list[str]) -> None:
     assert tools.ncu is not None
-    # The recorder keeps a launch when any part of its mangled name holds the text, and
-    # Nsight Compute matches the whole name, by default without namespaces or parameters.
-    names = (
-        ["--kernel-name-base", "mangled", "--kernel-name", f"regex:.*{re.escape(kernel)}.*"]
-        if kernel
-        else []
-    )
     # The source counters hold every count the comparison reads. The full set of sections
     # makes a report of a few gigabytes for a thousand launches, too large to load.
     result = subprocess.run(
@@ -418,7 +543,8 @@ def _profile_with_ncu(
          "--force-overwrite", *names, "--export", str(report), *command],
         capture_output=True, text=True, check=False,
     )  # fmt: skip
-    (report.parent / "ncu.log").write_text(result.stdout + result.stderr)
+    with (report.parent / "ncu.log").open("a") as log:
+        log.write(result.stdout + result.stderr)
     if "ERR_NVGPUCTRPERM" in result.stdout + result.stderr:
         raise ValidationError(
             "Nsight Compute has no access to the GPU counters. On WSL2, enable "

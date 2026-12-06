@@ -235,3 +235,29 @@ def unlisted_transpose():
     """Return the transpose as a recorder that could not read its instruction listing saves it."""
     trace = demos.transpose_trace()
     return dataclasses.replace(trace, metadata=trace.metadata | {"listing": False})
+
+
+def write_kernel_times(folder, kernel, block=(32, 8, 1), static=CROWDED_STATIC_BYTES, dynamic=0):
+    """Write kernel-times.json for one kernel of one round with one launch configuration."""
+    resources = {
+        "block": list(block),
+        "static_shared_bytes": static,
+        "dynamic_shared_bytes": dynamic,
+        "registers": 32,
+        "launches": 1,
+    }
+    times = {
+        "launches": [1],
+        "nanoseconds": [1_000],
+        "shortest": 1_000,
+        "longest": 1_000,
+        "launch_resources": [resources],
+    }
+    written = {"format": 1, "rounds": 1, "kernels": {kernel: times}}
+    (folder / "kernel-times.json").write_text(json.dumps(written))
+
+
+@pytest.fixture(scope="session")
+def timed():
+    """Return the function that writes the kernel times of one kernel into a folder."""
+    return write_kernel_times

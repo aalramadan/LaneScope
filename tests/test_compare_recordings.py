@@ -362,3 +362,65 @@ def test_compare_markdown_gives_every_number_of_its_text_in_whole_tables(sides, 
     assert len(tables) == 3
     assert all(len(widths) == 1 for widths in tables)
     assert "``pipe\\|and`tick``" in markdown
+
+
+def store_recording(folder, command=("./app",), **options):
+    """Write the run.json and recording.json that lanescope record leaves in a folder."""
+    settings = {"kernel": "", "ctas": [0, 64], "capacity": 1 << 18, "launches": 0} | options
+    run = {"format": 1, "command": list(command), "cwd": "/"} | settings
+    (folder / "run.json").write_text(json.dumps(run))
+    manifest = {"format": 1, "kernel": settings["kernel"], "ctas": settings["ctas"]}
+    manifest |= {"launch_limit": settings["launches"], "unfinished": []}
+    (folder / "recording.json").write_text(json.dumps(manifest))
+
+
+def test_compare_says_in_its_header_what_a_partial_recording_left_out(sides, capsys):
+    before, after = sides
+    store_recording(before)
+    store_recording(after, ctas=[0, 8])
+    assert main(["compare", str(before), str(after)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == [
+        f"before: {before}, no kernel times",
+        f"after: {after}, no kernel times",
+        "Partial recording: the first 8 CTAs of each launch.",
+    ]
+    assert main(["compare", str(before), str(after), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["partial_recordings"]["before"] == []
+    assert data["partial_recordings"]["after"][0]["ctas"] == [0, 8]
+
+
+def test_compare_of_two_complete_recordings_with_the_same_run_prints_no_warning(sides, capsys):
+    before, after = sides
+    store_recording(before)
+    store_recording(after)
+    assert main(["compare", str(before), str(after)]) == 0
+    out, err = capsys.readouterr()
+    assert "Partial" not in out
+    assert err == ""
+
+
+def test_compare_warns_about_recordings_of_different_commands_and_record_options(sides, capsys):
+    before, after = sides
+    store_recording(before, command=("./app", "--n", "64"))
+    store_recording(after, command=("./app", "--n", "128"), kernel="gemm", launches=2)
+    assert main(["compare", str(before), str(after)]) == 0
+    err = capsys.readouterr().err
+    assert (
+        "lanescope: the two recordings ran different commands, ./app --n 64 before and ./app "
+        "--n 128 after. Their counts compare only where the two runs do the same work."
+    ) in err
+    assert (
+        "lanescope: the two recordings used different record options: no --kernel before and "
+        "--kernel gemm after, no --launches before and --launches 2 after. Their counts compare "
+        "only over the same kernels, CTAs, and launches."
+    ) in err
+
+
+def test_compare_warns_when_a_recording_is_compared_with_itself(sides, capsys):
+    before, _ = sides
+    assert main(["compare", str(before), str(before) + "/"]) == 0
+    assert f"lanescope: before and after name the same recording, {before}, therefore" in (
+        capsys.readouterr().err
+    )

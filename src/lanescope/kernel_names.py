@@ -24,6 +24,7 @@ _UNPAIRED = re.compile(
 )
 # c++filt comes with binutils, cu++filt with the CUDA toolkit, and llvm-cxxfilt with LLVM.
 DEMANGLERS = ("c++filt", "cu++filt", "llvm-cxxfilt")
+NO_RECURSION_LIMIT = "--no-recursion-limit"
 _readable: dict[str, str] = {}
 
 
@@ -38,16 +39,27 @@ def readable(names: Iterable[str]) -> dict[str, str]:
     ]
     tool = demangler() if missing else None
     if tool:
-        try:
-            done = subprocess.run(
-                [str(tool)], input="\n".join(missing), capture_output=True, text=True, timeout=30
-            )
-        except (OSError, subprocess.SubprocessError):
-            done = None
-        lines = done.stdout.splitlines() if done and done.returncode == 0 else []
+        # c++filt gives up on names nested deeper than its default limit, such as a template of
+        # a few hundred arguments, unless the limit is off. cu++filt knows no such option.
+        lines = _demangled(tool, missing, [NO_RECURSION_LIMIT]) or _demangled(tool, missing, [])
         if len(lines) == len(missing):
             _readable.update(zip(missing, lines, strict=True))
     return {name: _readable.get(name, name) for name in names}
+
+
+def _demangled(tool: pathlib.Path, names: list[str], options: list[str]) -> list[str]:
+    """Return the lines of a demangler for the names, or none when it fails."""
+    try:
+        done = subprocess.run(
+            [str(tool), *options],
+            input="\n".join(names),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return done.stdout.splitlines() if done.returncode == 0 else []
 
 
 def demangler(tools: Toolchain | None = None) -> pathlib.Path | None:

@@ -231,7 +231,7 @@ def program_check(monkeypatch, tmp_path, counters):
     monkeypatch.setattr(
         validate,
         "_profile_with_ncu",
-        lambda tools, command, report, kernel="": calls.append(kernel),
+        lambda tools, command, report, kernel="", launches=0: calls.append(kernel),
     )
     monkeypatch.setattr(validate.counter_comparison, "read_report", lambda report: counters)
     return calls
@@ -428,3 +428,91 @@ def test_measured_counts_skip_a_summary_nested_too_deep_to_read(tmp_path):
     record = write_check(tmp_path, [])
     (tmp_path / "validation.json").write_text("[" * 100_000 + "]" * 100_000)
     assert validate.measured_counts(record / "trace-0.npz", "transpose") is None
+
+
+def test_validating_a_program_passes_its_record_options_to_the_recorder(
+    tmp_path, offline_check, monkeypatch
+):
+    counters = counter_comparison.KernelCounters(kernel="k", metrics={}, sass={})
+    program_check(monkeypatch, tmp_path, [counters])
+    given = {}
+
+    def record(command, build, out, **settings):
+        given.update(settings)
+        return 0
+
+    monkeypatch.setattr(validate.capture, "record_command", record)
+    tools = dataclasses.replace(find_toolchain(), ncu=pathlib.Path("ncu"))
+    validate.validate_program(
+        tmp_path / "check", ["./app"], "k", tools=tools, capacity=4096, ctas=(0, 8), launches=2
+    )
+    assert given == {"capacity": 4096, "ctas": (0, 8), "kernel": "k", "launches": 2}
+
+
+def test_validating_a_program_whose_record_buffer_filled_up_stops_with_the_capacity_it_needs(
+    tmp_path, offline_check, monkeypatch
+):
+    profiled = program_check(monkeypatch, tmp_path, [])
+    trace = Trace.load(tmp_path / "trace-0.npz")
+    trace.metadata.update(records=1000, dropped=300)
+    trace.save(tmp_path / "trace-0.npz")
+    tools = dataclasses.replace(find_toolchain(), ncu=pathlib.Path("ncu"))
+    with pytest.raises(validate.ValidationError) as stop:
+        validate.validate_program(tmp_path / "check", ["./app"], tools=tools)
+    assert str(stop.value) == (
+        "the record buffer filled up in 1 of 1 launch and left out 300 accesses, therefore "
+        "their counts would fall short of those of Nsight Compute. The largest launch needs "
+        "--capacity 1300. Run lanescope validate again with --capacity 1300, or on a smaller "
+        "run of the program."
+    )
+    assert profiled == []
+
+
+def test_validating_a_program_on_part_of_its_ctas_says_that_the_counts_fall_short(
+    tmp_path, offline_check, monkeypatch
+):
+    counters = counter_comparison.KernelCounters(kernel="k", metrics={}, sass={})
+    program_check(monkeypatch, tmp_path, [counters])
+    trace = Trace.load(tmp_path / "trace-0.npz")
+    trace.metadata["grid"] = [16, 1, 1]
+    trace.save(tmp_path / "trace-0.npz")
+    tools = dataclasses.replace(find_toolchain(), ncu=pathlib.Path("ncu"))
+    text = validate.validate_program(
+        tmp_path / "check", ["./app"], tools=tools, ctas=(0, 8)
+    ).read_text()
+    assert (
+        "The recorder kept CTAs 0 to 7 of each launch, while Nsight Compute counts every CTA, "
+        "therefore the counts of 1 launch with more CTAs fall short."
+    ) in text
+
+
+NCU_RUNS = """#!/bin/sh
+printf '%s\\n' "$@" >> "$(dirname "$0")/arguments.txt"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --export ]; then touch "$2"; fi
+  shift
+done
+"""
+
+
+def test_profile_of_the_first_launches_of_each_kernel_runs_once_per_launch_number(tmp_path):
+    ncu = tmp_path / "ncu"
+    ncu.write_text(NCU_RUNS)
+    ncu.chmod(0o755)
+    report = tmp_path / "out" / "program.ncu-rep"
+    tools = dataclasses.replace(find_toolchain(), ncu=ncu)
+    validate._profile_with_ncu(tools, ["true"], report, "ns::gemm", launches=2)
+    arguments = (tmp_path / "arguments.txt").read_text().splitlines()
+    ids = [arguments[index + 1] for index, item in enumerate(arguments) if item == "--kernel-id"]
+    assert ids == ["::regex:.*ns..gemm.*:1", "::regex:.*ns..gemm.*:2"]
+    assert (tmp_path / "out" / "program-launch-2.ncu-rep").exists()
+
+
+def test_counters_of_one_report_per_launch_number_follow_the_order_of_the_recorded_launches():
+    def counters(name):
+        return counter_comparison.KernelCounters(kernel=f"{name}(float *)", metrics={}, sass={})
+
+    first = [counters("a"), counters("b")]
+    second = [counters("a")]
+    ordered = validate._in_launch_order(["a", "a", "b"], [first, second])
+    assert ordered == [first[0], second[0], first[1]]

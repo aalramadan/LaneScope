@@ -188,10 +188,19 @@ def test_the_report_names_the_origin_under_the_source_line_of_an_inlined_instruc
 
 def test_suggestions_say_what_each_change_does_to_the_launch(crowded_transpose):
     page = html_report.render_trace_report(crowded_transpose)
-    assert '<tr class="launch"><td colspan="4">Shared memory per block stays at' in page
+    assert '<tr class="launch"><td colspan="4">Shared memory per block stays the same' in page
     assert (
         '<tr class="launch warn"><td colspan="4">Shared memory per block grows from at least '
         "16,000 to at least 16,128 bytes; the SM holds at most 5 blocks in place of 6.</td></tr>"
+    ) in page
+
+
+def test_suggestions_with_measured_launch_resources_say_the_exact_launch(crowded_transpose):
+    resources = [{"block": [32, 8, 1], "static_shared_bytes": 16_000, "dynamic_shared_bytes": 0}]
+    page = html_report.render_trace_report(crowded_transpose, launch_resources=resources)
+    assert (
+        '<tr class="launch warn"><td colspan="4">Shared memory per block grows from 16,000 to '
+        "16,128 bytes; the SM holds 5 blocks in place of 6.</td></tr>"
     ) in page
 
 

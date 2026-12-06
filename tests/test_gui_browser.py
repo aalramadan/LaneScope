@@ -885,3 +885,19 @@ def test_estimated_counts_carry_a_tag_and_one_footnote_per_kind(
             re.compile(r"^Estimated: LaneScope could not read the machine code of the kernel")
         )
         context.close()
+
+
+def test_the_summary_notes_say_what_a_partial_recording_left_out(browser, tmp_path, serve):
+    for index in range(2):
+        demos.transpose_trace().save(tmp_path / f"trace-{index}.npz")
+    manifest = {"format": 1, "kernel": "", "ctas": [0, 8], "launch_limit": 0}
+    (tmp_path / "recording.json").write_text(json.dumps(manifest))
+    with serve([tmp_path]) as server:
+        context = browser.new_context(viewport={"width": 1600, "height": 1000})
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        page.wait_for_selector("#summary-kernels tr")
+        expect(page.locator("#summary-notes li").first).to_have_text(
+            "Partial recording: the first 8 CTAs of each launch."
+        )
+        context.close()

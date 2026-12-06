@@ -84,6 +84,35 @@ def compare_summaries(before: dict, after: dict) -> dict:
             "before": before.get("partial_times", []),
             "after": after.get("partial_times", []),
         },
+        "partial_recordings": {
+            "before": before.get("partial_recordings", []),
+            "after": after.get("partial_recordings", []),
+        },
+        "dropped": {"before": before["dropped"], "after": after["dropped"]},
+    }
+
+
+def recording_differences(before: pathlib.Path, after: pathlib.Path) -> dict:
+    """Return what keeps two sides of a comparison from running the same work.
+
+    `same_recording` is true when the two sides name one folder or file. `commands` gives the
+    stored command of each side when the two differ, and `options` each record option,
+    such as ctas, whose value differs, with its value on each side.
+    """
+    first = summary.recording_settings(times_folder(before))
+    second = summary.recording_settings(times_folder(after))
+    commands = None
+    if "command" in first and "command" in second and first["command"] != second["command"]:
+        commands = {"before": first["command"], "after": second["command"]}
+    options = [
+        {"option": name, "before": first.get(name), "after": second.get(name)}
+        for name in summary.RECORD_OPTIONS
+        if name in first and name in second and first[name] != second[name]
+    ]
+    return {
+        "same_recording": before.resolve() == after.resolve(),
+        "commands": commands,
+        "options": options,
     }
 
 

@@ -579,3 +579,18 @@ def test_the_timer_counts_the_modules_and_launch_resources_of_a_kernel_name(tmp_
     assert used.registers > 0 and used.launches == 4
     # The child started CUDA and left through _exit before any flush of its times.
     assert result["unfinished_processes"] == [1]
+
+
+def test_trace_launch_resources_gives_the_configurations_of_the_kernel_of_a_trace(tmp_path, timed):
+    timed(tmp_path, "transpose", static=4096, dynamic=512)
+    trace = tmp_path / "trace-0.npz"
+    (found,) = kernel_times.trace_launch_resources(trace, {"kernel": "transpose"})
+    assert (found["static_shared_bytes"], found["dynamic_shared_bytes"]) == (4096, 512)
+    assert kernel_times.trace_launch_resources(trace, {"kernel": "other"}) == []
+
+
+def test_trace_launch_resources_are_empty_without_kernel_times_or_with_a_broken_file(tmp_path):
+    trace = tmp_path / "trace-0.npz"
+    assert kernel_times.trace_launch_resources(trace, {"kernel": "k"}) == []
+    (tmp_path / "kernel-times.json").write_text("{")
+    assert kernel_times.trace_launch_resources(trace, {"kernel": "k"}) == []

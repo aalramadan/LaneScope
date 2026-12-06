@@ -189,3 +189,25 @@ def test_short_names_that_would_read_the_same_keep_the_namespaces_that_tell_them
 ):
     found = kernel_names.distinct_short_names(names)
     assert [found[name] for name in names] == shown
+
+
+@pytest.mark.skipif(shutil.which("c++filt") is None, reason="c++filt is needed")
+def test_a_kernel_with_200_template_arguments_reads_as_its_cpp_name(monkeypatch):
+    monkeypatch.setattr(kernel_names, "_readable", {})
+    arguments = "".join(f"Li{value}E" for value in range(200))
+    name = f"_Z20long_template_kernelIfJ{arguments}EEvPT_"
+    shown = kernel_names.readable([name])[name]
+    assert shown.startswith("void long_template_kernel<float, 0, 1, 2,")
+    assert shown.endswith(", 198, 199>(float*)")
+
+
+def test_a_demangler_that_rejects_the_recursion_option_still_demangles(tmp_path, monkeypatch):
+    path = tmp_path / "cu++filt"
+    path.write_text(
+        f"#!{sys.executable}\nimport sys\nif sys.argv[1:]:\n    sys.exit(1)\n"
+        "for line in sys.stdin:\n    print('demangled ' + line.rstrip('\\n'))\n"
+    )
+    path.chmod(0o755)
+    monkeypatch.setattr(kernel_names, "_readable", {})
+    monkeypatch.setattr(kernel_names, "demangler", lambda: path)
+    assert kernel_names.readable(["_Z1kv"]) == {"_Z1kv": "demangled _Z1kv"}

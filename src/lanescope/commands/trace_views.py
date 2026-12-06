@@ -5,7 +5,7 @@ import sys
 
 import numpy as np
 
-from lanescope import summary, summary_text, text_view, trace_reports
+from lanescope import kernel_times, summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types
 from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
 from lanescope.trace import Space, Trace
@@ -147,7 +147,7 @@ def print_explanation(args: argparse.Namespace) -> int:
     """Print the counters of every memory instruction of a trace, as explain does."""
     path, _ = pick_trace(args.trace, "explain")
     trace = Trace.load(path)
-    data = trace_reports.explain(trace)
+    data = trace_reports.explain(trace, kernel_times.trace_launch_resources(path, trace.metadata))
     _warn_about_dropped_records(trace)
     if args.json:
         print(json.dumps(data, indent=2))

@@ -20,6 +20,16 @@ UNITS = {
     "sectors": ("Global memory", "sectors", "Scattered accesses"),
 }
 MARK = "*"
+DROPPED_REMEDY = (
+    " Their counts are low. Record again with a larger --capacity or with fewer CTAs, such as "
+    "--ctas 0:8."
+)
+# Marks the time of a kernel name that lanescope time found in several modules.
+MODULES_MARK = "^"
+MODULES_NOTE = (
+    f"{MODULES_MARK} lanescope time found kernels of this name in several modules, such as "
+    "copies of one library, and the time adds up all of them."
+)
 # How the table of kernels can be ordered: by the extra units or by the kernel time.
 ORDERS = ("extra", "time")
 DURATION_UNITS = ((1e9, "s"), (1e6, "ms"), (1e3, "us"))
@@ -116,6 +126,7 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
             )
         ]
     )
+    view.opening += partial_recording_lines(data)
     run_totals = {timed["run"]: timed["total_ns"] for timed in data["times"]}
     for timed in data["times"]:
         of_run = (" of ", Code(timed["run"])) if len(data["runs"]) > 1 else ()
@@ -194,7 +205,7 @@ def _kernel_table(
         if run_totals:
             time_ns = kernel["time_ns"]
             row += [
-                "-" if time_ns is None else duration(time_ns),
+                "-" if time_ns is None else duration(time_ns) + modules_mark(kernel),
                 "-" if time_ns is None else percent(time_ns, run_totals.get(kernel["run"], 0)),
             ]
         mark = f"({several:,} instances)" if several > 1 else ""
@@ -203,7 +214,14 @@ def _kernel_table(
         table.under.append((f"and {_plural(len(ranked) - limit, 'more kernel')}",))
     if not by_time:
         table.footnotes += _left_out_kernels(data["kernels"], unit, memory)
+    if run_totals and any(modules_mark(kernel) for kernel in ranked[:limit]):
+        table.footnotes.append((MODULES_NOTE,))
     return table
+
+
+def modules_mark(entry: dict) -> str:
+    """Return the mark beside the time of a kernel whose name several modules share, or ""."""
+    return f" {MODULES_MARK}" if (entry.get("time_modules") or 1) > 1 else ""
 
 
 def _left_out_kernels(kernels: list[dict], unit: str, memory: str) -> list[Sentence]:
@@ -331,21 +349,108 @@ def _timing_step(data: dict) -> list[Sentence]:
     ]
 
 
+def partial_recording_lines(data: dict) -> list[Sentence]:
+    """Return one line for each run of a summary that its recording holds only in part.
+
+    The line names what the recording left out: kernels, CTAs, launches, and the accesses
+    that a full record buffer dropped, with the remedy for the last. A whole recording
+    gives no line.
+    """
+    scopes = data.get("partial_recordings", [])
+    dropped = data["dropped"]
+    lost: list[Sentence] = []
+    if dropped["traces"]:
+        lost.append(
+            (
+                f"a full record buffer left out {dropped['records']:,} accesses of "
+                f"{_plural(dropped['traces'], 'launch')}",
+            )
+        )
+    remedy = (DROPPED_REMEDY,) if lost else ()
+    if len(data["runs"]) > 1:
+        lines: list[Sentence] = [
+            (
+                "Partial recording of ",
+                Code(scope["run"]),
+                ": ",
+                *_clause_list(_scope_clauses(scope)),
+            )
+            for scope in scopes
+        ]
+        return lines + [("Partial counts: ", *_clause_list(lost), *remedy)] if lost else lines
+    clauses = [clause for scope in scopes for clause in _scope_clauses(scope)] + lost
+    return [("Partial recording: ", *_clause_list(clauses), *remedy)] if clauses else []
+
+
+def partial_recording_notes(data: dict) -> list[str]:
+    """Return the lines of partial_recording_lines as plain text, as the page shows them."""
+    return [_plain_sentence(line) for line in partial_recording_lines(data)]
+
+
+def _scope_clauses(scope: dict) -> list[Sentence]:
+    """Return what one partial recording left out, one clause each."""
+    clauses: list[Sentence] = []
+    if scope["kernel"]:
+        other = f" ({_plural(scope['filtered'], 'launch')} of others left out)"
+        clauses.append(
+            (
+                "only the kernels whose name holds ",
+                Code(scope["kernel"]),
+                other if scope["filtered"] else "",
+            )
+        )
+    if scope["ctas"]:
+        first, count = scope["ctas"]
+        ctas = (
+            f"{_first(count, 'CTA')} of each launch"
+            if first == 0
+            else f"CTAs {first:,} to {first + count - 1:,} of each launch"
+        )
+        clauses.append((ctas,))
+    if scope["beyond_limit"]:
+        clauses.append(
+            (
+                f"{_first(scope['launch_limit'], 'launch')} of each kernel "
+                f"({scope['beyond_limit']:,} later ones left out)",
+            )
+        )
+    counted = (
+        ("memory_limit", "left out by the memory limit of the recorder"),
+        ("allocation_failed", "left out for want of a record buffer"),
+        ("without_patches", "left out in modules that the recorder could not patch"),
+        ("graph_not_recorded", "of CUDA graphs not recorded"),
+        ("unfinished", "unfinished when the program ended"),
+    )
+    clauses += [
+        (f"{_plural(scope[name], 'launch')} {words}",) for name, words in counted if scope[name]
+    ]
+    return clauses
+
+
+def _first(count: int, noun: str) -> str:
+    """Return the first `count` of a noun, such as the first launch or the first 8 CTAs."""
+    return f"the first {noun}" if count == 1 else f"the first {_plural(count, noun)}"
+
+
+def _clause_list(clauses: list[Sentence]) -> Sentence:
+    """Return clauses as one list that ends in a period, such as a, b, and c."""
+    joined: list[Part] = []
+    for index, clause in enumerate(clauses):
+        if index:
+            last = index == len(clauses) - 1
+            joined.append((" and " if len(clauses) == 2 else ", and ") if last else ", ")
+        joined += clause
+    return (*joined, ".")
+
+
 def notes(data: dict) -> list[str]:
-    """Return the warnings of a summary: launches without lines or with lost records, bad files."""
+    """Return the warnings of a summary: launches without lines, bad files, and partial times."""
     found = []
     traces = _plural(data["traces"], "launch")
     if data["without_lines"]:
         found.append(
             f"No source lines in {data['without_lines']} of {traces}. Build the program with "
             "-lineinfo, such as nvcc -lineinfo, to see the line of each instruction."
-        )
-    dropped = data["dropped"]
-    if dropped["traces"]:
-        found.append(
-            f"The record buffer filled up in {dropped['traces']} of {traces} and left out "
-            f"{dropped['records']:,} accesses, therefore their counts are low. Record again "
-            "with a larger --capacity or with fewer CTAs, such as --ctas 0:8."
         )
     if data["unreadable"]:
         found.append(unreadable_files_note(data))
@@ -357,7 +462,31 @@ def notes(data: dict) -> list[str]:
             "times of the whole run."
         )
     found += [unreadable_times_note(unread) for unread in data["unreadable_times"]]
+    found += _timed_beyond_recorded(data)
     return found
+
+
+def _timed_beyond_recorded(data: dict) -> list[str]:
+    """Return the note on the kernels whose timed launches outnumber their recorded ones."""
+    kernels = [
+        instance
+        for kernel in data["kernels"]
+        for instance in kernel["instances"]
+        if (instance.get("timed_launches") or 0) > instance["launches"]
+    ]
+    if not kernels:
+        return []
+    first = kernels[0]
+    which = (
+        f"{_plural(len(kernels), 'kernel')}, such as {printable(first['name'])}"
+        if len(kernels) > 1
+        else printable(first["name"])
+    )
+    return [
+        f"The kernel times count more launches than the recording holds for {which}: "
+        f"{first['timed_launches']:,} timed and {first['launches']:,} recorded. The counts "
+        "cover only the recorded launches, while the time covers all of them."
+    ]
 
 
 def unreadable_files_note(data: dict) -> str:

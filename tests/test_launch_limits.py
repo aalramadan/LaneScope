@@ -268,6 +268,13 @@ def test_verdict_is_over_the_limit_past_the_opt_in_limit():
     )
 
 
+def test_verdict_of_the_same_launch_on_a_lower_bound_reads_as_one_phrase():
+    verdict = layout_verdict(BlockShared(16000, lower_bound=True), 0, 256, LIMITS)
+    assert verdict.sentence.startswith(
+        "Shared memory per block stays the same, at least 16,000 bytes; the SM still holds at most"
+    )
+
+
 def test_verdict_on_a_lower_bound_says_at_least():
     verdict = layout_verdict(BlockShared(6826, lower_bound=True), 128, 32, LIMITS)
     assert verdict.sentence == (

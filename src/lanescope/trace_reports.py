@@ -44,14 +44,15 @@ NO_LAUNCH_FACTS = (
 )
 
 
-def explain(trace: Trace) -> dict:
+def explain(trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()) -> dict:
     """Return the counters of every instruction of a trace, worst first.
 
     Each instruction also tells whether its bank conflicts follow the input values and
     gives the excess of its least and its most conflicted access. `guessed_zero_fill`
     marks counts that rest on an inferred address of a cp.async lane that fills zeros, and
     `without_opcode_rules` the shared counts of a kernel whose instruction listing could not
-    be read. `launch` gives the recorded launch, or None without device facts.
+    be read. `launch` gives the recorded launch, or None without device facts, exact with
+    the `launch_resources` that lanescope time measured for the kernel.
     """
     counters = count_instructions(trace)
     dependent = data_dependent(trace, counters)
@@ -60,7 +61,7 @@ def explain(trace: Trace) -> dict:
     return {
         **_kernel(trace),
         "arch": trace.metadata.get("arch"),
-        "launch": recorded_launch(trace),
+        "launch": recorded_launch(trace, launch_resources),
         "instructions": [
             as_record(trace, counter)
             | _spread(counter, dependent)
@@ -81,9 +82,9 @@ def _kernel(trace: Trace) -> dict:
     }
 
 
-def overview(trace: Trace) -> dict:
+def overview(trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()) -> dict:
     """Return the counters of every instruction with the source lines and the totals per unit."""
-    data = explain(trace)
+    data = explain(trace, launch_resources)
     totals: dict[str, dict[str, int]] = {}
     for record in data["instructions"]:
         total = totals.setdefault(

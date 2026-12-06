@@ -12,6 +12,11 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     agents = commands.add_parser(
         "mcp", help="serve the analyses to kernel agents over MCP on stdio"
     )
+    agents.add_argument(
+        "--allow-run",
+        action="store_true",
+        help="add the tools record and time, which run programs on this machine",
+    )
     agents.set_defaults(run=_mcp)
 
     window = commands.add_parser("gui", help="explore traces and try fixes in the browser")
@@ -43,7 +48,7 @@ def _mcp(args: argparse.Namespace) -> int:
     # therefore waits until the command runs.
     from lanescope import mcp_server
 
-    mcp_server.serve()
+    mcp_server.serve(args.allow_run)
     return 0
 
 

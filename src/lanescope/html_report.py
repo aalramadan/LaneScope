@@ -1,4 +1,6 @@
 import html
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from lanescope import __version__, text_view, trace_reports
 from lanescope.fixes import ranking
@@ -52,8 +54,13 @@ DARK = {
 }
 
 
-def render_trace_report(trace: Trace, limit: int = 20) -> str:
-    """Return the HTML report of a trace, with grids for at most `limit` instructions."""
+def render_trace_report(
+    trace: Trace, limit: int = 20, launch_resources: Sequence[Mapping[str, Any]] = ()
+) -> str:
+    """Return the HTML report of a trace, with grids for at most `limit` instructions.
+
+    The `launch_resources` that lanescope time measured make the launch of each fix exact.
+    """
     if limit < 0:
         raise ValueError("the report needs a limit of zero or more instructions")
     counters = worst_first(count_instructions(trace))
@@ -78,7 +85,7 @@ def render_trace_report(trace: Trace, limit: int = 20) -> str:
         parts.append("<p>No instruction exceeds its ideal count.</p>")
     searches = ranking.SearchCache()
     for counter in worst[:limit]:
-        parts.append(_instruction_section(trace, counter, searches))
+        parts.append(_instruction_section(trace, counter, searches, launch_resources))
     if len(worst) > limit:
         parts.append(
             f"<p>{len(worst) - limit} more instructions exceed their ideal count. "
@@ -159,7 +166,10 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
 
 
 def _instruction_section(
-    trace: Trace, counter: InstructionCounters, searches: ranking.SearchCache
+    trace: Trace,
+    counter: InstructionCounters,
+    searches: ranking.SearchCache,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     access = trace.access(counter.worst_row)
     line = trace.source_line(counter.pc)
@@ -186,7 +196,7 @@ def _instruction_section(
             grid = f"{_anchor(counter)}-phase-{number}"
             parts.append(_bank_svg(phase, access.addresses, access.width, grid))
         parts.append(_legend())
-        parts.append(_suggestions(trace, counter.pc, searches))
+        parts.append(_suggestions(trace, counter.pc, searches, launch_resources))
         text = text_view.bank_grid(result, access.addresses)
     else:
         sectors = global_memory.analyze_row(trace, counter.worst_row)
@@ -201,8 +211,16 @@ def _instruction_section(
     return "\n".join(parts)
 
 
-def _suggestions(trace: Trace, pc: int, searches: ranking.SearchCache, limit: int = 3) -> str:
-    data = trace_reports.suggest(trace, pc=pc, limit=limit, searches=searches)
+def _suggestions(
+    trace: Trace,
+    pc: int,
+    searches: ranking.SearchCache,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
+    limit: int = 3,
+) -> str:
+    data = trace_reports.suggest(
+        trace, pc=pc, limit=limit, launch_resources=launch_resources, searches=searches
+    )
     if not data["changes"]:
         none = f"<p>{html.escape(data['note'][0].upper() + data['note'][1:])}.</p>"
         if data["data_dependent"]:

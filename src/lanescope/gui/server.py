@@ -18,7 +18,7 @@ from typing import TypeVar
 
 import numpy as np
 
-from lanescope import __version__, kernel_names, summary, trace_reports
+from lanescope import __version__, kernel_names, kernel_times, summary, summary_text, trace_reports
 from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import Buffer, apply_layout_change, infer_buffer, lanes_inside
 from lanescope.nsight import validate
@@ -79,6 +79,8 @@ class LoadedTrace:
 
     trace: Trace
     overview: dict
+    # The launch configurations that lanescope time measured for the kernel of the trace.
+    launch_resources: Sequence[dict] = ()
     searches: dict[tuple[Buffer | None, int | None], dict] = dataclasses.field(default_factory=dict)
     # The ranking of each buffer, which the instructions on one buffer share.
     rankings: ranking.SearchCache = dataclasses.field(default_factory=ranking.SearchCache)
@@ -88,7 +90,12 @@ class LoadedTrace:
         key = (buffer, pc)
         if key not in self.searches:
             self.searches[key] = trace_reports.suggest(
-                self.trace, buffer, pc, SUGGESTIONS, searches=self.rankings
+                self.trace,
+                buffer,
+                pc,
+                SUGGESTIONS,
+                launch_resources=self.launch_resources,
+                searches=self.rankings,
             )
         return self.searches[key]
 
@@ -225,6 +232,9 @@ class Library:
         runs = {file.run: summary.run_of(file.path) for file in files}
         times, unreadable_times = summary.run_times(runs)
         data = summary.summarize(items, times=times, unreadable_times=unreadable_times)
+        data["partial_recordings"] = summary.run_scopes({name: runs[name] for name in data["runs"]})
+        # The page shows the lines of a partial recording as the summary command words them.
+        data["partial_notes"] = summary_text.partial_recording_notes(data)
         return {"state": "done", "truncated": len(files) == summary.MAX_TRACES} | data
 
     def close(self, timeout: float = 5.0) -> None:
@@ -314,8 +324,10 @@ class Library:
             raise NotFound(f"no listed trace has the id {trace_id}")
         # The counts of a GPU check join the overview, therefore a new check renews the entry too.
         checked = validate.summary_path(item.path)
+        # A new timing of the recording renews the entry, since it makes the launch exact.
+        timed = item.path.parent / kernel_times.TIMES_FILE
         try:
-            key = (item.path, _stamp(item.path), _stamp(checked))
+            key = (item.path, _stamp(item.path), _stamp(checked), _stamp_if_present(timed))
             with self._lock:
                 if key in self._cache:
                     self._cache.move_to_end(key)
@@ -326,7 +338,9 @@ class Library:
             raise NotFound(f"the trace {trace_id} no longer exists") from None
         kernel = str(trace.metadata.get("kernel", ""))
         counts = validate.measured_counts(item.path, kernel, self._check_rows(checked))
-        entry = LoadedTrace(trace, _with_measurements(trace_reports.overview(trace), counts))
+        resources = kernel_times.trace_launch_resources(item.path, trace.metadata)
+        overview = trace_reports.overview(trace, resources)
+        entry = LoadedTrace(trace, _with_measurements(overview, counts), resources)
         with self._lock:
             self._cache[key] = entry
             while len(self._cache) > MAX_CACHED:
@@ -487,7 +501,7 @@ def answer_post(library: Library, path: str, body: object) -> dict:
     loaded = library.load(_field(body, "id", str))
     bounds = _field(body, "buffer", dict)
     buffer = _buffer(_field(bounds, "start", int), _field(bounds, "size", int))
-    return _whatif(loaded.trace, loaded.overview, buffer, body)
+    return _whatif(loaded, buffer, body)
 
 
 def _trace_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
@@ -599,7 +613,8 @@ def _interrupt(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
-def _whatif(trace: Trace, overview: dict, buffer: Buffer, body: dict) -> dict:
+def _whatif(loaded: LoadedTrace, buffer: Buffer, body: dict) -> dict:
+    trace = loaded.trace
     change = trace_reports.change_from_params(body.get("change"))
     change.check(buffer)
     end = buffer.end + change.extra_bytes(buffer)
@@ -608,11 +623,11 @@ def _whatif(trace: Trace, overview: dict, buffer: Buffer, body: dict) -> dict:
             f"the changed buffer would end at byte {end:,}, beyond the {MAX_BLOCK_SHARED:,} bytes "
             "of shared memory that a block can have on any GPU"
         )
-    data = trace_reports.whatif(trace, buffer, change)
+    data = trace_reports.whatif(trace, buffer, change, loaded.launch_resources)
     element = _element_bytes(_widths(trace, buffer))
     data["element_bytes"] = element
     data["forms"] = codegen.layout_change_code(buffer, change, element)
-    data["totals"] = _totals(overview, data["instructions"])
+    data["totals"] = _totals(loaded.overview, data["instructions"])
     row = body.get("row")
     if row is not None:
         if not isinstance(row, int) or isinstance(row, bool):
@@ -805,6 +820,14 @@ def _stamp(path: pathlib.Path | None) -> tuple[int, int] | None:
         return None
     stat = path.stat()
     return stat.st_mtime_ns, stat.st_size
+
+
+def _stamp_if_present(path: pathlib.Path) -> tuple[int, int] | None:
+    """Return the stamp of a file, or None where it does not exist."""
+    try:
+        return _stamp(path)
+    except FileNotFoundError:
+        return None
 
 
 def _static(name: str) -> tuple[int, str, bytes]:

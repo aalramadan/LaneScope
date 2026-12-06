@@ -1,10 +1,17 @@
 import functools
+import json
+import os
 import pathlib
+import signal
+import subprocess
 import sys
 from collections.abc import Callable
 
-from lanescope import __version__, recording_comparison, trace_reports
+import lanescope
+from lanescope import __version__, kernel_times, recording_comparison, trace_reports
+from lanescope.commands import environment_check
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
+from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
 from lanescope.trace import Trace
 
@@ -13,6 +20,17 @@ try:
     from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:  # The MCP SDK is an optional dependency.
     MCPServer = ToolError = None
+
+# A program that runs longer than this under record or time is stopped, unless the call
+# gives another limit.
+DEFAULT_TIMEOUT = 600.0
+# The record tool lists this many traces of a recording, and counts the others.
+LISTED_TRACES = 50
+# The record and time tools run the command line of this package in a process of its own,
+# which keeps the output of the program away from the messages of the protocol.
+LANESCOPE = [sys.executable, "-m", "lanescope"]
+# A failed run quotes this many of the last lines of the error output of its program.
+QUOTED_LINES = 5
 
 
 def explain(trace_path: str) -> dict:
@@ -26,9 +44,11 @@ def explain(trace_path: str) -> dict:
     shared_bytes being a lower bound when lower_bound is true, the blocks per SM with the
     limit of each of shared memory, threads, and the device, limited_by naming those that
     set them, and a sentence to show. It is null for a trace without device facts, such
-    as one recorded by an earlier version.
+    as one recorded by an earlier version. After lanescope time of the recording, the
+    shared memory is the one measured at launch, with lower_bound false.
     """
-    return trace_reports.explain(Trace.load(trace_path))
+    trace, resources = _load(trace_path)
+    return trace_reports.explain(trace, resources)
 
 
 def lanes(trace_path: str, pc: str) -> str:
@@ -84,7 +104,8 @@ def whatif(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
             "for a column layout"
         )
-    return trace_reports.whatif(Trace.load(trace_path), buffer, change)
+    trace, resources = _load(trace_path)
+    return trace_reports.whatif(trace, buffer, change, resources)
 
 
 def suggest(
@@ -126,13 +147,15 @@ def suggest(
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
     buffer = Buffer(buffer_start, buffer_size) if buffer_size else None
+    trace, resources = _load(trace_path)
     return trace_reports.suggest(
-        Trace.load(trace_path),
+        trace,
         buffer,
         int(pc, 0) if pc else None,
         limit,
         element_bytes or None,
         same_launch,
+        resources,
     )
 
 
@@ -150,6 +173,13 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     gives the kernel time of the run. unreadable_times names each kernel-times.json that
     could not be read, whose run keeps its counts without times. A line flags with
     guessed_zero_fill and without_opcode_rules the estimated counts that explain describes.
+    partial_recordings lists each run whose recording left part of the program out: the
+    kernel filter with the launches it left out in filtered, the ctas range when it is not
+    the default, the launch_limit with the later launches it left out in beyond_limit, and
+    the launches left out by memory_limit, allocation_failed, without_patches,
+    graph_not_recorded, and unfinished. dropped counts the accesses that a full record
+    buffer left out. time_modules above 1 marks a kernel name that several modules share,
+    whose time adds up all of them.
     """
     # A negative limit would slice lines off the end of each unit.
     if limit < 0:
@@ -182,27 +212,173 @@ def compare(before_path: str, after_path: str) -> dict:
     one side alone with their kernel. total adds up every kernel of each side. timed gives
     the rounds of each side, or null for a side that lanescope time has not timed.
     unreadable_times names each kernel-times.json that could not be read.
+    partial_recordings and dropped give for each side what its recording left out, as
+    summary does. same_recording is true when the two sides name one recording, commands
+    gives the command of each side when the two differ, and options each record option,
+    such as ctas, that differs. Counts then compare different work.
     """
-    before = recording_comparison.read_side(pathlib.Path(before_path))
-    after = recording_comparison.read_side(pathlib.Path(after_path))
-    return recording_comparison.compare_summaries(before, after)
+    before, after = pathlib.Path(before_path), pathlib.Path(after_path)
+    data = recording_comparison.compare_summaries(
+        recording_comparison.read_side(before), recording_comparison.read_side(after)
+    )
+    return data | recording_comparison.recording_differences(before, after)
+
+
+def record(
+    command: list[str],
+    working_folder: str,
+    out_folder: str,
+    kernel: str = "",
+    ctas: str = "",
+    launches: int = 0,
+    capacity: int = 0,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Run a CUDA program under the recorder, as lanescope record does, and import its traces.
+
+    command holds the program and its arguments, one item each, with no shell between
+    them. The program runs in working_folder, and out_folder, relative to it unless
+    absolute, receives the traces. A recording into a folder that holds one replaces it.
+    kernel records only the kernels whose C++ name holds the text, ctas takes FIRST:COUNT
+    of the CTAs of each launch (0:64 by default), launches records the first launches of
+    each kernel, and capacity the records kept per launch. A program still running after
+    timeout_seconds is stopped. The answer gives the folder, its traces, recording with
+    the fate of the launches as recording.json gives it, run with the command and the
+    options that lanescope time and compare read, and messages with the notes of the
+    recorder, such as lost records. Then summary ranks the conflicts, time times the
+    kernels, and compare sets a recording after a fix against the one before.
+    """
+    if not command or not all(isinstance(part, str) and part for part in command):
+        raise ValueError("command needs the program and its arguments as a list of strings")
+    cwd = pathlib.Path(working_folder).resolve()
+    if not cwd.is_dir():
+        raise ValueError(f"no such working folder: {working_folder}")
+    out = cwd / out_folder
+    arguments = ["record", "--out", str(out)]
+    for option, value in (("--kernel", kernel), ("--ctas", ctas)):
+        if value:
+            arguments += [option, value]
+    for option, count in (("--launches", launches), ("--capacity", capacity)):
+        if count:
+            arguments += [option, str(count)]
+    done = _run_lanescope([*arguments, "--", *command], cwd, timeout_seconds)
+    traces = sorted(out.glob("trace-*.npz"), key=lambda path: int(path.stem.split("-")[1]))
+    return {
+        "out": str(out),
+        "traces": [str(path) for path in traces[:LISTED_TRACES]],
+        "trace_count": len(traces),
+        "recording": _json_file(out / capture.MANIFEST),
+        "run": _json_file(out / kernel_times.RUN_FILE),
+        "messages": _messages(done.stderr),
+    }
+
+
+def time(folders: list[str], rounds: int = 5, timeout_seconds: float = DEFAULT_TIMEOUT) -> dict:
+    """Time every kernel of the stored command of each recording folder, as lanescope time does.
+
+    Each folder runs the command that lanescope record stored in it, without the recorder,
+    rounds times in turns over the folders, such as the recordings before and after a fix.
+    A run still going after timeout_seconds is stopped. The answer gives for each folder
+    its kernel times as kernel-times.json holds them: per kernel the launches and the
+    nanoseconds of each round, the modules that share its name, and its launch_resources
+    (block size, static and dynamic shared memory, and registers), which make the launch
+    of explain, suggest, and whatif exact. messages holds the notes of the timing.
+    """
+    if not folders:
+        raise ValueError("folders needs at least one recording folder")
+    if rounds < 1:
+        raise ValueError("rounds must be one or more")
+    paths = [pathlib.Path(folder).resolve() for folder in folders]
+    done = _run_lanescope(
+        ["time", "--rounds", str(rounds), *map(str, paths)], pathlib.Path.cwd(), timeout_seconds
+    )
+    return {
+        "folders": [
+            {"folder": str(path), "times": kernel_times.read_times(path)} for path in paths
+        ],
+        "messages": _messages(done.stderr),
+    }
 
 
 TOOLS = (explain, lanes, whatif, suggest, summary, compare)
+# The tools that run programs, which a server offers only with --allow-run.
+RUN_TOOLS = (record, time)
 
 
-def build_mcp_server():
-    """Return an MCP server with the LaneScope tools."""
+def _load(trace_path: str) -> tuple[Trace, list[dict]]:
+    """Return a trace with the launch configurations that lanescope time measured for it."""
+    trace = Trace.load(trace_path)
+    return trace, kernel_times.trace_launch_resources(pathlib.Path(trace_path), trace.metadata)
+
+
+def build_mcp_server(allow_run: bool = False):
+    """Return an MCP server with the LaneScope tools, and with record and time on request."""
     if MCPServer is None:
-        raise ImportError("the MCP server needs pip install 'lanescope[mcp]'")
+        raise ImportError(f"the MCP server needs {environment_check.install_command('mcp')}")
     mcp = MCPServer(
         "lanescope",
         version=__version__,
         instructions="Lane-level analyses of CUDA memory counters.",
     )
-    for tool in TOOLS:
+    for tool in TOOLS + (RUN_TOOLS if allow_run else ()):
         mcp.tool()(_reported(tool))
     return mcp
+
+
+def _run_lanescope(
+    arguments: list[str], cwd: pathlib.Path, timeout: float
+) -> subprocess.CompletedProcess:
+    """Run a command of the lanescope command line and return it, raising ValueError on failure.
+
+    The command runs in a session of its own, which lets a time limit stop the program
+    that it runs as well.
+    """
+    source = str(pathlib.Path(lanescope.__file__).parent.parent)
+    path = os.environ.get("PYTHONPATH")
+    env = dict(os.environ, PYTHONPATH=f"{source}{os.pathsep}{path}" if path else source)
+    process = subprocess.Popen(
+        [*LANESCOPE, *arguments],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise ValueError(
+            f"the program still ran after {timeout:g} s and was stopped. A program that waits "
+            "for input or hangs never ends; a longer run needs a larger timeout_seconds."
+        ) from None
+    if process.returncode:
+        # The last message of the command line says why it stopped, and the program's own
+        # last lines of error output often say why it failed.
+        messages = _messages(err)
+        program = [line for line in err.splitlines() if not line.startswith("lanescope: ")]
+        reason = messages[-1] if messages else f"lanescope exited with status {process.returncode}"
+        if program:
+            reason += f" The last lines of its error output: {' | '.join(program[-QUOTED_LINES:])}"
+        raise ValueError(reason)
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+
+def _messages(stderr: str) -> list[str]:
+    """Return the messages of the command line in its error output, without their prefix."""
+    prefix = "lanescope: "
+    return [line[len(prefix) :] for line in stderr.splitlines() if line.startswith(prefix)]
+
+
+def _json_file(path: pathlib.Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def _reported(tool: Callable) -> Callable:
@@ -219,13 +395,23 @@ def _reported(tool: Callable) -> Callable:
     return call
 
 
-def serve() -> None:
-    """Serve the tools over stdio, after one line on stderr that says how a client adds them."""
-    server = build_mcp_server()
+def serve(allow_run: bool = False) -> None:
+    """Serve the tools over stdio, after one line on stderr that says how a client adds them.
+
+    `allow_run` adds the tools record and time, which run programs.
+    """
+    server = build_mcp_server(allow_run)
+    mode = (
+        "It offers record and time, which run programs on this machine, beside the tools "
+        "that read recordings."
+        if allow_run
+        else "It offers the tools that read recordings; lanescope mcp --allow-run adds record "
+        "and time, which run programs."
+    )
     # Standard output carries the messages of the protocol, therefore the line goes to stderr.
     print(
         "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
-        "as the command lanescope with the argument mcp.",
+        f"as the command lanescope with the argument mcp. {mode}",
         file=sys.stderr,
         flush=True,
     )

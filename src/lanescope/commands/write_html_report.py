@@ -1,7 +1,7 @@
 import argparse
 import pathlib
 
-from lanescope import html_report
+from lanescope import html_report, kernel_times
 from lanescope.commands import argument_types, trace_views
 from lanescope.trace import Trace
 
@@ -22,7 +22,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
 def _report(args: argparse.Namespace) -> int:
     path, _ = trace_views.pick_trace(args.trace, "report")
-    page = html_report.render_trace_report(Trace.load(path), args.limit)
+    trace = Trace.load(path)
+    resources = kernel_times.trace_launch_resources(path, trace.metadata)
+    page = html_report.render_trace_report(trace, args.limit, resources)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(page, encoding="utf-8")
     print(f"wrote {args.out}")

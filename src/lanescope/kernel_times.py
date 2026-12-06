@@ -7,7 +7,8 @@ import statistics
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 FILE_FORMAT = 1
 RUN_FILE = "run.json"
@@ -160,6 +161,20 @@ def read_times(folder: pathlib.Path) -> dict | None:
             f"lanescope time {folder}"
         )
     return result
+
+
+def trace_launch_resources(trace_path: pathlib.Path, metadata: Mapping[str, Any]) -> list[dict]:
+    """Return the launch configurations that lanescope time measured for the kernel of a trace.
+
+    `metadata` is that of the trace, and the kernel times lie in its folder. A folder
+    without them, or with a file that cannot be read, gives none.
+    """
+    try:
+        result = read_times(trace_path.parent)
+    except ValueError:
+        return []
+    found = result["kernels"].get(str(metadata.get("kernel", ""))) if result else None
+    return list(found.get("launch_resources", [])) if found else []
 
 
 def round_totals(result: dict, names: Iterable[str] | None = None) -> list[int]:

@@ -2,7 +2,7 @@ import argparse
 import json
 import pathlib
 
-from lanescope import summary, summary_text, text_view, trace_reports
+from lanescope import kernel_times, summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types, trace_views
 from lanescope.fixes import codegen, layouts
 from lanescope.trace import Space, Trace
@@ -112,7 +112,8 @@ def _split_note(pcs: list[str]) -> str:
 
 def _whatif(args: argparse.Namespace) -> int:
     change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(args.buffer, *args.columns)
-    data = trace_reports.whatif(Trace.load(args.trace), args.buffer, change)
+    trace = Trace.load(args.trace)
+    data = trace_reports.whatif(trace, args.buffer, change, _launch_resources(args.trace, trace))
     if args.json:
         print(json.dumps(data, indent=2))
     else:
@@ -123,18 +124,26 @@ def _whatif(args: argparse.Namespace) -> int:
 def _suggest(args: argparse.Namespace) -> int:
     picked = None
     pc = args.pc
+    path = args.trace
     if args.trace.is_dir():
         if args.pc is not None or args.buffer is not None:
             raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
         picked = _worst_fixable_line(args.trace)
-        trace = Trace.load(picked["trace"])
+        path = pathlib.Path(picked["trace"])
+        trace = Trace.load(path)
         pc = int(picked["pc"], 16)
     else:
         trace = Trace.load(args.trace)
         if pc is not None:
             trace_views.require_pc(trace, pc, Space.SHARED)
     data = trace_reports.suggest(
-        trace, args.buffer, pc, args.limit, args.element, same_launch=args.same_launch
+        trace,
+        args.buffer,
+        pc,
+        args.limit,
+        args.element,
+        same_launch=args.same_launch,
+        launch_resources=_launch_resources(path, trace),
     )
     if picked is not None:
         data = {"picked": picked} | data
@@ -147,8 +156,35 @@ def _suggest(args: argparse.Namespace) -> int:
             f"{text_view.printable(picked['kernel'])}, the line with the most excess wavefronts "
             "that a layout can remove"
         )
-    _print_suggestions(data)
+    _print_suggestions(data, _timing_note(data, path, trace))
     return 0
+
+
+def _launch_resources(path: pathlib.Path, trace: Trace) -> list[dict]:
+    """Return the launch configurations that lanescope time measured for the kernel of a trace."""
+    return kernel_times.trace_launch_resources(path, trace.metadata)
+
+
+def _timing_note(data: dict, path: pathlib.Path, trace: Trace) -> str | None:
+    """Return the note that lanescope time makes the launch lines of a search exact, or None.
+
+    The shared memory of a block is then a lower bound, since the trace shows no dynamic
+    shared memory that the kernel asks for and leaves unused.
+    """
+    launch = data["launch"]
+    if not data["changes"] or launch is None or not launch["lower_bound"]:
+        return None
+    if not trace.metadata.get("max_dynamic_shared_bytes"):
+        return None
+    folder = path.parent
+    command = f"lanescope time {summary_text.quoted(folder)}"
+    if not (folder / kernel_times.RUN_FILE).is_file():
+        command += " -- ./my_app"
+    return (
+        "The shared memory per block in the launch lines is a lower bound, since a kernel can "
+        f"have dynamic shared memory that its trace does not show. {command} measures it and "
+        "makes these lines exact."
+    )
 
 
 def _worst_fixable_line(root: pathlib.Path) -> dict:
@@ -177,7 +213,7 @@ def _worst_fixable_line(root: pathlib.Path) -> dict:
     }
 
 
-def _print_suggestions(data: dict) -> None:
+def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
     """Print the header of a search, its numbered fixes, and the notes after them."""
     if note := _dependent_share(data):
         print(note)
@@ -203,6 +239,8 @@ def _print_suggestions(data: dict) -> None:
         )
     if data["changes"] and data["launch"] is None:
         notes.append(NO_LAUNCH_FACTS)
+    if timing_note:
+        notes.append(timing_note)
     if notes:
         print()
         for line in notes:

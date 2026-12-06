@@ -1,6 +1,7 @@
 import argparse
 import json
 import pathlib
+import shlex
 import sys
 
 from lanescope import kernel_times, recording_comparison
@@ -16,6 +17,7 @@ from lanescope.summary_text import (
     duration,
     duration_range,
     notes,
+    partial_recording_lines,
     quoted,
     render_markdown,
     render_text,
@@ -64,6 +66,7 @@ def _compare(args: argparse.Namespace) -> int:
     before = recording_comparison.read_side(args.before, processes=True)
     after = recording_comparison.read_side(args.after, processes=True)
     data = recording_comparison.compare_summaries(before, after)
+    data |= recording_comparison.recording_differences(args.before, args.after)
     unit = "sectors" if args.global_memory else "wavefronts"
     if args.json:
         print(json.dumps({"before": str(args.before), "after": str(args.after)} | data, indent=2))
@@ -74,7 +77,46 @@ def _compare(args: argparse.Namespace) -> int:
     for side, summary in (("before", before), ("after", after)):
         for note in notes(summary):
             print(f"lanescope: {side}: {note}", file=sys.stderr)
+    for warning in difference_warnings(data, args.before):
+        print(f"lanescope: {warning}", file=sys.stderr)
     return 0
+
+
+def difference_warnings(data: dict, before: pathlib.Path) -> list[str]:
+    """Return the warnings on two sides that do not run the same work, or on one side twice."""
+    if data["same_recording"]:
+        return [
+            f"before and after name the same recording, {before}, therefore every count and time "
+            "matches. Record the program again into another folder after the change, such as "
+            "lanescope record --out after -- ./my_app."
+        ]
+    found = []
+    if commands := data["commands"]:
+        found.append(
+            f"the two recordings ran different commands, {shlex.join(commands['before'])} "
+            f"before and {shlex.join(commands['after'])} after. Their counts compare only where "
+            "the two runs do the same work."
+        )
+    if data["options"]:
+        changed = ", ".join(
+            f"{_option_text(item['option'], item['before'])} before and "
+            f"{_option_text(item['option'], item['after'])} after"
+            for item in data["options"]
+        )
+        found.append(
+            f"the two recordings used different record options: {changed}. Their counts "
+            "compare only over the same kernels, CTAs, and launches."
+        )
+    return found
+
+
+def _option_text(name: str, value: object) -> str:
+    """Return a record option as lanescope record takes it, such as --ctas 0:8."""
+    if isinstance(value, list):
+        value = ":".join(str(item) for item in value)
+    if value in ("", 0, None):
+        return f"no --{name}"
+    return f"--{name} {value}"
 
 
 def render_comparison(
@@ -103,7 +145,9 @@ def comparison_view(
     view = View(
         [
             ("before: ", Code(str(before)), _rounds_suffix(timed["before"])),
+            *_partial_lines(data, "before"),
             ("after: ", Code(str(after)), _rounds_suffix(timed["after"])),
+            *_partial_lines(data, "after"),
             (
                 f"{memory}: {first['achieved']:,} {noun} before and {second['achieved']:,} after. "
                 f"{cause} add {first['excessive']:,} before and {second['excessive']:,} after.",
@@ -136,6 +180,14 @@ def comparison_view(
     if untimed:
         view.closing += _timing_steps(untimed, before, after)
     return view
+
+
+def _partial_lines(data: dict, side: str) -> list[Sentence]:
+    """Return the line that says what the recording of one side left out, if anything."""
+    scopes, dropped = data["partial_recordings"][side], data["dropped"][side]
+    return partial_recording_lines(
+        {"runs": [side], "partial_recordings": scopes, "dropped": dropped}
+    )
 
 
 def _counts_table(rows: list[dict], total: dict, unit: str, limit: int) -> Table:

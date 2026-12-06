@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -10,6 +12,8 @@ import pytest
 
 import lanescope
 from lanescope import demos, mcp_server
+from lanescope.cuda import toolchain
+from lanescope.cuda.driver import Driver, DriverError
 
 try:
     from mcp.client.client import Client
@@ -21,12 +25,12 @@ SOURCE = pathlib.Path(__file__).parent.parent / "src"
 pytestmark = pytest.mark.skipif(mcp_server.MCPServer is None, reason="the MCP SDK is needed")
 
 
-def call(name, arguments):
+def call(name, arguments, allow_run=False):
     assert Client is not None
     client_type = Client
 
     async def run():
-        async with client_type(mcp_server.build_mcp_server()) as client:
+        async with client_type(mcp_server.build_mcp_server(allow_run)) as client:
             tools = await client.list_tools()
             result = await client.call_tool(name, arguments)
             return [tool.name for tool in tools.tools], result
@@ -186,7 +190,8 @@ def test_server_reports_the_version_of_lanescope():
     assert info is not None and info.version == lanescope.__version__
 
 
-def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output():
+@pytest.mark.parametrize(("options", "added"), [([], []), (["--allow-run"], ["record", "time"])])
+def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output(options, added):
     client = {"name": "test", "version": "1"}
     hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
     messages = [
@@ -195,7 +200,7 @@ def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output():
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
     process = subprocess.Popen(
-        [sys.executable, "-m", "lanescope", "mcp"],
+        [sys.executable, "-m", "lanescope", "mcp", *options],
         env=dict(os.environ, PYTHONPATH=str(SOURCE)),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -221,14 +226,9 @@ def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output():
         watchdog.cancel()
     assert process.returncode == 0
     assert replies[1]["serverInfo"]["name"] == "lanescope"
-    assert sorted(tool["name"] for tool in replies[2]["tools"]) == [
-        "compare",
-        "explain",
-        "lanes",
-        "suggest",
-        "summary",
-        "whatif",
-    ]
+    assert sorted(tool["name"] for tool in replies[2]["tools"]) == sorted(
+        ["compare", "explain", "lanes", "suggest", "summary", "whatif", *added]
+    )
 
 
 def test_whatif_tool_stores_the_rows_of_a_buffer_by_columns(tmp_path):
@@ -270,6 +270,9 @@ def test_summary_tool_rejects_a_negative_limit(tmp_path, limit):
 
 def test_the_server_says_on_stderr_that_it_speaks_mcp_and_how_a_client_adds_it(monkeypatch, capsys):
     class Idle:
+        def __init__(self, allow_run=False):
+            self.allow_run = allow_run
+
         def run(self, transport):
             assert transport == "stdio"
 
@@ -279,7 +282,12 @@ def test_the_server_says_on_stderr_that_it_speaks_mcp_and_how_a_client_adds_it(m
     assert captured.out == ""
     assert captured.err == (
         "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
-        "as the command lanescope with the argument mcp.\n"
+        "as the command lanescope with the argument mcp. It offers the tools that read "
+        "recordings; lanescope mcp --allow-run adds record and time, which run programs.\n"
+    )
+    mcp_server.serve(allow_run=True)
+    assert "It offers record and time, which run programs on this machine" in (
+        capsys.readouterr().err
     )
 
 
@@ -312,9 +320,220 @@ def test_suggest_tool_gives_the_launch_of_each_change_and_keeps_only_the_same_la
     assert kept["launch_left_out"] > 0
 
 
+def test_explain_suggest_and_whatif_tools_take_the_launch_that_lanescope_time_measured(
+    tmp_path, crowded_transpose, timed
+):
+    path = tmp_path / "trace-0.npz"
+    crowded_transpose.save(path)
+    timed(tmp_path, "transpose", dynamic=2048)
+    assert mcp_server.explain(str(path))["launch"]["shared_bytes"] == 18_048
+    changes = mcp_server.suggest(str(path), limit=2)["changes"]
+    assert not any(change["launch"]["lower_bound"] for change in changes)
+    changed = mcp_server.whatif(str(path), 0, 4096, pad_row_bytes=128, pad_bytes=4)
+    assert (changed["launch"]["bytes_before"], changed["launch"]["lower_bound"]) == (18_048, False)
+
+
 def test_explain_and_whatif_tools_give_the_launch(tmp_path, crowded_transpose):
     path = tmp_path / "crowded.npz"
     crowded_transpose.save(path)
     assert mcp_server.explain(str(path))["launch"]["blocks"]["blocks"] == 6
     changed = mcp_server.whatif(str(path), 0, 4096, pad_row_bytes=128, pad_bytes=4)
     assert changed["launch"]["blocks_after"]["blocks"] == 5
+
+
+def test_summary_and_compare_tools_say_what_a_recording_left_out_and_how_two_differ(tmp_path):
+    for name, ctas in (("before", [0, 64]), ("after", [0, 8])):
+        (tmp_path / name).mkdir()
+        demos.transpose_trace().save(tmp_path / name / "trace-0.npz")
+        run = {"format": 1, "command": ["./app"], "cwd": "/", "kernel": "", "ctas": ctas}
+        (tmp_path / name / "run.json").write_text(json.dumps(run))
+    (scope,) = mcp_server.summary(str(tmp_path / "after"))["partial_recordings"]
+    assert scope["ctas"] == [0, 8]
+    data = mcp_server.compare(str(tmp_path / "before"), str(tmp_path / "after"))
+    assert data["options"] == [{"option": "ctas", "before": [0, 64], "after": [0, 8]}]
+    assert (data["same_recording"], data["commands"]) == (False, None)
+
+
+# Stands in for the lanescope command line: it keeps its arguments and writes what record
+# and time leave in a folder, or waits on a child process when the command is "hang".
+FAKE_LANESCOPE = """
+import json, pathlib, subprocess, sys
+
+arguments = sys.argv[1:]
+pathlib.Path(sys.argv[0]).with_name("arguments.json").write_text(json.dumps(arguments))
+if "hang" in arguments:
+    child = subprocess.Popen(["sleep", "60"])
+    pathlib.Path(sys.argv[0]).with_name("child.txt").write_text(str(child.pid))
+    child.wait()
+if arguments[0] == "record":
+    out = pathlib.Path(arguments[arguments.index("--out") + 1])
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "recording.json").write_text(json.dumps({"format": 1, "seen": 2, "saved": 2}))
+    (out / "run.json").write_text(json.dumps({"format": 1, "command": arguments[-1:]}))
+    for index in range(2):
+        (out / f"trace-{index}.npz").write_bytes(b"")
+    print("lanescope: the record buffer filled up", file=sys.stderr)
+if arguments[0] == "time":
+    for folder in arguments[3:]:
+        times = {"launches": [1], "nanoseconds": [700]}
+        result = {"format": 1, "rounds": 1, "kernels": {"k": times}}
+        (pathlib.Path(folder) / "kernel-times.json").write_text(json.dumps(result))
+if "fail" in arguments:
+    print("cudaErrorNoDevice", file=sys.stderr)
+    print("lanescope: the program exited with status 1.", file=sys.stderr)
+    sys.exit(2)
+"""
+
+
+@pytest.fixture
+def fake_lanescope(tmp_path, monkeypatch):
+    """Make record and time run a stand-in for the command line and return its folder."""
+    folder = tmp_path / "fake"
+    folder.mkdir()
+    script = folder / "lanescope_cli.py"
+    script.write_text(FAKE_LANESCOPE)
+    monkeypatch.setattr(mcp_server, "LANESCOPE", [sys.executable, str(script)])
+    return folder
+
+
+def answer(result) -> dict:
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert not result.is_error, content.text
+    return json.loads(content.text)
+
+
+def error_text(result) -> str:
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert result.is_error
+    # The SDK opens the message of an error with the name of the tool.
+    return re.sub(r"^Error executing tool \w+: ", "", content.text)
+
+
+def test_the_run_tools_exist_only_on_a_server_that_allows_runs(tmp_path):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    names, _ = call("explain", {"trace_path": str(tmp_path / "t.npz")})
+    assert "record" not in names and "time" not in names
+    names, _ = call("explain", {"trace_path": str(tmp_path / "t.npz")}, allow_run=True)
+    assert {"record", "time"} <= set(names)
+
+
+def test_record_tool_runs_the_command_line_and_returns_what_the_recording_holds(
+    tmp_path, fake_lanescope
+):
+    arguments = {
+        "command": ["./app", "--size", "64"],
+        "working_folder": str(tmp_path),
+        "out_folder": "rec",
+        "kernel": "gemm",
+        "ctas": "0:8",
+        "launches": 2,
+        "capacity": 4096,
+    }
+    _, result = call("record", arguments, allow_run=True)
+    data = answer(result)
+    out = tmp_path / "rec"
+    assert json.loads((fake_lanescope / "arguments.json").read_text()) == [
+        "record", "--out", str(out), "--kernel", "gemm", "--ctas", "0:8", "--launches", "2",
+        "--capacity", "4096", "--", "./app", "--size", "64",
+    ]  # fmt: skip
+    assert data["out"] == str(out)
+    assert data["traces"] == [str(out / "trace-0.npz"), str(out / "trace-1.npz")]
+    assert data["trace_count"] == 2
+    assert data["recording"]["saved"] == 2
+    assert data["messages"] == ["the record buffer filled up"]
+
+
+def test_record_tool_gives_the_reason_of_a_failed_run_with_the_last_lines_of_the_program(
+    tmp_path, fake_lanescope
+):
+    arguments = {"command": ["fail"], "working_folder": str(tmp_path), "out_folder": "rec"}
+    _, result = call("record", arguments, allow_run=True)
+    assert error_text(result) == (
+        "the program exited with status 1. The last lines of its error output: cudaErrorNoDevice"
+    )
+
+
+def test_record_tool_stops_a_program_that_hangs_at_its_time_limit(tmp_path, fake_lanescope):
+    arguments = {
+        "command": ["hang"],
+        "working_folder": str(tmp_path),
+        "out_folder": "rec",
+        "timeout_seconds": 1,
+    }
+    _, result = call("record", arguments, allow_run=True)
+    assert error_text(result).startswith("the program still ran after 1 s and was stopped.")
+    child = int((fake_lanescope / "child.txt").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_record_tool_needs_a_command_as_a_list_of_arguments(tmp_path):
+    with pytest.raises(ValueError, match="list of strings"):
+        mcp_server.record([], str(tmp_path), "rec")
+
+
+def test_time_tool_returns_the_kernel_times_of_each_folder(tmp_path, fake_lanescope):
+    folders = [tmp_path / "before", tmp_path / "after"]
+    for folder in folders:
+        folder.mkdir()
+    _, result = call(
+        "time", {"folders": [str(folder) for folder in folders], "rounds": 3}, allow_run=True
+    )
+    data = answer(result)
+    assert json.loads((fake_lanescope / "arguments.json").read_text()) == [
+        "time", "--rounds", "3", *map(str, folders),
+    ]  # fmt: skip
+    assert [entry["folder"] for entry in data["folders"]] == [str(folder) for folder in folders]
+    assert data["folders"][0]["times"]["kernels"]["k"]["nanoseconds"] == [700]
+
+
+def _has_gpu():
+    try:
+        Driver().close()
+    except DriverError:
+        return False
+    return True
+
+
+GPU_TOOLS = toolchain.find_toolchain()
+
+
+@pytest.mark.skipif(
+    GPU_TOOLS.nvrtc is None
+    or GPU_TOOLS.cupti_lib is None
+    or shutil.which("g++") is None
+    or not _has_gpu(),
+    reason="NVRTC, CUPTI, g++, and a GPU are needed",
+)
+def test_an_agent_records_a_fix_times_both_sides_and_compares_them_through_the_tools(tmp_path):
+    example = pathlib.Path(__file__).parent.parent / "examples" / "conflict_kinds.py"
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server(allow_run=True)) as client:
+            results = []
+            for out, extra in (("before", []), ("after", ["--padded"])):
+                command = [sys.executable, str(example), *extra]
+                arguments = {"command": command, "working_folder": str(tmp_path), "out_folder": out}
+                results.append(await client.call_tool("record", arguments))
+            folders = [str(tmp_path / "before"), str(tmp_path / "after")]
+            results.append(await client.call_tool("time", {"folders": folders, "rounds": 2}))
+            results.append(
+                await client.call_tool(
+                    "compare", {"before_path": folders[0], "after_path": folders[1]}
+                )
+            )
+            return results
+
+    before, after, timed, compared = [answer(result) for result in asyncio.run(run())]
+    assert before["trace_count"] == after["trace_count"] == 8
+    assert before["run"]["command"][-1] == str(example)
+    times = timed["folders"][0]["times"]["kernels"]["transpose"]
+    assert times["launch_resources"][0]["static_shared_bytes"] == 4096
+    transpose = next(row for row in compared["kernels"] if row["name"] == "transpose")
+    assert transpose["before"]["wavefronts"]["excessive"] == 31_744
+    assert transpose["after"]["wavefronts"]["excessive"] == 0
+    assert transpose["before"]["time_ns"] > 0

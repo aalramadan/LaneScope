@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from lanescope import kernel_times
+from lanescope import kernel_times, summary_text
 from lanescope.cli import main
 from lanescope.commands import time_program
 from lanescope.cuda import toolchain
@@ -247,3 +247,14 @@ def test_time_of_a_missing_folder_without_a_program_says_that_it_is_missing(
         "lanescope time."
     ) in capsys.readouterr().err
     assert no_timer_build == []
+
+
+def test_time_marks_a_kernel_name_that_several_modules_share(tmp_path, no_timer_build, capsys):
+    shared = kernel(2, 4000) | {"modules": 2}
+    folder = stored_folder(tmp_path, "run", [{"gemm": shared, "scale": kernel(1, 900)}])
+    assert main(["time", str(folder), "--rounds", "1"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    gemm = next(line for line in out if line.endswith("gemm"))
+    assert gemm.split()[:3] == [*duration(4000).split(), "^"]
+    assert not next(line for line in out if line.endswith("scale")).split()[2] == "^"
+    assert summary_text.MODULES_NOTE in out

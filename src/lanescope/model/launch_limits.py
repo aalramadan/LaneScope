@@ -120,8 +120,9 @@ class LayoutVerdict:
         before, after = self.blocks_before.blocks, self.blocks_after.blocks
         outcome = self.outcome
         if outcome is Outcome.SAME_LAUNCH:
+            stays = "stays the same, at least" if self.lower_bound else "stays at"
             return (
-                f"Shared memory per block stays at {least}{self.bytes_before:,} bytes; "
+                f"Shared memory per block {stays} {self.bytes_before:,} bytes; "
                 f"the SM still holds {most}{_blocks(before)}."
             )
         grows = (

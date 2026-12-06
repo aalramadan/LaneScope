@@ -207,14 +207,20 @@ def test_the_text_of_global_memory_points_to_the_lanes_of_the_worst_line():
     assert "Worst line: lanescope lanes c.npz --pc 0xc0 shows its threads" in text
 
 
-def test_the_notes_of_a_summary_name_missing_lines_lost_records_and_bad_files():
+def test_the_notes_of_a_summary_name_missing_lines_and_bad_files():
     lossy = dataclasses.replace(facts(demos.transpose_trace()), dropped=5, has_lines=False)
     notes = summary_text.notes(summary.summarize([("a", "a", lossy), ("b", "b", None)]))
     assert notes[0].startswith("No source lines in 1 of 1 launch. Build the program with -lineinfo")
-    assert notes[1].startswith(
-        "The record buffer filled up in 1 of 1 launch and left out 5 accesses"
+    assert notes[1] == "skipped 1 file without a trace"
+
+
+def test_the_header_of_a_summary_with_lost_records_says_the_counts_are_partial():
+    lossy = dataclasses.replace(facts(demos.transpose_trace()), dropped=5)
+    text = summary_text.render_summary_text(summary.summarize([("a", "a", lossy)]))
+    assert text.splitlines()[1] == (
+        "Partial recording: a full record buffer left out 5 accesses of 1 launch. Their counts "
+        "are low. Record again with a larger --capacity or with fewer CTAs, such as --ctas 0:8."
     )
-    assert notes[2] == "skipped 1 file without a trace"
 
 
 def test_percentages_keep_one_decimal_and_mark_a_sliver():
@@ -354,6 +360,27 @@ def test_a_line_of_few_accesses_per_launch_follows_the_input_when_its_patterns_d
 def test_a_line_whose_launches_repeat_their_patterns_does_not_follow_the_input():
     same = scattered_bins(1)
     data = summary.summarize((f"b/trace-{n}.npz", "b", same) for n in range(3))
+    (line,) = shared_lines(data)
+    assert line["data_dependent"] is False
+    assert line["excess_range"] is None
+
+
+def one_warp_stride_sweep():
+    """Return the facts of one launch whose single warp reads tile[lane * stride] for 16 strides."""
+    rows = [
+        Access(
+            0x40, Space.SHARED, Kind.LOAD, 4, tuple(4 * stride * lane for lane in range(WARP_SIZE))
+        )
+        for stride in range(1, 17)
+    ]
+    return facts(Trace.from_accesses(rows, {"kernel": "stride_sweep"}))
+
+
+def test_a_stride_sweep_of_one_warp_recorded_in_two_launches_does_not_follow_the_input():
+    sweep = one_warp_stride_sweep()
+    (item,) = sweep.instructions
+    assert len(item.excess_counts) >= 3 and not item.data_dependent
+    data = summary.summarize((f"s/trace-{n}.npz", "s", sweep) for n in range(2))
     (line,) = shared_lines(data)
     assert line["data_dependent"] is False
     assert line["excess_range"] is None
@@ -874,3 +901,112 @@ def test_a_line_flags_the_guesses_of_any_of_its_launches(zero_fill_copy, unliste
     assert all(
         line["without_opcode_rules"] == (line["space"] == "shared") for line in plain["lines"]
     )
+
+
+def write_recording(folder, run=None, **manifest):
+    """Write a recording of the transpose with its recording.json and its run.json."""
+    folder.mkdir(parents=True, exist_ok=True)
+    demos.transpose_trace().save(folder / "trace-0.npz")
+    complete = {"format": 1, "kernel": "", "ctas": [0, 64], "launch_limit": 0, "unfinished": []}
+    (folder / "recording.json").write_text(json.dumps(complete | manifest))
+    stored = {"format": 1, "command": ["./app"], "cwd": "/", "kernel": "", "ctas": [0, 64]}
+    (folder / "run.json").write_text(json.dumps(stored | (run or {})))
+    return folder
+
+
+def summary_of(folder):
+    paths = summary.trace_files(folder, summary.MAX_TRACES)
+    return summary.summarize_files(paths, summary.read_many(paths))
+
+
+def test_a_complete_recording_has_no_scope_and_adds_no_line_to_the_summary(tmp_path):
+    folder = write_recording(tmp_path / "run", seen=1, saved=1)
+    assert summary.recording_scope(folder) is None
+    data = summary_of(folder)
+    assert data["partial_recordings"] == []
+    assert "Partial" not in summary_text.render_summary_text(data)
+
+
+def test_the_scope_of_a_recording_names_each_part_that_it_left_out(tmp_path):
+    folder = write_recording(
+        tmp_path / "run",
+        kernel="gemm",
+        filtered=4,
+        ctas=[8, 16],
+        launch_limit=2,
+        beyond_limit=12,
+        memory_limit=3,
+        graph_not_recorded=5,
+        unfinished=[{"kernel": "gemm"}],
+    )
+    scope = summary.recording_scope(folder)
+    assert scope is not None
+    assert (scope["kernel"], scope["filtered"], scope["ctas"]) == ("gemm", 4, [8, 16])
+    assert (scope["beyond_limit"], scope["memory_limit"], scope["unfinished"]) == (12, 3, 1)
+    text = summary_text.render_summary_text(summary_of(folder))
+    assert text.splitlines()[1] == (
+        "Partial recording: only the kernels whose name holds gemm (4 launches of others left "
+        "out), CTAs 8 to 23 of each launch, the first 2 launches of each kernel (12 later ones "
+        "left out), 3 launches left out by the memory limit of the recorder, 5 launches of CUDA "
+        "graphs not recorded, and 1 launch unfinished when the program ended."
+    )
+
+
+def test_a_kernel_filter_that_left_nothing_out_keeps_a_recording_complete(tmp_path):
+    folder = write_recording(tmp_path / "run", kernel="transpose", filtered=0)
+    assert summary.recording_scope(folder) is None
+
+
+def test_the_scope_of_a_recording_without_recording_json_comes_from_run_json(tmp_path):
+    folder = write_recording(tmp_path / "run", run={"kernel": "gemm", "ctas": [0, 8]})
+    (folder / "recording.json").unlink()
+    scope = summary.recording_scope(folder)
+    assert scope is not None and (scope["kernel"], scope["ctas"]) == ("gemm", [0, 8])
+    assert "the first 8 CTAs of each launch" in summary_text.render_summary_text(summary_of(folder))
+
+
+def test_the_markdown_of_a_partial_recording_shows_its_filter_as_code(tmp_path):
+    folder = write_recording(tmp_path / "run", kernel="gemm", filtered=1)
+    markdown = summary_text.render_summary_markdown(summary_of(folder))
+    assert "Partial recording: only the kernels whose name holds `gemm` (1 launch of" in markdown
+
+
+def test_a_summary_of_two_runs_names_the_run_of_each_partial_recording(tmp_path):
+    write_recording(tmp_path / "a", ctas=[0, 8])
+    write_recording(tmp_path / "b")
+    paths = summary.trace_files(tmp_path, summary.MAX_TRACES)
+    data = summary.summarize_files(paths, summary.read_many(paths))
+    lines = summary_text.partial_recording_notes(data)
+    assert lines == [f"Partial recording of {tmp_path / 'a'}: the first 8 CTAs of each launch."]
+
+
+def timed_transpose(launches, modules=1):
+    """Return the summary of one transpose launch with its kernel times."""
+    times = {
+        "run": {
+            "rounds": 1,
+            "kernels": {
+                "transpose": {"launches": [launches], "nanoseconds": [900], "modules": modules}
+            },
+        }
+    }
+    return summary.summarize([("t", "run", facts(demos.transpose_trace()))], times=times)
+
+
+def test_a_summary_says_when_the_timed_launches_of_a_kernel_outnumber_its_recorded_ones():
+    (note,) = summary_text.notes(timed_transpose(launches=6))
+    assert note == (
+        "The kernel times count more launches than the recording holds for transpose: 6 timed "
+        "and 1 recorded. The counts cover only the recorded launches, while the time covers all "
+        "of them."
+    )
+    assert summary_text.notes(timed_transpose(launches=1)) == []
+
+
+def test_the_time_of_a_kernel_name_that_several_modules_share_carries_a_note():
+    text = summary_text.render_summary_text(timed_transpose(launches=1, modules=3))
+    row = next(line for line in text.splitlines() if line.endswith("transpose"))
+    assert "900 ns ^" in row
+    assert summary_text.MODULES_NOTE in text
+    plain = summary_text.render_summary_text(timed_transpose(launches=1))
+    assert "^" not in plain

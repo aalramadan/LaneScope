@@ -7,7 +7,14 @@ from lanescope import kernel_names, kernel_times
 from lanescope.commands import argument_types
 from lanescope.cuda.toolchain import cache_folder
 from lanescope.recorder.build import build_kernel_timer
-from lanescope.summary_text import duration, duration_range, percent, quoted
+from lanescope.summary_text import (
+    MODULES_MARK,
+    MODULES_NOTE,
+    duration,
+    duration_range,
+    percent,
+    quoted,
+)
 from lanescope.text_view import printable
 
 USAGE = "lanescope time [-h] [--rounds N] FOLDER [FOLDER ...] [-- command ...]"
@@ -105,8 +112,9 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
     )
     print(TABLE_HEADER.format("median", "of time", "launches", "range over rounds"))
     for kernel in kernels:
+        shared = f" {MODULES_MARK}" if kernel.modules > 1 else ""
         print(
-            f"{duration(kernel.median_ns):>12}  "
+            f"{duration(kernel.median_ns) + shared:>12}  "
             f"{percent(round(kernel.median_ns), round(total)):>7}  "
             f"{kernel.launches:>8,}  "
             f"{_rounds_range(kernel):>18}  "
@@ -121,6 +129,8 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
                 f"differ between rounds ({launches}). Its median compares rounds of unequal work.",
                 file=sys.stderr,
             )
+    if any(kernel.modules > 1 for kernel in kernels):
+        print(MODULES_NOTE)
     if untimed := sum(result.get("untimed_launches", [])):
         print(
             f"lanescope: CUPTI gave no time for {untimed:,} launches in {printable(folder)}, "

@@ -127,6 +127,31 @@ def test_buffer_route_gives_the_element_size_and_the_rows_that_fit(server):
     assert all(4096 % size == 0 for size in data["row_sizes"])
 
 
+def test_trace_suggest_and_whatif_routes_take_the_launch_that_lanescope_time_measured(
+    tmp_path, crowded_transpose, timed
+):
+    crowded_transpose.save(tmp_path / "trace-0.npz")
+    library = gui.Library([tmp_path], background=False)
+    query = {"id": "0/trace-0.npz"}
+    assert gui.answer_get(library, "/api/trace", query)["launch"]["lower_bound"]
+    timed(tmp_path, "transpose")
+    overview = gui.answer_get(library, "/api/trace", query)
+    launch = overview["launch"]
+    assert (launch["shared_bytes"], launch["lower_bound"]) == (16_000, False)
+    fixes = gui.answer_get(library, "/api/suggest", query | {"pc": "0x120"})["changes"]
+    assert not any(change["launch"]["lower_bound"] for change in fixes)
+    body = {
+        "id": "0/trace-0.npz",
+        "buffer": {"start": 0, "size": 4096},
+        "change": {"kind": "padding", "row_bytes": 128, "pad_bytes": 4},
+    }
+    changed = gui.answer_post(library, "/api/whatif", body)
+    assert changed["launch"]["sentence"] == (
+        "Shared memory per block grows from 16,000 to 16,128 bytes; the SM holds 5 blocks in "
+        "place of 6."
+    )
+
+
 def test_suggest_route_ranks_the_swizzle_and_the_pad_first(server):
     identifier = trace_id(server, "transpose.npz")
     data = get_json(server, f"/api/suggest?id={identifier}&start=0&size=4096")
@@ -707,3 +732,16 @@ def test_the_instructions_on_one_buffer_share_its_ranking(tmp_path, monkeypatch)
     for pc in ("0x120", "0xb0"):
         gui.answer_get(library, "/api/suggest", {"id": "0/transpose.npz", "pc": pc})
     assert ranked == [layouts.Buffer(0, 4096)]
+
+
+def test_the_summary_says_what_a_partial_recording_left_out(tmp_path):
+    demos.transpose_trace().save(tmp_path / "trace-0.npz")
+    demos.transpose_trace().save(tmp_path / "trace-1.npz")
+    manifest = {"format": 1, "kernel": "", "ctas": [0, 64], "launch_limit": 1, "beyond_limit": 3}
+    (tmp_path / "recording.json").write_text(json.dumps(manifest))
+    answer = gui.Library([tmp_path], background=False).summary()
+    assert answer["partial_notes"] == [
+        "Partial recording: the first launch of each kernel (3 later ones left out)."
+    ]
+    (tmp_path / "recording.json").write_text(json.dumps(manifest | {"beyond_limit": 0}))
+    assert gui.Library([tmp_path], background=False).summary()["partial_notes"] == []

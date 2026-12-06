@@ -8,7 +8,13 @@ from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, version_text
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.nsight import installer
-from lanescope.nsight.validate import SUMMARY, validate_against_nsight, validate_program
+from lanescope.nsight.validate import (
+    DEFAULT_CAPACITY,
+    EVERY_CTA,
+    SUMMARY,
+    validate_against_nsight,
+    validate_program,
+)
 
 # What validate says on stderr as each stage of the check starts.
 STAGES = {
@@ -30,6 +36,23 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--kernel",
         default="",
         help="with a program, compare only kernels whose name holds this text",
+    )
+    check.add_argument(
+        "--capacity",
+        type=argument_types.capacity,
+        help=f"with a program, records kept per launch, {DEFAULT_CAPACITY} by default",
+    )
+    check.add_argument(
+        "--ctas",
+        type=argument_types.ctas,
+        help="with a program, FIRST:COUNT of the CTAs to record, every CTA by default, as "
+        "Nsight Compute counts them",
+    )
+    check.add_argument(
+        "--launches",
+        type=argument_types.positive_count,
+        metavar="N",
+        help="with a program, record and profile only the first N launches of each kernel",
     )
     check.add_argument(
         "command",
@@ -66,8 +89,20 @@ def _validate(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if command and args.random:
         raise ValueError("random lane patterns apply only to the bench, not to a program")
+    given = [name for name in ("capacity", "ctas", "launches") if getattr(args, name) is not None]
+    if given and not command:
+        raise ValueError(f"--{given[0]} applies only to a program, given after --")
     if command:
-        summary = validate_program(args.out, command, args.kernel, args.arch, progress=_say_stage)
+        summary = validate_program(
+            args.out,
+            command,
+            args.kernel,
+            args.arch,
+            progress=_say_stage,
+            capacity=args.capacity or DEFAULT_CAPACITY,
+            ctas=args.ctas or EVERY_CTA,
+            launches=args.launches or 0,
+        )
     else:
         summary = validate_against_nsight(
             args.out, args.arch, random_count=args.random, seed=args.seed, progress=_say_stage

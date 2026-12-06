@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import warnings
 
 import numpy as np
 import pytest
@@ -356,6 +357,121 @@ def test_record_says_how_many_launches_its_launch_limit_left_out(tmp_path, monke
     assert "left out 8 later launches, since --launches 2 records the first 2 of each kernel" in out
 
 
+def test_record_says_at_the_start_what_it_records_and_that_the_program_runs_slower(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    assert run_record(tmp_path / "out") == 0
+    assert capsys.readouterr().err.splitlines()[0] == (
+        "lanescope: recording the memory accesses of the kernels that ./app launches. The "
+        "program runs slower under the recorder than on its own."
+    )
+
+
+def test_record_into_a_folder_with_a_recording_replaces_it_and_says_so(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    for index in range(3):
+        demos.transpose_trace().save(tmp_path / f"trace-{index}.npz")
+    assert run_record(tmp_path) == 0
+    err = capsys.readouterr().err
+    assert f"lanescope: this recording replaces the 3 traces of the earlier one in {tmp_path}." in (
+        err
+    )
+
+
+def test_record_prints_the_launches_saved_so_far_on_request_while_the_program_runs(
+    tmp_path, monkeypatch, capsys
+):
+    def slow(command, built, out_dir, **given):
+        folder = out_dir / "process-7"
+        folder.mkdir(parents=True)
+        (folder / "launch-0.json").write_text("{}")
+        time.sleep(0.25)
+        return 0
+
+    fake_recorder(monkeypatch, status=0, launches=0)
+    monkeypatch.setattr(capture, "record_command", slow)
+    monkeypatch.setattr(record_program, "PROGRESS_SECONDS", 0.1)
+    run_record(tmp_path, "--progress")
+    assert re.search(r"lanescope: 1 launch saved after \d+ s\n", capsys.readouterr().err)
+    run_record(tmp_path / "quiet")
+    assert "saved after" not in capsys.readouterr().err
+
+
+def test_record_of_a_program_that_cannot_start_names_it_and_removes_the_folder_it_made(
+    tmp_path, monkeypatch, capsys
+):
+    def missing(command, built, out_dir, **given):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    fake_recorder(monkeypatch, status=0, launches=0)
+    monkeypatch.setattr(capture, "record_command", missing)
+    assert run_record(tmp_path / "out") == 2
+    assert "lanescope: could not start ./app: No such file or directory.\n" in (
+        capsys.readouterr().err
+    )
+    assert not (tmp_path / "out").exists()
+
+
+def test_record_without_launches_keeps_a_folder_that_held_files_before_and_says_so(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=0)
+    (tmp_path / "notes.txt").write_text("mine")
+    write_process_manifest(tmp_path, seen=2, filtered=2, kernels=["gemm"])
+    assert run_record(tmp_path, "--kernel", "attention") == 2
+    err = capsys.readouterr().err
+    assert "--kernel matches any part of the C++ name of a kernel with the same capitals" in err
+    assert err.rstrip().endswith(
+        f"The folder {tmp_path} stays, since it held files before this recording."
+    )
+    assert (tmp_path / "notes.txt").exists()
+
+
+def test_record_without_launches_removes_the_folder_it_made_for_them(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "out"
+
+    def nothing(command, built, out_dir, **given):
+        write_process_manifest(out_dir, seen=0)
+        return 0
+
+    fake_recorder(monkeypatch, status=0, launches=0)
+    monkeypatch.setattr(capture, "record_command", nothing)
+    assert run_record(out) == 2
+    assert "The program launched no kernel that the recorder saw." in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_record_says_once_through_its_messages_which_modules_nvdisasm_cannot_read(
+    tmp_path, monkeypatch, capsys, recwarn
+):
+    fake_recorder(monkeypatch, status=0, launches=2)
+    tools = toolchain.Toolchain(*[None] * 9, disassemblers=(pathlib.Path("nvdisasm"),))
+    monkeypatch.setattr(record_program, "find_toolchain", lambda: tools)
+    imported = capture.import_recording
+
+    def unreadable(folder, disassemblers=()):
+        for name in ("a", "b", "c"):
+            warnings.warn(
+                f"nvdisasm cannot read {name}.cubin: bad. Its traces carry no source lines.",
+                stacklevel=2,
+            )
+        return imported(folder)
+
+    monkeypatch.setattr(capture, "import_recording", unreadable)
+    assert run_record(tmp_path) == 0
+    err = capsys.readouterr().err
+    assert (
+        "lanescope: nvdisasm cannot read a.cubin: bad. Its traces carry no source lines. "
+        "nvdisasm cannot read 2 more modules either.\n"
+    ) in err
+    assert "no source lines in 2 of 2 launches, since nvdisasm could not read their modules" in err
+    assert "-lineinfo, such as nvcc -lineinfo" not in err
+    assert len(recwarn) == 0
+
+
 @pytest.mark.parametrize("capacity", ["0", str((1 << 26) + 1), "many"])
 def test_record_rejects_a_capacity_that_the_recorder_would_ignore(
     tmp_path, monkeypatch, capsys, capacity
@@ -564,6 +680,27 @@ def test_validate_takes_random_patterns_only_for_the_bench(tmp_path, capsys):
     assert "only to the bench" in capsys.readouterr().err
 
 
+def test_validate_takes_the_record_options_only_for_a_program(tmp_path, capsys):
+    assert main(["validate", "--out", str(tmp_path), "--ctas", "0:8"]) == 2
+    assert "--ctas applies only to a program, given after --" in capsys.readouterr().err
+
+
+def test_validate_passes_the_record_options_of_a_program(tmp_path, monkeypatch, capsys):
+    given = {}
+
+    def check(out, command, kernel, arch, progress, **settings):
+        given.update(settings)
+        (out / "validation.json").write_text(json.dumps({"rows": []}))
+        (out / "validation.md").write_text("report")
+        return out / "validation.md"
+
+    monkeypatch.setattr(nsight_check, "validate_program", check)
+    tmp_path.mkdir(exist_ok=True)
+    options = ["--capacity", "4096", "--ctas", "0:8", "--launches", "1"]
+    assert main(["validate", "--out", str(tmp_path), *options, "--", "./app"]) == 0
+    assert given == {"capacity": 4096, "ctas": (0, 8), "launches": 1}
+
+
 def test_bench_time_rejects_a_matmul_size_that_is_not_a_multiple_of_64(tmp_path, capsys):
     command = ["bench", "time", "--cubin", str(tmp_path / "bench.cubin"), "--matmul-size", "96"]
     with pytest.raises(SystemExit) as stop:
@@ -581,15 +718,17 @@ def test_bench_time_rejects_a_matrix_size_that_is_not_a_multiple_of_32(tmp_path,
 
 def test_mcp_serves_the_tools_of_the_mcp_server(monkeypatch):
     served = []
-    monkeypatch.setattr(mcp_server, "serve", lambda: served.append(True))
+    monkeypatch.setattr(mcp_server, "serve", served.append)
     assert main(["mcp"]) == 0
-    assert served == [True]
+    assert main(["mcp", "--allow-run"]) == 0
+    assert served == [False, True]
 
 
 def test_mcp_names_the_package_extra_that_brings_the_sdk(monkeypatch, capsys):
     monkeypatch.setattr(mcp_server, "MCPServer", None)
+    monkeypatch.chdir(pathlib.Path(__file__).resolve().parent.parent)
     assert main(["mcp"]) == 2
-    assert "pip install 'lanescope[mcp]'" in capsys.readouterr().err
+    assert 'pip install ".[mcp]"' in capsys.readouterr().err
 
 
 def test_the_command_line_starts_without_the_mcp_sdk():
@@ -1265,6 +1404,55 @@ def test_suggest_prints_a_launch_line_under_the_code_of_each_fix(
     )
     assert lines[padding - 1] == ""
     assert not any("A recording made with this version" in line for line in lines)
+
+
+def test_suggest_in_a_timed_recording_gives_the_launch_lines_without_bounds(
+    tmp_path, capsys, crowded_transpose, timed
+):
+    crowded_transpose.save(tmp_path / "trace-0.npz")
+    timed(tmp_path, "transpose")
+    assert main(["suggest", str(tmp_path / "trace-0.npz"), "--limit", "2"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "   launch: Shared memory per block grows from 16,000 to 16,128 bytes; the SM holds "
+        "5 blocks in place of 6."
+    ) in out.splitlines()
+    assert "at least" not in out and "lanescope time" not in out
+
+
+def test_suggest_without_kernel_times_says_once_that_lanescope_time_makes_the_launch_exact(
+    tmp_path, capsys, rtx_5070_launch
+):
+    trace = rtx_5070_launch(demos.transpose_trace(), 16_000)
+    trace.metadata["max_dynamic_shared_bytes"] = 1024
+    trace.save(tmp_path / "trace-0.npz")
+    (tmp_path / "run.json").write_text(json.dumps({"format": 1, "command": ["./app"], "cwd": "."}))
+    assert main(["suggest", str(tmp_path / "trace-0.npz"), "--limit", "3"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("lanescope time") == 1
+    assert out.splitlines()[-1] == (
+        "The shared memory per block in the launch lines is a lower bound, since a kernel can "
+        f"have dynamic shared memory that its trace does not show. lanescope time {tmp_path} "
+        "measures it and makes these lines exact."
+    )
+
+
+def test_whatif_and_explain_in_a_timed_recording_give_the_exact_launch(
+    tmp_path, capsys, crowded_transpose, timed
+):
+    path = tmp_path / "trace-0.npz"
+    crowded_transpose.save(path)
+    timed(tmp_path, "transpose")
+    assert main(["whatif", str(path), "--buffer", "0:4096", "--pad", "128:4"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "launch: Shared memory per block grows from 16,000 to 16,128 bytes; the SM holds "
+        "5 blocks in place of 6."
+    )
+    assert main(["explain", str(path)]) == 0
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "launch: 256 threads and 16,000 bytes of shared memory per block; the SM holds 6 blocks, "
+        "set by shared memory and the thread limit."
+    )
 
 
 def test_suggest_without_device_facts_closes_with_a_line_on_the_launch(trace_path, capsys):

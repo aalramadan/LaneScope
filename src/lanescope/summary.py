@@ -2,6 +2,7 @@ import collections
 import concurrent.futures
 import dataclasses
 import gc
+import json
 import multiprocessing
 import os
 import pathlib
@@ -17,6 +18,7 @@ from lanescope.model.counters import (
     guessed_source_instructions,
     lacks_opcode_rules,
 )
+from lanescope.recorder import capture
 from lanescope.trace import Trace
 
 # The recorder names the traces of one run trace-<n>.npz, and the launches of a run add
@@ -39,6 +41,14 @@ NAMED_UNREADABLE = 3
 DIGITS = re.compile(r"(\d+)")
 # The flags of a line whose counts rest on a guess, one per kind of guess.
 ESTIMATE_FLAGS = ("guessed_zero_fill", "without_opcode_rules")
+# The CTAs that lanescope record keeps of each launch without --ctas.
+DEFAULT_CTAS = [0, 64]
+# The counts of launches that a recording left without a trace, as recording.json gives them.
+LEFT_OUT_LAUNCHES = (
+    "beyond_limit", "memory_limit", "allocation_failed", "without_patches", "graph_not_recorded",
+)  # fmt: skip
+# The options of lanescope record that set what a recording holds, as run.json stores them.
+RECORD_OPTIONS = ("kernel", "ctas", "capacity", "launches")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -131,6 +141,63 @@ def run_times(runs: Mapping[str, pathlib.Path]) -> tuple[dict[str, dict], list[d
         if result is not None:
             found[name] = result
     return found, unreadable
+
+
+def recording_settings(folder: pathlib.Path) -> dict:
+    """Return the command and the record options of a recording folder, as run.json stores them.
+
+    A folder without a readable run.json gives an empty answer.
+    """
+    run = _json_object(folder / kernel_times.RUN_FILE)
+    return {name: run[name] for name in ("command", "cwd", *RECORD_OPTIONS) if name in run}
+
+
+def recording_scope(folder: pathlib.Path) -> dict | None:
+    """Return what a recording folder leaves out of the run of its program, or None for nothing.
+
+    The options come from recording.json, or from run.json for a recording without one:
+    a --kernel filter that left kernels out, a --ctas range other than the default, and
+    the launches that --launches, the memory limit of the recorder, a failed buffer, a
+    module without patches, or a CUDA graph left without a trace. `unfinished` counts the
+    launches that had not finished when their process ended.
+    """
+    manifest = _json_object(folder / capture.MANIFEST)
+    settings = recording_settings(folder)
+    kernel = manifest.get("kernel", settings.get("kernel", ""))
+    ctas = manifest.get("ctas", settings.get("ctas"))
+    filtered = int(manifest.get("filtered", 0))
+    found = {
+        "kernel": kernel if kernel and (filtered or not manifest) else None,
+        "filtered": filtered,
+        "ctas": list(ctas) if isinstance(ctas, list) and list(ctas) != DEFAULT_CTAS else None,
+        "launch_limit": int(manifest.get("launch_limit", settings.get("launches", 0)) or 0),
+        **{name: int(manifest.get(name, 0)) for name in LEFT_OUT_LAUNCHES},
+        "unfinished": len(manifest.get("unfinished", [])),
+    }
+    partial = found["kernel"] or found["ctas"] or found["unfinished"]
+    if not partial and not any(found[name] for name in LEFT_OUT_LAUNCHES):
+        return None
+    return found
+
+
+def run_scopes(runs: Mapping[str, pathlib.Path]) -> list[dict]:
+    """Return the run, its folder, and the scope of each run whose recording leaves part out."""
+    found = []
+    for name, run in runs.items():
+        folder = _run_folder(run)
+        scope = recording_scope(folder)
+        if scope is not None:
+            found.append({"run": name, "folder": str(folder)} | scope)
+    return found
+
+
+def _json_object(path: pathlib.Path) -> dict:
+    """Return the JSON object of a file, or an empty one for a missing or unreadable file."""
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 def read_facts(path: pathlib.Path) -> TraceFacts | None:
@@ -366,6 +433,7 @@ def summarize_files(
         ],
         "partial_times": partial,
         "untimed": untimed,
+        "partial_recordings": run_scopes({name: by_name[name] for name in data["runs"]}),
     }
 
 
@@ -446,14 +514,18 @@ def _group_templates(
 
 
 def _instance_time(result: dict | None, kernel: str) -> dict:
-    """Return the median time of a kernel over the rounds of its run, with each round."""
+    """Return the median time of a kernel over the rounds of its run, with each round.
+
+    `time_modules` counts the modules whose kernels of this name the time adds up.
+    """
     found = result["kernels"].get(kernel) if result else None
     if found is None:
-        return {"time_ns": None, "timed_launches": None, "round_ns": None}
+        return {"time_ns": None, "timed_launches": None, "round_ns": None, "time_modules": None}
     return {
         "time_ns": round(statistics.median(found["nanoseconds"])),
         "timed_launches": round(statistics.median(found["launches"])),
         "round_ns": list(found["nanoseconds"]),
+        "time_modules": int(found.get("modules", 1)),
     }
 
 
@@ -465,12 +537,13 @@ def template_time(instances: Sequence[dict]) -> dict:
     """
     timed = [instance for instance in instances if instance["round_ns"] is not None]
     if not timed:
-        return {"time_ns": None, "timed_launches": None, "round_ns": None}
+        return {"time_ns": None, "timed_launches": None, "round_ns": None, "time_modules": None}
     rounds = [sum(values) for values in zip(*(item["round_ns"] for item in timed), strict=True)]
     return {
         "time_ns": round(statistics.median(rounds)),
         "timed_launches": sum(instance["timed_launches"] for instance in timed),
         "round_ns": rounds,
+        "time_modules": max(instance.get("time_modules") or 1 for instance in timed),
     }
 
 
@@ -498,9 +571,7 @@ def _merge_lines(
     """
     merged: dict[tuple, dict] = {}
     for (run, kernel, file, where, instruction, space), line in lines.items():
-        line["data_dependent"] |= data_dependence.follows_input_over_launches(
-            line["requests"], len(line["traces"]), line["patterns"], line["excess_counts"]
-        )
+        line["data_dependent"] |= _follows_input_over_launches(line)
         for name in ("patterns", "excess_counts"):
             del line[name]
         owner = owners[(run, kernel)]
@@ -613,7 +684,7 @@ def _line_entry(run: str, facts: TraceFacts, item: Instruction) -> dict:
         "data_dependent": False,
         "fewest": item.fewest,
         "most": item.most,
-        "patterns": set(),
+        "patterns": {},
         "excess_counts": set(),
         "worst": {"excessive": -1},
         **_empty_totals(),
@@ -628,7 +699,7 @@ def _add_to_line(entry: dict, trace_id: str, item: Instruction) -> None:
     entry["data_dependent"] |= item.data_dependent
     entry["fewest"] = min(entry["fewest"], item.fewest)
     entry["most"] = max(entry["most"], item.most)
-    _add_evidence(entry, item.patterns, item.excess_counts)
+    _add_evidence(entry, trace_id, item.patterns, item.excess_counts)
     if item.excessive > entry["worst"]["excessive"]:
         entry["worst"] = _page_opening(trace_id, item)
         # The call lines that inline one origin can differ, and the line names the worst.
@@ -636,14 +707,32 @@ def _add_to_line(entry: dict, trace_id: str, item: Instruction) -> None:
 
 
 def _add_evidence(
-    entry: dict, patterns: Iterable[int] | None, excess_counts: Iterable[int]
+    entry: dict, trace_id: str, patterns: Iterable[int] | None, excess_counts: Iterable[int]
 ) -> None:
     # A launch with too many patterns to keep leaves the line to the rule for one trace.
     if patterns is None:
         entry["patterns"] = None
     elif entry["patterns"] is not None:
-        entry["patterns"].update(patterns)
+        # Each pattern keeps the number of launches that hold it and the last of them.
+        for pattern in patterns:
+            launches, last = entry["patterns"].get(pattern, (0, None))
+            if last != trace_id:
+                entry["patterns"][pattern] = (launches + 1, trace_id)
     entry["excess_counts"].update(excess_counts)
+
+
+def _follows_input_over_launches(line: dict) -> bool:
+    """Return whether a line follows the input over its launches, as for warps in one launch.
+
+    A pattern of lane offsets that recurs in two or more launches comes from a layout or a
+    loop, such as a stride sweep of one warp, and values leave few such patterns.
+    """
+    found = line["patterns"]
+    patterns = None if found is None else frozenset(found)
+    recurring = 0 if found is None else sum(launches >= 2 for launches, _ in found.values())
+    return data_dependence.follows_input_over_launches(
+        line["requests"], len(line["traces"]), patterns, line["excess_counts"]
+    ) and recurring < data_dependence.MAX_RECURRING_SHARE * len(found or ())
 
 
 def _empty_totals() -> dict[str, int]:

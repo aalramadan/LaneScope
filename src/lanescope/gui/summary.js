@@ -63,18 +63,11 @@ export function renderSummary(data, unit, open) {
 }
 
 function renderNotes(data) {
-  const notes = [];
+  const notes = [...data.partial_notes];
   if (data.without_lines) {
     notes.push(
       `No source lines in ${format.count(data.without_lines)} of ${launchCountText(data.traces)}. ` +
         "Build the program with -lineinfo, such as nvcc -lineinfo, to see the line of each instruction.",
-    );
-  }
-  if (data.dropped.traces) {
-    notes.push(
-      `The record buffer filled up in ${format.count(data.dropped.traces)} of ${launchCountText(data.traces)} and left out ` +
-        `${format.count(data.dropped.records)} accesses, therefore their counts are low. Record again with a larger ` +
-        "--capacity or with fewer CTAs, such as --ctas 0:8.",
     );
   }
   if (data.unreadable) {

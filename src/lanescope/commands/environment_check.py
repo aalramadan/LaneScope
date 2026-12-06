@@ -1,14 +1,18 @@
 import argparse
 import dataclasses
+import importlib.metadata
 import importlib.util
 import json
 import pathlib
 import sys
 import tempfile
+import tomllib
+import urllib.parse
 from collections.abc import Callable
 
 import numpy as np
 
+import lanescope
 from lanescope import demos, kernel_names
 from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, DriverError, version_text
@@ -26,6 +30,7 @@ MAX_GPUS = 16
 # A driver of this CUDA version or later takes the CUDA 13 tools of the gpu-cuda13 extra.
 CUDA_13 = 13000
 STEPS = ("record", "time", "validate", "gui")
+REPOSITORY = "https://github.com/aalramadan/LaneScope.git"
 # The demo program launches the transpose of the demo trace once, on a 64 by 64 matrix.
 DEMO_SIZE = 64
 DEMO_PROGRAM = f"""
@@ -133,12 +138,60 @@ def cuda_tools_version(tools: Toolchain) -> tuple[int, int] | None:
         return None
 
 
+def install_command(extra: str) -> str:
+    """Return the pip command that adds an extra of pyproject.toml, such as gpu, to this install.
+
+    A clone that holds this package installs from its folder, written as . when the command
+    runs there, and keeps an editable install editable. An install from an address names
+    that address, and any other the repository.
+    """
+    clone = _clone_folder()
+    origin = _install_origin()
+    if clone is not None:
+        editable = origin is not None and origin[0] == clone and origin[1]
+        where = "." if clone == pathlib.Path.cwd().resolve() else str(clone)
+        return f'pip install {"-e " if editable else ""}"{where}[{extra}]"'
+    if origin is not None and isinstance(origin[0], pathlib.Path):
+        return f'pip install "{origin[0]}[{extra}]"'
+    source = origin[0] if origin is not None else f"git+{REPOSITORY}"
+    return f'pip install "lanescope[{extra}] @ {source}"'
+
+
+def _clone_folder() -> pathlib.Path | None:
+    """Return the folder of the clone whose src/ holds this package, or None for an install."""
+    root = pathlib.Path(lanescope.__file__).resolve().parents[2]
+    try:
+        project = tomllib.loads((root / "pyproject.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return root if project.get("project", {}).get("name") == "lanescope" else None
+
+
+def _install_origin() -> tuple[pathlib.Path | str, bool] | None:
+    """Return the folder or the address that pip installed LaneScope from, and whether the
+    install is editable, or None when pip kept no record of it."""
+    try:
+        record = importlib.metadata.distribution("lanescope").read_text("direct_url.json")
+        found = json.loads(record or "null")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return None
+    if not isinstance(found, dict) or not isinstance(found.get("url"), str):
+        return None
+    url = found["url"]
+    if isinstance(found.get("vcs_info"), dict):
+        return f"{found['vcs_info'].get('vcs', 'git')}+{url}", False
+    if url.startswith("file://") and isinstance(found.get("dir_info"), dict):
+        folder = pathlib.Path(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+        return folder.resolve(), bool(found["dir_info"].get("editable"))
+    return url, False
+
+
 def environment_checks(
     tools: Toolchain, driver: DriverFacts, tools_version: tuple[int, int] | None
 ) -> list[Check]:
     """Return one check per item that recording, timing, validating, and the GUI need."""
     extra = "gpu-cuda13" if (driver.version or 0) >= CUDA_13 else "gpu"
-    cuda_fix = f"pip install 'lanescope[{extra}]'"
+    cuda_fix = install_command(extra)
     python = ".".join(map(str, sys.version_info[:3]))
     checks = [
         Check("Python", OK, python)
@@ -182,7 +235,7 @@ def environment_checks(
         _path_check("CRT headers", tools.crt_include, MISSING, cuda_fix),
         _versions_check(driver.version, tools_version),
         _path_check("Nsight Compute", tools.ncu, MISSING, "lanescope get-ncu"),
-        _module_check("MCP SDK", "mcp", WARNING, "pip install 'lanescope[mcp]'"),
+        _module_check("MCP SDK", "mcp", WARNING, install_command("mcp")),
     ]
     return checks
 
@@ -329,5 +382,5 @@ def _versions_check(driver_version: int | None, tools_version: tuple[int, int] |
             "update the NVIDIA driver, or set LANESCOPE_USE_WHEELS=1 to use the CUDA wheels",
         )
     if driver_version >= CUDA_13 and major < 13:
-        return Check(item, WARNING, found, "pip install 'lanescope[gpu-cuda13]'")
+        return Check(item, WARNING, found, install_command("gpu-cuda13"))
     return Check(item, OK, found)

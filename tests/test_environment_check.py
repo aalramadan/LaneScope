@@ -1,4 +1,6 @@
 import json
+import pathlib
+import tomllib
 
 import pytest
 
@@ -89,14 +91,15 @@ def test_doctor_without_a_driver_names_the_fix_and_exits_with_status_1(machine, 
 
 
 def test_doctor_names_get_ncu_for_validate_and_the_extra_for_missing_cuda_tools(
-    machine, tmp_path, capsys
+    machine, tmp_path, capsys, monkeypatch
 ):
+    monkeypatch.chdir(CLONE)
     machine(tools=full_tools(tmp_path, ncu=None, cupti_lib=None, nvdisasm=None))
     assert main(["doctor"]) == 0
     out = capsys.readouterr().out
     lines = lines_by_item(out)
     assert lines["Nsight Compute"] == ("missing", "not found (fix: lanescope get-ncu)")
-    assert lines["CUPTI"][1].endswith("not found (fix: pip install 'lanescope[gpu-cuda13]')")
+    assert lines["CUPTI"][1].endswith('not found (fix: pip install ".[gpu-cuda13]")')
     assert lines["nvdisasm"][0] == "warning"
     assert out.splitlines()[-1] == (
         "This machine can run lanescope record and gui. It cannot run lanescope time and validate "
@@ -116,15 +119,16 @@ def test_doctor_takes_nvrtc_with_ptxas_in_place_of_nvcc(machine, tmp_path, capsy
 @pytest.mark.parametrize(
     ("driver_version", "tools_version", "state", "ending"),
     [
-        (13010, (12, 8), "warning", "(fix: pip install 'lanescope[gpu-cuda13]')"),
+        (13010, (12, 8), "warning", '(fix: pip install ".[gpu-cuda13]")'),
         (12080, (13, 0), "missing", "newer than the driver (fix: update the NVIDIA driver, or set "
          "LANESCOPE_USE_WHEELS=1 to use the CUDA wheels)"),
         (12080, (12, 4), "ok", "tools of CUDA 12.4, driver of CUDA 12.8"),
     ],
 )  # fmt: skip
 def test_doctor_checks_that_the_cuda_tools_suit_the_driver(
-    machine, capsys, driver_version, tools_version, state, ending
+    machine, capsys, monkeypatch, driver_version, tools_version, state, ending
 ):
+    monkeypatch.chdir(CLONE)
     machine(driver=environment_check.DriverFacts(driver_version, (GPU,)), version=tools_version)
     main(["doctor"])
     out = capsys.readouterr().out
@@ -218,3 +222,44 @@ def test_doctor_follows_get_ncu_in_the_help(capsys):
         main(["--help"])
     out = capsys.readouterr().out
     assert out.index("get-ncu") < out.index("doctor") < out.index("gui")
+
+
+CLONE = pathlib.Path(__file__).resolve().parent.parent
+
+
+def test_install_command_of_a_clone_installs_from_its_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(environment_check, "_install_origin", lambda: None)
+    monkeypatch.chdir(CLONE)
+    assert environment_check.install_command("gpu") == 'pip install ".[gpu]"'
+    monkeypatch.chdir(tmp_path)
+    assert environment_check.install_command("gpu") == f'pip install "{CLONE}[gpu]"'
+
+
+def test_install_command_keeps_an_editable_install_of_the_clone_editable(monkeypatch):
+    monkeypatch.setattr(environment_check, "_install_origin", lambda: (CLONE, True))
+    monkeypatch.chdir(CLONE)
+    assert environment_check.install_command("mcp") == 'pip install -e ".[mcp]"'
+
+
+@pytest.mark.parametrize(
+    ("origin", "command"),
+    [
+        (
+            ("git+https://github.com/aalramadan/LaneScope", False),
+            'pip install "lanescope[gpu] @ git+https://github.com/aalramadan/LaneScope"',
+        ),
+        ((pathlib.Path("/src/LaneScope"), False), 'pip install "/src/LaneScope[gpu]"'),
+        (None, 'pip install "lanescope[gpu] @ git+https://github.com/aalramadan/LaneScope.git"'),
+    ],
+)
+def test_install_command_of_an_installed_copy_names_where_it_came_from(
+    monkeypatch, origin, command
+):
+    monkeypatch.setattr(environment_check, "_clone_folder", lambda: None)
+    monkeypatch.setattr(environment_check, "_install_origin", lambda: origin)
+    assert environment_check.install_command("gpu") == command
+
+
+def test_the_extras_that_doctor_names_exist_in_pyproject():
+    extras = tomllib.loads((CLONE / "pyproject.toml").read_text())["project"]
+    assert {"gpu", "gpu-cuda13", "mcp"} <= set(extras["optional-dependencies"])

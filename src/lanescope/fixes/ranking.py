@@ -1,6 +1,6 @@
 import dataclasses
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -12,15 +12,16 @@ from lanescope.fixes.layouts import (
     ColumnMajor,
     Padding,
     XorSwizzle,
-    apply_layout_change,
     buffer_choices,
     lanes_inside,
+    later_shift,
     rows_of_instructions,
     split_pcs,
 )
 from lanescope.model import batch_counts, launch_limits
-from lanescope.model.counters import count_instructions, distinct_rows
+from lanescope.model.counters import InstructionKey, count_instructions, row_classes
 from lanescope.model.data_dependence import data_dependent
+from lanescope.model.shared_memory import WAVEFRONT_BYTES
 from lanescope.trace import Kind, Space, Trace
 
 # A pad of p bytes and one of p + 128 bytes put every word in the same bank.
@@ -45,6 +46,43 @@ KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
 COUNTED_METADATA = ("arch", "opcodes")
 # The most rows that one count of many candidate changes stacks, which bounds its memory.
 STACKED_ROWS = 1 << 15
+# Past this many distinct rows, the instructions that follow the input values count each
+# change on a sample of their rows, and the changes that do best there count in full.
+EXACT_VALUE_ROWS = 512
+SAMPLE_ROWS = 512
+SHORTLIST = 8
+# A search that ranks by the other instructions counts in full only the few changes that the
+# sample finds best for those that follow the input values: for the note on them, no more.
+FIXED_SHORTLIST = 2
+# A change helps conflicts that follow the input values when it removes a tenth of their
+# excess in more warps than luck lowers under one of the changes tried, at odds of one in
+# CHANCE. Each warp reads values of its own, while a layout acts alike in every warp.
+MEANINGFUL_SHARE = 10
+CHANCE = 100
+# The counts of no rows, for a search without rows of one kind.
+_NOTHING = (np.zeros(1), np.zeros(1))
+
+
+@dataclasses.dataclass(frozen=True)
+class WarpSpread:
+    """The warps whose excess a change lowers, of the warps with excess before it."""
+
+    lowered: int
+    with_excess: int
+
+    def beats_chance(self, tried: int) -> bool:
+        """Return whether luck lowers this many blocks under one of `tried` changes rarely.
+
+        Under luck, each warp falls or not as a coin does, and the odds of this many falls
+        or more, times the changes tried, stay below one in CHANCE.
+        """
+        if 2 * self.lowered <= self.with_excess:
+            return False
+        tail = sum(
+            math.comb(self.with_excess, count)
+            for count in range(self.lowered, self.with_excess + 1)
+        )
+        return tail * max(tried, 1) * CHANCE < 1 << self.with_excess
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +105,8 @@ class Suggestion:
     extra_bytes: int
     # What the extra bytes do to the launch, or None for a trace without device facts.
     launch: launch_limits.LayoutVerdict | None = None
+    # In a search ranked on the recorded values, the warps whose excess it lowers.
+    warps: WarpSpread | None = None
 
     @property
     def keeps_launch(self) -> bool:
@@ -81,15 +121,39 @@ class LaunchCheck:
     threads: int
     shared: launch_limits.BlockShared
     limits: launch_limits.DeviceLimits
+    registers: int | None = None
+    static_bytes: int | None = None
+    dynamic_limit: int | None = None
 
     @property
     def blocks(self) -> launch_limits.ResidentBlocks:
         """Return the blocks per SM of the recorded launch."""
-        return launch_limits.resident_blocks(self.threads, self.shared.bytes, self.limits)
+        return launch_limits.resident_blocks(
+            self.threads, self.shared.bytes, self.limits, self.registers
+        )
 
-    def verdict(self, extra_bytes: int) -> launch_limits.LayoutVerdict:
-        """Return what adding `extra_bytes` of shared memory to every block does to the launch."""
-        return launch_limits.layout_verdict(self.shared, extra_bytes, self.threads, self.limits)
+    def verdict(
+        self, extra_bytes: int, buffer: Buffer | None = None
+    ) -> launch_limits.LayoutVerdict:
+        """Return what adding `extra_bytes` of shared memory to every block does to the launch.
+
+        The buffer tells a static array from dynamic shared memory, which have other limits.
+        A kernel without static shared memory has only dynamic memory to pad.
+        """
+        static_buffer = False if self.static_bytes == 0 else None
+        if buffer is not None and self.static_bytes is not None:
+            static_end = self.limits.reserved_shared_bytes_per_block + self.static_bytes
+            static_buffer = buffer.start < static_end
+        return launch_limits.layout_verdict(
+            self.shared,
+            extra_bytes,
+            self.threads,
+            self.limits,
+            self.registers,
+            static_bytes=self.static_bytes,
+            dynamic_limit=self.dynamic_limit,
+            static_buffer=static_buffer,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,6 +161,8 @@ class DependentInstruction:
     """An instruction of the buffer whose conflicts follow the input values.
 
     Its excess after is the one under the best change, or the one before without a change.
+    The fewest is its lowest excess under a change counted in full, with that change and its
+    warps: the first change that helps it, or the one that lowers it most when none helps.
     """
 
     pc: int
@@ -104,15 +170,23 @@ class DependentInstruction:
     width: int
     excessive_before: int
     excessive_after: int
+    fewest_excessive: int
+    fewest_change: Change | None
+    fewest_warps: WarpSpread | None
+    layout_helps: bool
 
 
 @dataclasses.dataclass(frozen=True)
 class LayoutSearch:
     """The ranked changes of one buffer and the instructions that the ranking leaves out.
 
-    The ranking leaves out the instructions in `dependent`, unless no other instruction
-    falls inside the buffer, which `ranks_dependent` tells. `tried` counts the candidate
-    changes that fit the buffer and its accesses.
+    The ranking leaves out the instructions in `dependent`, unless the search starts from
+    one of them or no other instruction falls inside the buffer, which `ranks_dependent`
+    tells. `tried` counts the candidate changes that fit the buffer and its accesses.
+    `value_counts` gives the excess of each instruction in `dependent` under each change
+    counted in full, every change tried unless the instructions have too many rows. In a
+    search ranked on the recorded values, each change lowers the excess in more warps than
+    luck does.
     """
 
     buffer: Buffer
@@ -121,6 +195,22 @@ class LayoutSearch:
     dependent: tuple[DependentInstruction, ...]
     ranks_dependent: bool
     split_pcs: tuple[int, ...]
+    value_counts: tuple[tuple[Change, tuple[int, ...]], ...] = ()
+
+    def fewest_dependent(self, pcs: Collection[int]) -> tuple[int, int, Change | None]:
+        """Return the excess of the instructions in `dependent` at the PCs, and their least.
+
+        The least is the lowest excess under a change counted in full, given with the change,
+        or the excess as it lies with None when no change lowers it.
+        """
+        picked = [index for index, item in enumerate(self.dependent) if item.pc in pcs]
+        before = sum(self.dependent[index].excessive_before for index in picked)
+        fewest, best = before, None
+        for change, excess in self.value_counts:
+            total = sum(excess[index] for index in picked)
+            if total < fewest:
+                fewest, best = total, change
+        return before, fewest, best
 
     @property
     def removed(self) -> int:
@@ -139,7 +229,7 @@ class SearchCache:
     def __init__(self) -> None:
         self._trace: Trace | None = None
         self._shared = Trace.from_accesses([])
-        self._searches: dict[Buffer, LayoutSearch | ValueError] = {}
+        self._searches: dict[tuple[Buffer, bool], LayoutSearch | ValueError] = {}
 
     def shared_rows(self, trace: Trace) -> Trace:
         """Return the shared rows of the trace with the metadata that their counts read.
@@ -157,17 +247,24 @@ class SearchCache:
         return self._shared
 
     def search(
-        self, trace: Trace, buffer: Buffer, launch_resources: Sequence[Mapping[str, Any]]
+        self,
+        trace: Trace,
+        buffer: Buffer,
+        launch_resources: Sequence[Mapping[str, Any]],
+        values: bool = False,
     ) -> LayoutSearch:
-        """Return the search of a buffer of the trace, from memory after the first call."""
+        """Return the search of a buffer of the trace, from memory after the first call.
+
+        `values` ranks the changes on the recorded values of every instruction of the buffer.
+        """
         shared = self.shared_rows(trace)
-        if buffer not in self._searches:
+        if (buffer, values) not in self._searches:
             try:
                 launch = launch_check(trace, launch_resources)
-                self._searches[buffer] = _search(shared, buffer, launch)
+                self._searches[buffer, values] = _search(shared, buffer, launch, values)
             except ValueError as error:
-                self._searches[buffer] = error
-        found = self._searches[buffer]
+                self._searches[buffer, values] = error
+        found = self._searches[buffer, values]
         if isinstance(found, ValueError):
             raise found
         return found
@@ -234,13 +331,21 @@ def launch_check(
     """Return the recorded launch of a trace, or None without its block size and device facts.
 
     The launch resources that `lanescope time` measured make the shared memory of a block
-    exact. Without them it is a lower bound.
+    exact and give the registers that the driver allocates. Without them the shared memory
+    is a lower bound, and the registers are those that the compiler gives.
     """
     limits = launch_limits.device_limits(trace.metadata)
     threads = launch_limits.block_threads(trace.metadata)
     if limits is None or threads is None:
         return None
-    return LaunchCheck(threads, launch_limits.block_shared(trace, limits, launch_resources), limits)
+    return LaunchCheck(
+        threads,
+        launch_limits.block_shared(trace, limits, launch_resources),
+        limits,
+        launch_limits.block_registers(trace, launch_resources),
+        launch_limits.block_static_bytes(trace, launch_resources),
+        launch_limits.dynamic_shared_limit(trace.metadata),
+    )
 
 
 def search(
@@ -257,54 +362,178 @@ def search(
     return (searches or SearchCache()).search(trace, buffer, launch_resources)
 
 
-def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None) -> LayoutSearch:
-    """Return the search of a buffer in the shared rows of a trace."""
+def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None, values: bool) -> LayoutSearch:
+    """Return the search of a buffer in the shared rows of a trace.
+
+    `values` ranks the changes on the recorded values of the instructions that follow the
+    input values as well. Otherwise the ranking counts the other instructions alone.
+    """
     on_buffer = lanes_inside(trace, buffer).any(axis=1)
     if not on_buffer.any():
         raise ValueError("no shared access of the trace falls inside the buffer")
     dependent = on_buffer & _dependent_rows(trace, on_buffer)
-    ranks_dependent = bool((on_buffer == dependent).all())
-    ranked = on_buffer if ranks_dependent else on_buffer & ~dependent
-    counts = _CandidateCounts(trace.select(ranked), buffer)
-    [before] = counts.wavefronts([None])
-    assert before is not None
-    wavefronts_before, excessive_before = before
-    [sectors_before] = counts.copy_sectors([None])
-    candidates = layout_candidates(buffer, int(trace.width[on_buffer].max()))
+    fixed = on_buffer & ~dependent
+    ranks_dependent = values or not fixed.any()
+    changes: list[Change | None] = [
+        None,
+        *layout_candidates(buffer, int(trace.width[on_buffer].max())),
+    ]
+    fixed_counts = None
+    if fixed.any() and not ranks_dependent:
+        fixed_counts = _CandidateCounts(trace.select(fixed), buffer)
+    nothing = [_NOTHING] * len(changes)
+    counted = fixed_counts.counted(changes) if fixed_counts else nothing
+    found_values = None
+    if dependent.any():
+        rows = on_buffer if ranks_dependent else dependent
+        found_values = _ValueCounts(trace.select(rows), buffer, dependent[rows])
+    estimates = found_values.estimate(changes) if found_values else nothing
     fitting = [
-        (change, found)
-        for change, found in zip(candidates, counts.wavefronts(candidates), strict=True)
-        if found is not None
+        place
+        for place in range(1, len(changes))
+        if counted[place] is not None and estimates[place] is not None
     ]
-    # A change that removes no excess wavefront is no suggestion, whatever its copy sectors.
-    lower = [(change, found) for change, found in fitting if found[1] < excessive_before]
-    sectors = counts.copy_sectors([change for change, _ in lower])
-    found = [
-        Suggestion(
-            change=change,
-            wavefronts_before=wavefronts_before,
-            wavefronts_after=wavefronts_after,
-            excessive_before=excessive_before,
-            excessive_after=excessive_after,
-            excessive_sectors_before=sectors_before,
-            excessive_sectors_after=sectors_after,
-            extra_bytes=change.extra_bytes(buffer),
-            launch=launch.verdict(change.extra_bytes(buffer)) if launch else None,
+    exact: dict[int, tuple[np.ndarray, ...]] = {}
+    if found_values is not None:
+        shortlist = SHORTLIST if ranks_dependent else FIXED_SHORTLIST
+        exact = found_values.exact(
+            _value_choices(counted, estimates, fitting, found_values, shortlist)
         )
-        for (change, (wavefronts_after, excessive_after)), sectors_after in zip(
-            lower, sectors, strict=True
+    if ranks_dependent:
+        assert found_values is not None
+        totals = {place: _total(found) for place, found in exact.items()}
+        sectors_from = found_values.full
+    else:
+        totals = {place: _total(counted[place]) for place in (0, *fitting)}
+        sectors_from = fixed_counts
+    assert sectors_from is not None
+    shifted = _counts_above(trace, buffer, on_buffer, changes, list(totals))
+    for place, (wavefronts, excessive, _) in shifted.items():
+        totals[place] = (totals[place][0] + wavefronts, totals[place][1] + excessive)
+    wavefronts_before, excessive_before = totals[0]
+    lower = [place for place in fitting if place in totals and totals[place][1] < excessive_before]
+    sectors = sectors_from.copy_sectors([changes[place] for place in (0, *lower)])
+    if shifted:
+        sectors = [
+            found + shifted[place][2] for place, found in zip((0, *lower), sectors, strict=True)
+        ]
+    found = []
+    for place, sectors_after in zip(lower, sectors[1:], strict=True):
+        change = changes[place]
+        assert change is not None
+        found.append(
+            Suggestion(
+                change=change,
+                wavefronts_before=wavefronts_before,
+                wavefronts_after=totals[place][0],
+                excessive_before=excessive_before,
+                excessive_after=totals[place][1],
+                excessive_sectors_before=sectors[0],
+                excessive_sectors_after=sectors_after,
+                extra_bytes=change.extra_bytes(buffer),
+                launch=launch.verdict(change.extra_bytes(buffer), buffer) if launch else None,
+            )
         )
-    ]
     better = sorted(_without_wider_pads(found), key=suggestion_sort_key)
-    best = better[0].change if better else None
+    if ranks_dependent:
+        assert found_values is not None
+        better = found_values.beating_luck(better, changes, len(fitting))
+    best = changes.index(better[0].change) if better else 0
+    instructions: list[DependentInstruction] = []
+    if found_values is not None:
+        exact |= found_values.exact([best])
+        instructions = found_values.dependent_instructions(exact, best, changes, len(fitting))
     return LayoutSearch(
         buffer=buffer,
         suggestions=tuple(better),
         tried=len(fitting),
-        dependent=_dependent_excess(trace, buffer, dependent, best),
+        dependent=tuple(instructions),
         ranks_dependent=ranks_dependent,
         split_pcs=tuple(split_pcs(trace, buffer)),
+        value_counts=tuple(
+            (change, tuple(exact[place][1][found_values.dependent_groups].tolist()))
+            for place, change in enumerate(changes)
+            if change is not None and place in exact and found_values is not None
+        ),
     )
+
+
+def _counts_above(
+    trace: Trace,
+    buffer: Buffer,
+    on_buffer: np.ndarray,
+    changes: Sequence[Change | None],
+    places: list[int],
+) -> dict[int, tuple[int, int, int]]:
+    """Return the counts of the shared rows off the buffer that a padding moves, per change.
+
+    A change moves a row without lanes inside the buffer only by the bytes that the buffer
+    gains, which shift its lanes above the buffer. The wavefronts, excess wavefronts, and
+    excess copy sectors of these rows join the counts of each change when some shift alters
+    them, and the answer is empty otherwise.
+    """
+    shared = (trace.space == Space.SHARED)[:, None] & trace.active()
+    above = ~on_buffer & (shared & (trace.addr >= buffer.end)).any(axis=1)
+    below = (shared & (trace.addr < buffer.start)).any(axis=1)
+    shifts = {
+        place: 0 if (change := changes[place]) is None else later_shift(buffer, change)
+        for place in places
+    }
+    found: dict[int, tuple[int, int, int]] = dict.fromkeys(places, (0, 0, 0))
+    # A row wholly above the buffer moves as a whole, and a move by whole 128-byte lines
+    # keeps its counts. A row that reaches across the buffer moves only in part.
+    for rows, period in ((above & ~below, WAVEFRONT_BYTES), (above & below, None)):
+        if not rows.any():
+            continue
+        keys = {place: shift % period if period else shift for place, shift in shifts.items()}
+        first = {key: place for place, key in reversed(keys.items())}
+        counts = _CandidateCounts(trace.select(rows), buffer)
+        picked = [changes[place] for place in first.values()]
+        counted = counts.counted(picked)
+        sectors = counts.copy_sectors(picked)
+        by_key = {
+            key: (*_total(totals), sector)
+            for key, totals, sector in zip(first, counted, sectors, strict=True)
+        }
+        for place, key in keys.items():
+            wavefronts, excessive, sector = by_key[key]
+            total = found[place]
+            found[place] = (total[0] + wavefronts, total[1] + excessive, total[2] + sector)
+    if len(set(found.values())) == 1:
+        return {}
+    return found
+
+
+def _value_choices(
+    counted: Sequence[tuple[np.ndarray, ...] | None],
+    estimates: Sequence[tuple[np.ndarray, ...] | None],
+    fitting: list[int],
+    found: "_ValueCounts",
+    shortlist: int,
+) -> list[int]:
+    """Return the places of the changes worth counting in full on the rows of the values.
+
+    These are the best `shortlist` changes of the estimates by the excess of each instruction
+    that follows the input values, of all of them, and of every row they count, and the best
+    change of the other rows.
+    """
+    if not fitting:
+        return [0]
+    excess = np.array([estimates[place][1] for place in fitting])  # type: ignore[index]
+    others = np.array([counted[place][1].sum() for place in fitting])  # type: ignore[index]
+    picked = excess[:, found.dependent_groups]
+    orders = [*picked.T, picked.sum(axis=1), excess.sum(axis=1)]
+    chosen = {
+        fitting[at] for order in orders for at in np.argsort(order, kind="stable")[:shortlist]
+    }
+    chosen.add(fitting[int(np.argmin(others))])
+    return [0, *sorted(chosen)]
+
+
+def _total(counts: tuple[np.ndarray, ...] | None) -> tuple[int, int]:
+    """Return the wavefronts and the excess wavefronts of all groups of a count."""
+    assert counts is not None
+    return int(round(counts[0].sum())), int(round(counts[1].sum()))
 
 
 def search_instruction(
@@ -315,14 +544,18 @@ def search_instruction(
 ) -> InstructionSearch:
     """Return the searches of the buffers that the shared accesses of one PC suggest.
 
-    `searches` keeps the search of each buffer for the next instruction on it.
+    When the conflicts of the PC follow the input values, the searches rank the changes on
+    the recorded values. `searches` keeps the search of each buffer for the next instruction.
     """
     searches = searches or SearchCache()
+    shared = searches.shared_rows(trace)
+    # A search from an instruction that follows the input values ranks on the recorded values.
+    values = bool(_dependent_rows(shared, shared.pc == pc).any())
     found: list[LayoutSearch | None] = []
     error = None
-    for buffer in buffer_choices(searches.shared_rows(trace), pc):
+    for buffer in buffer_choices(shared, pc):
         try:
-            found.append(searches.search(trace, buffer, launch_resources))
+            found.append(searches.search(trace, buffer, launch_resources, values))
         except ValueError as reason:
             found.append(None)
             error = reason
@@ -381,29 +614,50 @@ def _without_wider_pads(found: list[Suggestion]) -> list[Suggestion]:
 
 
 class _CandidateCounts:
-    """The distinct accesses of a buffer, counted as they lie and under candidate changes."""
+    """The distinct accesses of some rows of a buffer, counted as they lie and under changes.
 
-    def __init__(self, accesses: Trace, buffer: Buffer) -> None:
+    Each row counts toward one of several groups, such as one per instruction, with a
+    weight, which for a sample of rows is the number of rows that each one stands for.
+    """
+
+    def __init__(
+        self,
+        accesses: Trace,
+        buffer: Buffer,
+        groups: np.ndarray | None = None,
+        weight: float = 1.0,
+    ) -> None:
         # A change moves equal rows alike, so each distinct row is moved and counted once and
         # weighted by its repeats. Recordings repeat each access in many CTAs.
-        rows, self.repeats = distinct_rows(accesses)
+        rows, self.classes = row_classes(accesses)
         self.accesses = accesses.select(rows)
         self.lanes = BufferLanes(self.accesses, buffer)
+        groups = np.zeros(len(accesses), dtype=np.intp) if groups is None else groups
+        # Whole repeats keep the product in integers, which NumPy sums without BLAS threads.
+        self.repeats = np.zeros((len(rows), int(groups.max(initial=0)) + 1), dtype=np.int64)
+        np.add.at(self.repeats, (self.classes, groups), 1)
+        self.weight = weight
 
-    def wavefronts(self, changes: Sequence[Change | None]) -> list[tuple[int, int] | None]:
-        """Return the wavefronts and excess wavefronts after each change, None for a misfit.
+    def counted(
+        self, changes: Sequence[Change | None], labels: np.ndarray | None = None
+    ) -> list[tuple[np.ndarray, ...] | None]:
+        """Return the wavefronts and the excess wavefronts of each group after each change.
 
-        A change that splits or misaligns an access does not fit, and None stands for the
-        layout as it lies.
+        A change that splits or misaligns an access does not fit and gets None, and None
+        stands for the layout as it lies. With a label per row, the excess per label follows.
         """
-        found: list[tuple[int, int] | None] = [None] * len(changes)
+        found: list[tuple[np.ndarray, ...] | None] = [None] * len(changes)
         for places, stacked in self._stacks(changes):
             # Every row is a shared access, as only those fall inside a buffer.
             measured = batch_counts.row_counts(stacked)
             achieved = self._per_change(measured.achieved, len(places))
             excessive = self._per_change(measured.excessive, len(places))
+            rows = measured.excessive.reshape(len(places), -1)
             for index, place in enumerate(places):
-                found[place] = (int(achieved[index]), int(excessive[index]))
+                counts = (achieved[index], excessive[index])
+                if labels is not None:
+                    counts += (np.bincount(labels, weights=rows[index][self.classes]),)
+                found[place] = counts
         return found
 
     def copy_sectors(self, changes: Sequence[Change | None]) -> list[int]:
@@ -417,11 +671,11 @@ class _CandidateCounts:
         for places, stacked in self._stacks(changes):
             reads = self._per_change(batch_counts.copy_read_excess(stacked), len(places))
             for index, place in enumerate(places):
-                found[place] = int(reads[index])
+                found[place] = int(round(reads[index].sum()))
         return found
 
     def _per_change(self, values: np.ndarray, changes: int) -> np.ndarray:
-        return values.reshape(changes, len(self.accesses)) @ self.repeats
+        return (values.reshape(changes, len(self.accesses)) @ self.repeats) * self.weight
 
     def _stacks(
         self, changes: Sequence[Change | None]
@@ -458,6 +712,150 @@ class _CandidateCounts:
         return stacked.with_addresses(np.concatenate(moves))
 
 
+class _ValueCounts:
+    """The counts of the rows of a buffer that include those that follow the input values.
+
+    Each instruction is a group. Up to EXACT_VALUE_ROWS distinct rows, each estimate counts
+    in full. Past it, an estimate counts a fixed sample of SAMPLE_ROWS rows, and `exact`
+    counts the chosen changes in full. Counts in full also give the excess of each group in
+    each warp.
+    """
+
+    def __init__(self, accesses: Trace, buffer: Buffer, follows_input: np.ndarray) -> None:
+        keys = np.column_stack([accesses.pc, accesses.space, accesses.kind, accesses.width]).astype(
+            np.uint64
+        )
+        found, groups = np.unique(keys, axis=0, return_inverse=True)
+        groups = groups.reshape(-1)
+        self.instructions: list[InstructionKey] = [tuple(key) for key in found.tolist()]
+        self.dependent_groups = np.unique(groups[follows_input])
+        warps = accesses.cta.astype(np.uint64) << np.uint64(32) | accesses.warp
+        _, warp_index = np.unique(warps, return_inverse=True)
+        self.warp_count = int(warp_index.max()) + 1
+        self.labels = groups * self.warp_count + warp_index.reshape(-1)
+        self.full = _CandidateCounts(accesses, buffer, groups)
+        self.screen = self.full
+        if len(self.full.accesses) > EXACT_VALUE_ROWS and len(accesses) > SAMPLE_ROWS:
+            # A fixed seed gives the same search on every run.
+            picked = np.sort(
+                np.random.default_rng(0).choice(len(accesses), SAMPLE_ROWS, replace=False)
+            )
+            weight = len(accesses) / SAMPLE_ROWS
+            self.screen = _CandidateCounts(accesses.select(picked), buffer, groups[picked], weight)
+        self._warps: dict[int, np.ndarray] = {}
+        self._changes: Sequence[Change | None] = ()
+        self._estimates: list[tuple[np.ndarray, ...] | None] = []
+
+    def estimate(self, changes: Sequence[Change | None]) -> list[tuple[np.ndarray, ...] | None]:
+        """Return the wavefronts and the excess of each group after each change."""
+        self._changes = changes
+        self._estimates = self.screen.counted(changes)
+        return self._estimates
+
+    def exact(self, places: list[int]) -> dict[int, tuple[np.ndarray, ...]]:
+        """Return the counts of each group in full after the changes of the estimate.
+
+        Without a sample, these are the estimates of every change. With one, only the changes
+        at the places given count in full.
+        """
+        if self.screen is self.full:
+            places = list(range(len(self._changes)))
+            counted = self._estimates
+        else:
+            counted = self.full.counted([self._changes[at] for at in places], self.labels)
+        found = {}
+        for place, counts in zip(places, counted, strict=True):
+            if counts is not None:
+                found[place] = tuple(np.rint(part).astype(np.int64) for part in counts[:2])
+                if len(counts) > 2:
+                    self._warps[place] = self._per_warp(counts[2])
+        return found
+
+    def spread(self, place: int, groups: Sequence[int] | np.ndarray) -> WarpSpread:
+        """Return the warps whose excess of the groups the change at the place lowers."""
+        for at in (0, place):
+            if at not in self._warps:
+                [counts] = self.full.counted([self._changes[at]], self.labels)
+                assert counts is not None
+                self._warps[at] = self._per_warp(counts[2])
+        before = self._warps[0][groups].sum(axis=0)
+        after = self._warps[place][groups].sum(axis=0)
+        return WarpSpread(int((after < before).sum()), int((before > 0).sum()))
+
+    def beating_luck(
+        self, ranked: list[Suggestion], changes: Sequence[Change | None], tried: int
+    ) -> list[Suggestion]:
+        """Return the first SHORTLIST suggestions of the ranking that beat luck by warps.
+
+        The ranking past twice SHORTLIST suggestions stays unchecked, which bounds the cost.
+        """
+        every = np.arange(len(self.instructions))
+        kept = []
+        for item in ranked[: 2 * SHORTLIST]:
+            spread = self.spread(changes.index(item.change), every)
+            if spread.beats_chance(tried):
+                kept.append(dataclasses.replace(item, warps=spread))
+            if len(kept) == SHORTLIST:
+                break
+        return kept
+
+    def dependent_instructions(
+        self,
+        exact: dict[int, tuple[np.ndarray, ...]],
+        best: int,
+        changes: Sequence[Change | None],
+        tried: int,
+    ) -> list[DependentInstruction]:
+        """Return each instruction that follows the input values with its least excess.
+
+        Among the changes counted in full, the first that removes a tenth of its excess and
+        beats luck by warps helps it; up to SHORTLIST of them are checked by warps.
+        """
+        found = []
+        for group in self.dependent_groups.tolist():
+            pc, _, kind, width = self.instructions[group]
+            before = int(exact[0][1][group])
+            order = sorted(
+                (int(counts[1][group]), place) for place, counts in exact.items() if place
+            )
+            meaningful = [
+                (excess, place)
+                for excess, place in order
+                if (before - excess) * MEANINGFUL_SHARE >= before > 0
+            ]
+            helping = None
+            for excess, place in meaningful[:SHORTLIST]:
+                spread = self.spread(place, [group])
+                if spread.beats_chance(tried):
+                    helping = (excess, place, spread)
+                    break
+            if helping is None and order and order[0][0] < before:
+                excess, place = order[0]
+                helping = (excess, place, self.spread(place, [group]))
+            fewest, place, spread = helping or (before, 0, None)
+            found.append(
+                DependentInstruction(
+                    pc=pc,
+                    kind=Kind(kind),
+                    width=width,
+                    excessive_before=before,
+                    excessive_after=int(exact[best][1][group]),
+                    fewest_excessive=fewest,
+                    fewest_change=changes[place],
+                    fewest_warps=spread,
+                    layout_helps=spread is not None
+                    and spread.beats_chance(tried)
+                    and (before - fewest) * MEANINGFUL_SHARE >= before,
+                )
+            )
+        return found
+
+    def _per_warp(self, by_label: np.ndarray) -> np.ndarray:
+        counts = np.zeros(len(self.instructions) * self.warp_count)
+        counts[: by_label.size] = by_label
+        return counts.reshape(len(self.instructions), self.warp_count)
+
+
 def _dependent_rows(trace: Trace, on_buffer: np.ndarray) -> np.ndarray:
     """Return the rows of the instructions of the buffer whose conflicts follow the input values."""
     # The judgment of an instruction reads all its rows and no other instruction.
@@ -467,19 +865,3 @@ def _dependent_rows(trace: Trace, on_buffer: np.ndarray) -> np.ndarray:
         place = (trace.pc == pc) & (trace.space == space)
         found |= place & (trace.kind == kind) & (trace.width == width)
     return found
-
-
-def _dependent_excess(
-    trace: Trace, buffer: Buffer, rows: np.ndarray, change: Change | None
-) -> tuple[DependentInstruction, ...]:
-    if not rows.any():
-        return ()
-    accesses = trace.select(rows)
-    before = count_instructions(accesses)
-    after = before
-    if change is not None:
-        after = count_instructions(apply_layout_change(accesses, buffer, change))
-    return tuple(
-        DependentInstruction(old.pc, old.kind, old.width, old.excessive, new.excessive)
-        for old, new in zip(before, after, strict=True)
-    )

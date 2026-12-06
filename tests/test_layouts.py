@@ -253,6 +253,14 @@ def test_split_pcs_name_the_rows_with_lanes_on_both_sides_of_the_buffer():
     assert layouts.split_pcs(trace, layouts.Buffer(0, 128)) == [0x20]
 
 
+def test_split_pcs_name_the_rows_that_reach_across_the_buffer():
+    trace = shared_trace(
+        (0x10, 4, [256 * (lane % 2) + 4 * (lane // 2) for lane in range(WARP_SIZE)]),
+        (0x20, 4, [256 + 4 * lane for lane in range(WARP_SIZE)]),
+    )
+    assert layouts.split_pcs(trace, layouts.Buffer(128, 128)) == [0x10]
+
+
 def test_buffer_lanes_move_every_access_inside_the_buffer_and_shift_those_above():
     trace = shared_trace(
         (0x10, 4, [ROW_BYTES * lane for lane in range(WARP_SIZE)]),

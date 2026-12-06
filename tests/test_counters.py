@@ -207,6 +207,24 @@ def test_count_gives_the_counters_of_a_row_by_row_sum_on_every_gallery_trace():
 
 
 @pytest.mark.parametrize(
+    ("kind", "width", "lacking"),
+    [
+        (Kind.LOAD, 4, False),
+        (Kind.LOAD, 8, False),
+        (Kind.LOAD, 16, True),
+        (Kind.STORE, 4, True),
+        (Kind.ATOMIC, 4, True),
+    ],
+)
+def test_a_trace_without_its_listing_lacks_opcode_rules_only_where_an_opcode_changes_a_count(
+    kind, width, lacking
+):
+    rows = tuple(width * lane for lane in range(WARP_SIZE))
+    trace = Trace.from_accesses([Access(0x40, Space.SHARED, kind, width, rows)], {"listing": False})
+    assert counters.lacks_opcode_rules(trace) is lacking
+
+
+@pytest.mark.parametrize(
     ("space", "metadata", "lacking"),
     [
         (Space.SHARED, {"listing": False}, True),
@@ -232,6 +250,15 @@ def copy_trace(arch, opcode, reads):
     return Trace.from_accesses(accesses, {"arch": arch, "opcodes": {"0x40": opcode}})
 
 
+def narrow_copy_trace(arch, opcode, width, reads):
+    """Return one cp.async of `width` bytes into a column of a padded tile, lane by lane."""
+    rows = tuple(width * 33 * lane for lane in range(WARP_SIZE))
+    accesses = [Access(0x40, Space.SHARED, Kind.STORE, width, rows)]
+    if reads is not None:
+        accesses.insert(0, Access(0x40, Space.GLOBAL, Kind.LOAD, width, reads))
+    return Trace.from_accesses(accesses, {"arch": arch, "opcodes": {"0x40": opcode}})
+
+
 DATA_LANES = tuple(4096 + 16 * lane for lane in range(WARP_SIZE))
 ZERO_LANE_0 = (None, *DATA_LANES[1:])
 
@@ -244,7 +271,11 @@ ZERO_LANE_0 = (None, *DATA_LANES[1:])
         ("sm_120", "LDGSTS.E.BYPASS.128", None, True),
         ("sm_120", "LDGSTS.E.BYPASS.128", DATA_LANES, False),
         ("sm_120", "LDGSTS.E.128", ZERO_LANE_0, False),
+        ("sm_120", "LDGSTS.E.128", None, True),
+        ("sm_120", "LDGSTS.E.128", DATA_LANES, False),
         ("sm_89", "LDGSTS.E.BYPASS.128", ZERO_LANE_0, False),
+        ("sm_89", "LDGSTS.E.BYPASS.128", None, False),
+        ("sm_89", "LDGSTS.E.128", ZERO_LANE_0, True),
     ],
 )
 def test_the_counts_of_a_copy_rest_on_a_guess_where_the_rtx_5070_hides_a_zero_lane_address(
@@ -254,3 +285,18 @@ def test_the_counts_of_a_copy_rest_on_a_guess_where_the_rtx_5070_hides_a_zero_la
     found = counters.guessed_source_instructions(trace)
     shared = (0x40, int(Space.SHARED), int(Kind.STORE), 16)
     assert found == ({shared} if guessed else set())
+
+
+@pytest.mark.parametrize("arch", ["sm_120", "sm_89"])
+@pytest.mark.parametrize(("opcode", "width"), [("LDGSTS.E", 4), ("LDGSTS.E.64", 8)])
+@pytest.mark.parametrize("zero_lanes", [(), (5, 6), tuple(range(WARP_SIZE))])
+def test_the_counts_of_a_narrow_copy_rest_on_a_guess_wherever_a_lane_fills_zeros(
+    arch, opcode, width, zero_lanes
+):
+    reads = tuple(
+        None if lane in zero_lanes else 0x7F0000001000 + width * lane for lane in range(WARP_SIZE)
+    )
+    trace = narrow_copy_trace(arch, opcode, width, reads if len(zero_lanes) < WARP_SIZE else None)
+    found = counters.guessed_source_instructions(trace)
+    shared = (0x40, int(Space.SHARED), int(Kind.STORE), width)
+    assert found == ({shared} if zero_lanes else set())

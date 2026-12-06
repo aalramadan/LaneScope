@@ -77,6 +77,50 @@ def test_a_stride_sweep_that_a_loop_sets_never_follows_the_input_values(warps):
     assert flagged(trace) == set()
 
 
+def batched_gather(seed=1, batches=2):
+    """Return a gather x[col[j]] whose columns come from the input, read alike by each batch.
+
+    32 warps of 4 blocks read random words of a 4 KB vector, and every batch of 64 blocks
+    repeats the same reads, as a batched sparse product over several vectors does.
+    """
+    rng = np.random.default_rng(seed)
+    columns = [rng.integers(0, 1024, WARP_SIZE) for _ in range(32)]
+    rows = [
+        Access(
+            0x100,
+            Space.SHARED,
+            Kind.LOAD,
+            4,
+            tuple(1024 + 4 * int(column) for column in found),
+            batch * 64 + warp // 8,
+            warp % 8,
+        )
+        for warp, found in enumerate(columns)
+        for batch in range(batches)
+    ]
+    fill = [
+        Access(0xF0, Space.SHARED, Kind.STORE, 4, tuple(1024 + 4 * (32 * warp + lane)
+               for lane in range(WARP_SIZE)), 0, warp)
+        for warp in range(32)
+    ]  # fmt: skip
+    return Trace.from_accesses(rows + fill, {"arch": "sm_120"})
+
+
+def test_a_gather_that_two_blocks_repeat_still_follows_the_input_values():
+    assert flagged(batched_gather()) == {0x100}
+
+
+def test_a_stride_sweep_that_every_block_repeats_comes_from_a_layout():
+    rows = [
+        Access(
+            0x40, Space.SHARED, Kind.LOAD, 4, tuple(4 * stride * lane for lane in range(32)), cta
+        )
+        for stride in range(1, 17)
+        for cta in range(2)
+    ]
+    assert flagged(Trace.from_accesses(rows, {"kernel": "stride_sweep"})) == set()
+
+
 def test_explain_marks_the_instruction_and_gives_the_excess_of_its_warps():
     records = trace_reports.explain(demos.histogram_trace())["instructions"]
     atomic = next(record for record in records if record["pc"] == hex(demos.PC_ADD_BIN))

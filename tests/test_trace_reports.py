@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import pathlib
 
@@ -337,10 +338,41 @@ def test_suggest_names_the_instruction_and_the_line_of_an_inferred_buffer():
     assert trace_reports.suggest(TRANSPOSE, layouts.Buffer(0, 4096))["inferred"] is None
 
 
+def test_the_recorded_launch_of_a_kernel_with_many_registers_is_set_by_registers(
+    rtx_5070_launch,
+):
+    trace = rtx_5070_launch(demos.transpose_trace(), 4096, block=(256, 1, 1))
+    trace = dataclasses.replace(trace, metadata=trace.metadata | {"compiled_registers": 56})
+    launch = trace_reports.recorded_launch(trace)
+    assert launch is not None
+    assert launch["limited_by"] == ["registers"]
+    assert launch["blocks"]["by_registers"] == 4
+    assert launch["sentence"].endswith("the SM holds at most 4 blocks, set by registers.")
+
+
+def test_the_allocated_registers_that_lanescope_time_measured_set_the_register_limit(
+    rtx_5070_launch,
+):
+    trace = rtx_5070_launch(demos.transpose_trace(), 4096, block=(256, 1, 1))
+    measured = {"block": [256, 1, 1], "static_shared_bytes": 4096, "dynamic_shared_bytes": 0}
+    launch = trace_reports.recorded_launch(trace, [measured | {"registers": 128}])
+    assert launch is not None
+    assert launch["sentence"] == (
+        "256 threads and 4,096 bytes of shared memory per block; the SM holds 2 blocks, set by "
+        "registers."
+    )
+
+
 def test_explain_gives_the_recorded_launch_and_the_limits_that_set_it(crowded_transpose):
     launch = trace_reports.explain(crowded_transpose)["launch"]
     assert (launch["threads"], launch["shared_bytes"], launch["lower_bound"]) == (256, 16_000, True)
-    assert launch["blocks"] == {"blocks": 6, "by_shared": 6, "by_threads": 6, "by_device": 24}
+    assert launch["blocks"] == {
+        "blocks": 6,
+        "by_shared": 6,
+        "by_threads": 6,
+        "by_device": 24,
+        "by_registers": 8,
+    }
     assert launch["limited_by"] == ["shared", "threads"]
     assert launch["sentence"] == (
         "256 threads and at least 16,000 bytes of shared memory per block; the SM holds at "
@@ -365,6 +397,7 @@ def test_suggest_gives_each_change_what_it_does_to_the_launch(crowded_transpose)
         "by_shared": 5,
         "by_threads": 6,
         "by_device": 24,
+        "by_registers": 8,
     }
     assert (padding["limit_before"], padding["limit_after"]) == ("default", "default")
     assert padding["sentence"].endswith("the SM holds at most 5 blocks in place of 6.")
@@ -383,7 +416,7 @@ def test_suggest_names_a_padding_past_48_kb_over_the_limit(rtx_5070_launch):
     padding = data["changes"][1]["launch"]
     assert padding["outcome"] == "over the limit"
     assert padding["limit_after"] == "opt-in"
-    assert "passes the 48 KB that a block gets without an opt-in" in padding["sentence"]
+    assert "passes the 48 KB that the static arrays of a block can take" in padding["sentence"]
 
 
 def test_suggest_same_launch_lists_only_the_changes_that_keep_the_launch(crowded_transpose):

@@ -13,8 +13,10 @@ from lanescope.trace import Space, Trace
 MIN_ACCESSES = 32
 MIN_PATTERN_SHARE = 0.5
 MIN_LEVELS = 3
-# A pattern that recurs in two or more warps comes from a layout or a loop, not from values.
-# Values leave the rows of such patterns below this share.
+# A pattern that recurs in two or more warps and in most blocks that run the instruction
+# comes from a layout or a loop, since a layout gives every block the same patterns. Values
+# repeat only where the data repeats, such as in the few blocks that read one vector, and
+# leave the rows of such patterns below this share.
 MAX_RECURRING_SHARE = 0.5
 # A layout also repeats its patterns in every launch, while values differ between
 # launches. The launches of a line together judge it once they number this many.
@@ -65,7 +67,7 @@ def input_evidence(
             and counter.requests >= MIN_ACCESSES
             and np.unique(warps).size >= 2
             and patterns.size >= MIN_PATTERN_SHARE * rows.size
-            and _recurring_rows(hashes, warps) < MAX_RECURRING_SHARE * rows.size
+            and _recurring_rows(hashes, warps, trace.cta[rows]) < MAX_RECURRING_SHARE * rows.size
         )
         key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
         found[key] = InputEvidence(
@@ -105,8 +107,12 @@ def _offset_hashes(trace: Trace, active: np.ndarray, rows: np.ndarray) -> np.nda
     return row_hashes(keys)
 
 
-def _recurring_rows(hashes: np.ndarray, warps: np.ndarray) -> int:
-    """Return how many rows have a pattern that two or more warps share."""
+def _recurring_rows(hashes: np.ndarray, warps: np.ndarray, ctas: np.ndarray) -> int:
+    """Return how many rows have a pattern that two or more warps and most blocks share."""
     pairs = np.unique(np.column_stack([hashes, warps]), axis=0)
     patterns, warp_counts = np.unique(pairs[:, 0], return_counts=True)
-    return int(np.isin(hashes, patterns[warp_counts >= 2]).sum())
+    blocks = np.unique(np.column_stack([hashes, ctas.astype(np.uint64)]), axis=0)
+    _, block_counts = np.unique(blocks[:, 0], return_counts=True)
+    every_block = np.unique(ctas).size
+    recurring = patterns[(warp_counts >= 2) & (2 * block_counts > every_block)]
+    return int(np.isin(hashes, recurring).sum())

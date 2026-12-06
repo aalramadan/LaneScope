@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -380,12 +382,16 @@ def test_search_counts_the_changes_it_tried():
     assert result.tried == fits
 
 
-def test_search_of_a_buffer_whose_instructions_all_follow_the_input_ranks_them():
-    result = ranking.search(scatter_trace(), TILE_BUFFER)
+def test_search_of_a_buffer_whose_instructions_all_follow_random_values_lists_no_change():
+    trace = scatter_trace()
+    result = ranking.search(trace, TILE_BUFFER)
     assert result.ranks_dependent
-    assert [item.pc for item in result.dependent] == [0x150]
-    assert result.dependent[0].excessive_before == result.suggestions[0].excessive_before
-    assert result.dependent[0].excessive_after == result.suggestions[0].excessive_after
+    assert result.suggestions == ()
+    (scatter,) = result.dependent
+    assert scatter.pc == 0x150 and not scatter.layout_helps
+    assert scatter.fewest_excessive == fewest_by_counting_every_change(
+        trace, TILE_BUFFER, trace.pc == 0x150
+    )
 
 
 def test_search_gives_the_excess_of_an_instruction_that_follows_the_input_under_the_best_change():
@@ -401,8 +407,11 @@ def test_search_gives_the_excess_of_an_instruction_that_follows_the_input_under_
     (after,) = counters.count_instructions(moved)
     (before,) = counters.count_instructions(scatter)
     assert not result.ranks_dependent
-    assert result.dependent == (
-        ranking.DependentInstruction(0x150, Kind.STORE, 4, before.excessive, after.excessive),
+    (scatter,) = result.dependent
+    assert (scatter.pc, scatter.kind, scatter.width) == (0x150, Kind.STORE, 4)
+    assert (scatter.excessive_before, scatter.excessive_after) == (
+        before.excessive,
+        after.excessive,
     )
 
 
@@ -554,3 +563,134 @@ def test_the_stacked_counts_of_many_changes_match_one_count_per_change(monkeypat
     expected = ranking.search(trace, buffer).suggestions
     monkeypatch.setattr(ranking, "STACKED_ROWS", 1)
     assert ranking.search(trace, buffer).suggestions == expected
+
+
+def fewest_by_counting_every_change(trace, buffer, rows):
+    """Return the lowest excess of the rows under any candidate change, counting each in full."""
+    accesses = trace.select(rows)
+    fewest = sum(c.excessive for c in counters.count_instructions(accesses))
+    for change in ranking.layout_candidates(buffer, int(accesses.width.max())):
+        try:
+            moved = layouts.apply_layout_change(accesses, buffer, change)
+        except ValueError:
+            continue
+        fewest = min(fewest, sum(c.excessive for c in counters.count_instructions(moved)))
+    return fewest
+
+
+def test_search_counts_every_change_on_an_instruction_that_follows_the_input(value_driven):
+    trace = value_driven()
+    buffer = layouts.buffer_choices(trace, 0x110)[-1]
+    result = ranking.search(trace, buffer)
+    assert not result.ranks_dependent
+    before, fewest, change = result.fewest_dependent({0x110})
+    assert before == 163
+    assert fewest == fewest_by_counting_every_change(trace, buffer, trace.pc == 0x110)
+    assert change is not None and fewest * 10 < before * 9
+
+
+def test_search_from_an_instruction_that_follows_the_input_ranks_on_the_recorded_values(
+    value_driven,
+):
+    trace = value_driven()
+    best = ranking.search_instruction(trace, 0x110).best
+    on_buffer = layouts.lanes_inside(trace, best.buffer).any(axis=1)
+    assert best.ranks_dependent
+    first = best.suggestions[0]
+    assert first.excessive_before == 992 + 163
+    assert first.excessive_after == fewest_by_counting_every_change(trace, best.buffer, on_buffer)
+
+
+def test_search_of_a_tree_walk_counts_the_warps_whose_excess_a_change_lowers(tree_reads):
+    best = ranking.search_instruction(tree_reads, 0x100).best
+    first = best.suggestions[0]
+    assert best.ranks_dependent
+    assert first.excessive_after * 5 < first.excessive_before
+    assert first.warps == ranking.WarpSpread(16, 16)
+
+
+def test_a_search_on_a_sample_of_the_rows_gives_exact_counts_of_the_changes_it_lists(
+    tree_reads, monkeypatch
+):
+    full = ranking.search_instruction(tree_reads, 0x100).best
+    monkeypatch.setattr(ranking, "EXACT_VALUE_ROWS", 16)
+    monkeypatch.setattr(ranking, "SAMPLE_ROWS", 48)
+    sampled = ranking.search_instruction(tree_reads, 0x100).best
+    assert sampled.suggestions[0] == full.suggestions[0]
+    rows = tree_reads.select(layouts.lanes_inside(tree_reads, sampled.buffer).any(axis=1))
+    for item in sampled.suggestions:
+        moved = layouts.apply_layout_change(rows, sampled.buffer, item.change)
+        assert item.excessive_after == sum(c.excessive for c in counters.count_instructions(moved))
+
+
+def test_launch_check_judges_a_dynamic_buffer_past_48_kb_by_the_limit_that_the_kernel_set(
+    rtx_5070_launch,
+):
+    trace = rtx_5070_launch(demos.transpose_trace(), 0, block=(128, 1, 1))
+    trace = dataclasses.replace(
+        trace, metadata=trace.metadata | {"max_dynamic_shared_bytes": 101376}
+    )
+    measured = {"block": [128, 1, 1], "static_shared_bytes": 0, "dynamic_shared_bytes": 48000}
+    check = ranking.launch_check(trace, [measured | {"registers": 32}])
+    assert check is not None
+    verdict = check.verdict(2048, layouts.Buffer(1024, 4096))
+    assert verdict.outcome is launch_limits.Outcome.FITS
+    assert check.verdict(2048).outcome is launch_limits.Outcome.FITS
+
+
+def test_launch_check_tells_a_static_buffer_from_a_dynamic_one(rtx_5070_launch):
+    trace = rtx_5070_launch(demos.transpose_trace(), 48000, block=(128, 1, 1))
+    trace = dataclasses.replace(trace, metadata=trace.metadata | {"max_dynamic_shared_bytes": 1152})
+    check = ranking.launch_check(trace)
+    assert check is not None
+    assert check.verdict(2048, layouts.Buffer(1024, 4096)).sentence.startswith(
+        "Shared memory per block grows from at least 48,000 to at least 50,048 bytes, which "
+        "passes the 48 KB that the static arrays"
+    )
+
+
+GLOBAL_BASE = 0x7F0000000000
+
+
+def tile_with_a_copy_above(rows=36, tile=1024):
+    """Return a tile of floats read by columns, with a 16-byte cp.async into the array above."""
+    accesses = []
+    for warp in range(rows):
+        lanes = tuple(tile + 128 * warp + 4 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x100, Space.SHARED, Kind.STORE, 4, lanes, warp=warp))
+    for warp in range(WARP_SIZE):
+        lanes = tuple(tile + 4 * warp + 128 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x110, Space.SHARED, Kind.LOAD, 4, lanes, warp=warp))
+    above = tile + rows * 128
+    for warp in range(4):
+        sources = tuple(GLOBAL_BASE + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
+        targets = tuple(above + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x200, Space.GLOBAL, Kind.LOAD, 16, sources, warp=warp))
+        accesses.append(Access(0x200, Space.SHARED, Kind.STORE, 16, targets, warp=warp))
+    metadata = {"arch": "sm_120", "opcodes": {"0x200": "LDGSTS.E.BYPASS.128"}}
+    return Trace.from_accesses(accesses, metadata)
+
+
+def test_the_counts_of_a_padding_cover_the_copy_above_the_buffer_that_it_moves():
+    trace = tile_with_a_copy_above()
+    buffer = layouts.Buffer(1024, 36 * 128)
+    found = ranking.search(trace, buffer)
+    padding = next(item for item in found.suggestions if item.change == layouts.Padding(128, 4))
+    moved = counters.count_instructions(layouts.apply_layout_change(trace, buffer, padding.change))
+    assert padding.excessive_after == sum(
+        item.excessive for item in moved if item.space is Space.SHARED
+    )
+    assert padding.excessive_sectors_after - padding.excessive_sectors_before == sum(
+        item.excessive for item in moved if item.space is Space.GLOBAL
+    )
+    assert padding.excessive_after == 32
+    assert found.suggestions[0].change == layouts.XorSwizzle(5, 2, 5)
+    places = [item.change for item in found.suggestions]
+    assert places.index(layouts.XorSwizzle(4, 3, 4)) < places.index(padding.change)
+
+
+def test_a_search_leaves_the_counts_of_arrays_above_alone_when_no_change_alters_them():
+    trace = tile_with_a_copy_above(rows=32)
+    found = ranking.search(trace, layouts.Buffer(1024, 32 * 128))
+    assert found.suggestions[0].excessive_before == 992
+    assert found.suggestions[0].excessive_sectors_before == 0

@@ -38,6 +38,36 @@ def rtx_5070_limits() -> DeviceLimits:
 LIMITS = rtx_5070_limits()
 
 
+# The same tool and GPU on kernels whose register count __maxnreg__ steers from 24 to 255, and
+# on one light kernel that the compiler gives 12 registers and the driver 16, at block sizes
+# from 32 to 1,024 threads. The launches that failed asked for more registers than an SM has.
+MEASURED_REGISTERS = json.loads(
+    (pathlib.Path(__file__).parent / "data" / "rtx5070_register_limits.json").read_text()
+)
+
+
+def measured_register_launches():
+    for values in MEASURED_REGISTERS["launches"]:
+        row = dict(zip(MEASURED_REGISTERS["fields"], values, strict=True))
+        sizes = (row["threads"], row["compiled_registers"], row["dynamic_bytes"])
+        yield pytest.param(row, id="{}-threads-{}-registers-{}-dynamic".format(*sizes))
+
+
+@pytest.mark.parametrize("row", list(measured_register_launches()))
+def test_model_matches_nsight_compute_register_limits_of_an_rtx_5070(row):
+    blocks = resident_blocks(
+        row["threads"], row["dynamic_bytes"], LIMITS, row["compiled_registers"]
+    )
+    assert row["launched"] == (blocks.blocks > 0)
+    if row["launched"]:
+        allocated = resident_blocks(
+            row["threads"], row["dynamic_bytes"], LIMITS, row["registers_per_thread"]
+        )
+        assert blocks.by_registers == allocated.by_registers == row["limit_registers"]
+        assert (blocks.by_threads, blocks.by_device) == (row["limit_warps"], row["limit_blocks"])
+        assert blocks.blocks == row["occupancy_api"]
+
+
 def measured_launches():
     for values in MEASURED["launches"]:
         row = dict(zip(MEASURED["fields"], values, strict=True))
@@ -58,6 +88,8 @@ def test_model_matches_nsight_compute_launch_limits_of_an_rtx_5070(row):
         if row["config_bytes"] == LIMITS.shared_bytes_per_sm:
             assert blocks.by_shared == row["limit_shared"]
         assert (blocks.by_threads, blocks.by_device) == (row["limit_warps"], row["limit_blocks"])
+        registers = resident_blocks(row["threads"], request, LIMITS, row["registers_per_thread"])
+        assert registers.by_registers == row["limit_registers"]
         limits = ("limit_shared", "limit_warps", "limit_blocks", "limit_registers")
         assert min(row[name] for name in limits) == row["occupancy_api"]
         assert min(blocks.blocks, row["limit_registers"]) == row["occupancy_api"]
@@ -210,7 +242,7 @@ def exact(size):
 
 
 def test_verdict_without_extra_bytes_keeps_the_same_launch():
-    verdict = layout_verdict(exact(6826), 0, 128, LIMITS)
+    verdict = layout_verdict(exact(6826), 0, 128, LIMITS, registers=32)
     assert verdict.outcome is Outcome.SAME_LAUNCH
     assert verdict.sentence == (
         "Shared memory per block stays at 6,826 bytes; the SM still holds 12 blocks."
@@ -218,7 +250,7 @@ def test_verdict_without_extra_bytes_keeps_the_same_launch():
 
 
 def test_verdict_fits_when_the_blocks_per_sm_stay_the_same():
-    verdict = layout_verdict(exact(6826), 128, 32, LIMITS)
+    verdict = layout_verdict(exact(6826), 128, 32, LIMITS, registers=32)
     assert (verdict.bytes_before, verdict.bytes_after) == (6826, 6954)
     assert (verdict.blocks_before.blocks, verdict.blocks_after.blocks) == (12, 12)
     assert verdict.outcome is Outcome.FITS
@@ -228,7 +260,7 @@ def test_verdict_fits_when_the_blocks_per_sm_stay_the_same():
 
 
 def test_verdict_reports_fewer_blocks_when_the_padding_crosses_an_allocation_step():
-    verdict = layout_verdict(exact(6400), 426, 32, LIMITS)
+    verdict = layout_verdict(exact(6400), 426, 32, LIMITS, registers=32)
     assert verdict.outcome is Outcome.FEWER_BLOCKS
     assert verdict.sentence == (
         "Shared memory per block grows from 6,400 to 6,826 bytes; "
@@ -281,3 +313,120 @@ def test_verdict_on_a_lower_bound_says_at_least():
         "Shared memory per block grows from at least 6,826 to at least 6,954 bytes; "
         "the SM still holds at most 12 blocks."
     )
+
+
+@pytest.mark.parametrize(
+    ("threads", "registers", "blocks"),
+    [(256, 128, 2), (256, 56, 4), (256, 12, 16), (1024, 64, 1), (32, 255, 8), (96, 136, 4)],
+)
+def test_registers_limit_the_blocks_per_sm(threads, registers, blocks):
+    found = resident_blocks(threads, 0, LIMITS, registers)
+    assert found.by_registers == blocks
+    assert found.blocks == min(blocks, found.by_threads)
+
+
+def test_a_block_whose_registers_pass_the_limit_of_a_block_does_not_launch():
+    assert resident_blocks(1024, 0, LIMITS, 72).by_registers == 0
+
+
+def test_resident_blocks_leave_the_register_limit_out_without_a_register_count():
+    assert resident_blocks(256, 0, LIMITS).by_registers is None
+    unknown = DeviceLimits(**{**LIMITS.__dict__, "registers_per_sm": None})
+    assert resident_blocks(256, 0, unknown, 56).by_registers is None
+
+
+def test_a_padding_of_a_kernel_that_registers_limit_keeps_its_blocks():
+    verdict = layout_verdict(exact(18000), 3968, 256, LIMITS, registers=128)
+    assert (verdict.blocks_before.blocks, verdict.blocks_after.blocks) == (2, 2)
+    assert verdict.outcome is Outcome.FITS
+    forest = layout_verdict(exact(15000), 2048, 256, LIMITS, registers=56)
+    assert (forest.blocks_before.blocks, forest.outcome) == (4, Outcome.FITS)
+
+
+def test_verdict_without_a_register_count_says_at_most():
+    verdict = layout_verdict(exact(6826), 128, 32, LIMITS, registers=None)
+    assert verdict.sentence.endswith("the SM still holds at most 12 blocks.")
+
+
+def test_a_dynamic_padding_past_48_kb_fits_when_the_kernel_raised_its_limit():
+    verdict = layout_verdict(
+        exact(48000),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=0,
+        dynamic_limit=101376,
+        static_buffer=False,
+    )
+    assert verdict.outcome is Outcome.FITS
+    assert verdict.sentence == (
+        "Shared memory per block grows from 48,000 to 50,048 bytes; the SM still holds 2 blocks."
+    )
+
+
+def test_a_dynamic_padding_past_the_limit_that_the_kernel_set_needs_a_higher_limit():
+    verdict = layout_verdict(
+        exact(60000),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=0,
+        dynamic_limit=60000,
+        static_buffer=False,
+    )
+    assert verdict.outcome is Outcome.OVER_LIMIT
+    assert verdict.sentence == (
+        "Shared memory per block grows from 60,000 to 62,048 bytes, which passes the 60,000 "
+        "bytes of dynamic shared memory that the kernel allows; the kernel must raise that limit "
+        "with cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize."
+    )
+
+
+def test_a_dynamic_padding_past_the_default_limit_of_a_kernel_needs_the_attribute():
+    verdict = layout_verdict(
+        exact(48000),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=8000,
+        dynamic_limit=41152,
+        static_buffer=False,
+    )
+    assert verdict.outcome is Outcome.OVER_LIMIT
+
+
+def test_a_static_array_past_48_kb_must_become_dynamic_shared_memory():
+    verdict = layout_verdict(
+        exact(48000),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=48000,
+        dynamic_limit=1152,
+        static_buffer=True,
+    )
+    assert verdict.outcome is Outcome.OVER_LIMIT
+    assert verdict.sentence == (
+        "Shared memory per block grows from 48,000 to 50,048 bytes, which passes the 48 KB that "
+        "the static arrays of a block can take; the kernel must declare the array as extern "
+        "__shared__ and raise its limit with cudaFuncSetAttribute and "
+        "cudaFuncAttributeMaxDynamicSharedMemorySize."
+    )
+
+
+def test_a_static_padding_that_stays_under_48_kb_fits_beside_raised_dynamic_memory():
+    verdict = layout_verdict(
+        exact(60000),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=20000,
+        dynamic_limit=81376,
+        static_buffer=True,
+    )
+    assert verdict.outcome is Outcome.FITS

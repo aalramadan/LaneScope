@@ -223,7 +223,7 @@ def _suggestions(
     )
     if not data["changes"]:
         none = f"<p>{html.escape(data['note'][0].upper() + data['note'][1:])}.</p>"
-        if data["data_dependent"]:
+        if data["data_dependent"] and not (data["dependent_fewest"] or {}).get("layout_helps"):
             none += f"<p>{html.escape(text_view.DATA_DEPENDENT)}</p>"
         return none
     # The global sectors of the copies into the buffer get a column only when a change
@@ -233,7 +233,7 @@ def _suggestions(
         for item in data["changes"]
     )
     rows = "".join(
-        f"<tr><td>{html.escape(item['change'])}</td>"
+        f"<tr><td>{html.escape(item['change'])}{_recorded_values(item)}</td>"
         f'<td class="num">{item["excessive_before"]}</td>'
         f'<td class="num">{item["excessive_after"]}</td>'
         + (
@@ -257,6 +257,16 @@ def _suggestions(
         '<div class="scroll"><table><tr><th>Change</th><th class="num">Excess before</th>'
         f'<th class="num">Excess after</th>{sector_header}<th class="num">Extra bytes</th></tr>'
         f"{rows}</table></div>"
+    )
+
+
+def _recorded_values(item: dict) -> str:
+    """Return the warps that a change ranked on the recorded values lowers, or nothing."""
+    if item["warps_with_excess"] is None:
+        return ""
+    return (
+        f", on the recorded input lower in {item['warps_lowered']} of "
+        f"{item['warps_with_excess']} warps"
     )
 
 

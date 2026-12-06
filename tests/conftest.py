@@ -6,6 +6,7 @@ import re
 import threading
 import time
 
+import numpy as np
 import pytest
 
 from lanescope import demos
@@ -261,3 +262,53 @@ def write_kernel_times(folder, kernel, block=(32, 8, 1), static=CROWDED_STATIC_B
 def timed():
     """Return the function that writes the kernel times of one kernel into a folder."""
     return write_kernel_times
+
+
+def value_driven_reads(seed=1, stride_a=256, stride_b=64, spread=16):
+    """Return a fixed column read and a load whose lanes add an input value to a row stride.
+
+    pc 0x100 reads a column of rows of `stride_a` bytes. pc 0x110 reads rows of `stride_b`
+    bytes, each lane a few words into its row by a random value.
+    """
+    rng = np.random.default_rng(seed)
+    start = 1024
+    column = [
+        Access(0x100, Space.SHARED, Kind.LOAD, 4, tuple(start + 4 * warp + stride_a * lane
+               for lane in range(32)), warp=warp)
+        for warp in range(32)
+    ]  # fmt: skip
+    gather = [
+        Access(0x110, Space.SHARED, Kind.LOAD, 4, tuple(start + stride_b * lane
+               + 4 * int(rng.integers(0, spread)) for lane in range(32)), warp // 8, warp % 8)
+        for warp in range(64)
+    ]  # fmt: skip
+    return Trace.from_accesses(column + gather, {"arch": "sm_120"})
+
+
+@pytest.fixture(scope="session")
+def value_driven():
+    """Return the function that builds a fixed read and a read that follows input values."""
+    return value_driven_reads
+
+
+@pytest.fixture(scope="session")
+def tree_reads():
+    """Return the reads of a tree walk: each lane reads one feature of its own 128-byte row.
+
+    At the first three levels every lane of every block reads the same feature, which puts
+    all 32 lanes in one bank. At the five levels below, each lane reads a random feature.
+    16 blocks store their rows at pc 0x60 and walk the tree at pc 0x100.
+    """
+    rng = np.random.default_rng(3)
+    rows = []
+    for cta in range(16):
+        rows += [
+            Access(0x60, Space.SHARED, Kind.STORE, 4,
+                   tuple(128 * row + 4 * lane for lane in range(32)), cta)
+            for row in range(32)
+        ]  # fmt: skip
+        for level in range(8):
+            features = [(5, 9, 17)[level]] * 32 if level < 3 else rng.integers(0, 32, 32)
+            lanes = tuple(128 * lane + 4 * int(feature) for lane, feature in enumerate(features))
+            rows.append(Access(0x100, Space.SHARED, Kind.LOAD, 4, lanes, cta))
+    return Trace.from_accesses(rows, {"kernel": "walk_trees", "arch": "sm_120"})

@@ -119,19 +119,12 @@ def copy_read_excess(trace: Trace) -> np.ndarray:
     rows = np.array(sorted(trace.copy_sources), dtype=np.intp)
     if rows.size == 0:
         return found
-    seen: dict[tuple, int] = {}
-    for row, lanes in zip(rows.tolist(), _lane_tuples(trace, rows), strict=True):
-        sources = trace.copy_sources[row]
-        key = (
-            trace.opcode(int(trace.pc[row])),
-            int(trace.width[row]),
-            _moved_to_origin(lanes),
-            _moved_to_origin(sources) if _every_lane_has_source(lanes, sources) else sources,
-        )
-        if key not in seen:
-            reads = global_memory.copy_reads(trace, row)
-            seen[key] = reads.excessive if reads is not None else 0
-        found[row] = seen[key]
+    first, inverse = _distinct_copies(trace, rows, _row_opcodes(trace, rows), with_kind=False)
+    excess = np.zeros(first.size, dtype=np.int64)
+    for index, row in enumerate(rows[first].tolist()):
+        reads = global_memory.copy_reads(trace, row)
+        excess[index] = reads.excessive if reads is not None else 0
+    found[rows] = excess[inverse]
     return found
 
 
@@ -331,47 +324,101 @@ def _sector_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray)
 
 
 def _scalar_counts(trace: Trace, rows: np.ndarray, opcodes: list[str]) -> np.ndarray:
-    # A move of every lane by whole 128-byte lines keeps the banks, the equal words, and the
-    # offsets inside global lines. Rows that differ by such a move share one call of the model.
+    # The rows of a cp.async go through the scalar model once per distinct pattern.
     arch = str(trace.metadata.get("arch", ""))
     found = np.zeros((4, rows.size), dtype=np.int64)
-    seen: dict[tuple, tuple[int, int, int, int]] = {}
-    for index, (row, lanes, opcode) in enumerate(
-        zip(rows.tolist(), _lane_tuples(trace, rows), opcodes, strict=True)
-    ):
-        width, kind = int(trace.width[row]), int(trace.kind[row])
-        if trace.space[row] == Space.SHARED:
-            sources = trace.copy_sources.get(row)
-            if sources is not None and _every_lane_has_source(lanes, sources):
-                sources = _moved_to_origin(sources)
-            key = (opcode, width, kind, _moved_to_origin(lanes), sources)
-            if key not in seen:
-                access = shared_memory.analyze(
-                    key[3],
-                    width,
-                    store=kind == Kind.STORE,
-                    atomic=kind == Kind.ATOMIC,
-                    arch=arch,
-                    opcode=opcode,
-                    sources=sources,
-                )
-                seen[key] = (access.wavefronts, access.ideal, access.excessive, access.conflicts)
-        else:
-            key = (_moved_to_origin(lanes), _moved_to_origin(trace.copy_destinations[row]))
-            if key not in seen:
-                copied = global_memory.copy_sectors(*key)
-                seen[key] = (copied.sectors, copied.ideal, copied.excessive, 0)
-        found[:, index] = seen[key]
+    shared = trace.space[rows] == Space.SHARED
+    for side in (shared, ~shared):
+        at = np.flatnonzero(side)
+        if at.size == 0:
+            continue
+        picked = rows[at]
+        codes = [opcodes[index] for index in at.tolist()]
+        first, inverse = _distinct_copies(trace, picked, codes, with_kind=True)
+        counts = np.zeros((4, first.size), dtype=np.int64)
+        for index, place in enumerate(first.tolist()):
+            counts[:, index] = _copy_row_counts(trace, int(picked[place]), codes[place], arch)
+        found[:, at] = counts[:, inverse]
     return found
 
 
-def _lane_tuples(trace: Trace, rows: np.ndarray) -> list[tuple[int | None, ...]]:
-    return [
-        tuple(address if on else None for address, on in zip(lanes, live, strict=True))
-        for lanes, live in zip(
-            trace.addr[rows].tolist(), trace.active()[rows].tolist(), strict=True
-        )
-    ]
+def _copy_row_counts(trace: Trace, row: int, opcode: str, arch: str) -> tuple[int, int, int, int]:
+    # A move of every lane by whole 128-byte lines keeps the banks, the equal words, and the
+    # offsets inside global lines, therefore a row counts as its lanes moved to the origin.
+    lanes = _moved_to_origin(trace.lane_addresses(row))
+    if trace.space[row] != Space.SHARED:
+        copied = global_memory.copy_sectors(lanes, _moved_to_origin(trace.copy_destinations[row]))
+        return copied.sectors, copied.ideal, copied.excessive, 0
+    sources = trace.copy_sources.get(row)
+    if sources is not None and _every_lane_has_source(lanes, sources):
+        sources = _moved_to_origin(sources)
+    kind = int(trace.kind[row])
+    access = shared_memory.analyze(
+        lanes,
+        int(trace.width[row]),
+        store=kind == Kind.STORE,
+        atomic=kind == Kind.ATOMIC,
+        arch=arch,
+        opcode=opcode,
+        sources=sources,
+    )
+    return access.wavefronts, access.ideal, access.excessive, access.conflicts
+
+
+def _distinct_copies(
+    trace: Trace, rows: np.ndarray, opcodes: list[str], with_kind: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the first of each class of copy rows that count alike, and the class of each row.
+
+    Rows of one class share the opcode, width, and kind, their lanes moved to the origin by
+    whole lines, and the other side of the copy, moved alike when every active lane has it.
+    """
+    active = trace.active()[rows]
+    lanes = _origin_lanes(trace.addr[rows], active)
+    shared = trace.space[rows] == Space.SHARED
+    other, known = _other_sides(trace, rows, shared)
+    present = other != _NO_WORD
+    # A lane without a global address does not move with the others, which keeps them in place.
+    moves = shared & known & ~(active & ~present).any(axis=1) | ~shared
+    other = np.where(moves[:, None], _origin_lanes(other, present), other)
+    _, codes = np.unique(np.array(opcodes, dtype=object).astype(str), return_inverse=True)
+    columns = [codes.reshape(-1), trace.width[rows], known, shared]
+    if with_kind:
+        columns.append(trace.kind[rows])
+    keys = np.column_stack([np.column_stack(columns).astype(np.uint64), lanes, other])
+    found = np.ascontiguousarray(keys).view(np.dtype((np.void, keys.shape[1] * 8))).reshape(-1)
+    _, first, inverse = np.unique(found, return_index=True, return_inverse=True)
+    return first, inverse.reshape(-1)
+
+
+def _origin_lanes(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
+    # The lanes moved down by whole 128-byte lines until the lowest active one sits in the
+    # first line, with _NO_WORD for each inactive lane.
+    lowest = np.where(active, addresses, _NO_WORD).min(axis=1)
+    base = np.where(active.any(axis=1), lowest // np.uint64(WAVEFRONT_BYTES), 0)
+    moved = addresses - base[:, None] * np.uint64(WAVEFRONT_BYTES)
+    return np.where(active, moved, _NO_WORD)
+
+
+def _other_sides(
+    trace: Trace, rows: np.ndarray, shared: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the addresses of the other side of each copy row, and whether the trace has it."""
+    found = np.full((rows.size, WARP_SIZE), _NO_WORD, dtype=np.uint64)
+    known = np.zeros(rows.size, dtype=bool)
+    arrays: dict[tuple[int | None, ...], np.ndarray] = {}
+    sides = (trace.copy_sources, trace.copy_destinations)
+    for index, (row, on_shared) in enumerate(zip(rows.tolist(), shared.tolist(), strict=True)):
+        lanes = sides[0 if on_shared else 1].get(row)
+        if lanes is None:
+            continue
+        known[index] = True
+        if lanes not in arrays:
+            arrays[lanes] = np.array(
+                [_NO_WORD if lane is None else lane for lane in lanes], dtype=np.uint64
+            )
+        found[index] = arrays[lanes]
+    return found, known
 
 
 def _moved_to_origin(lanes: tuple[int | None, ...]) -> tuple[int | None, ...]:

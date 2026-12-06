@@ -162,8 +162,10 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
         return view
     view.tables.append(_line_table(data, lines, unit, limit, name))
     worst = lines[0]
-    step = "lanes" if worst["data_dependent"] or unit == "sectors" else "suggest"
+    step = "lanes" if unit == "sectors" else "suggest"
     action = "shows its threads" if step == "lanes" else "ranks its fixes"
+    if step == "suggest" and worst["data_dependent"]:
+        action = "counts each layout change on its recorded values"
     view.closing.append(
         (
             "Worst line: ",
@@ -274,7 +276,9 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int, name: str)
         table.footnotes.append(
             (
                 f"{MARK} The conflicts of this line follow the values that the kernel reads, such "
-                "as the bins of a histogram. No padding or swizzle removes them.",
+                "as the bins of a histogram. A layout change may remove a part of them, and ",
+                Code("lanescope suggest"),
+                " counts each change on the recorded values.",
             )
         )
     table.footnotes += [(note,) for note in estimate_notes(lines[:limit])]

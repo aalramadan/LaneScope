@@ -13,10 +13,6 @@ const UNITS = {
 // open while the page switches the unit.
 const openTemplates = new Set();
 
-const DATA_DEPENDENT_TITLE =
-  "The banks of this line follow the values that the kernel reads, such as the bins of a histogram. " +
-  "No layout of the buffer removes these conflicts.";
-
 export function renderProgress(answer) {
   $("summary-content").hidden = true;
   $("summary-progress").hidden = false;
@@ -248,7 +244,7 @@ function lineCell(line) {
     const tag = document.createElement("span");
     tag.className = "tag";
     tag.textContent = "follows the input";
-    tag.title = DATA_DEPENDENT_TITLE;
+    tag.title = format.DATA_DEPENDENT_TITLE;
     what.append(tag);
   }
   const estimated = estimateTag(line);

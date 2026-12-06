@@ -321,6 +321,39 @@ def test_a_pattern_moved_by_part_of_a_wavefront_keeps_its_own_count():
     assert found.achieved.tolist() == [count_row(trace, row)[0] for row in range(3)]
 
 
+@pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
+def test_copies_repeated_by_whole_lines_and_by_part_of_one_count_as_the_scalar_model(arch):
+    rng = random.Random(11)
+    accesses = []
+    for index in range(300):
+        found = copy_accesses(rng, index, 0)
+        accesses += found
+        step = rng.choice([128, 4096, 16, 64])
+        accesses += [
+            Access(
+                item.pc,
+                item.space,
+                item.kind,
+                item.width,
+                tuple(None if lane is None else lane + step for lane in item.addresses),
+                cta=index + 1000,
+                warp=0,
+            )
+            for item in found
+        ]
+    opcodes = {f"{pc:#x}": opcode for pc, (opcode, _) in COPY_OPCODES.items()}
+    trace = Trace.from_accesses(accesses, {"opcodes": opcodes, "arch": arch})
+    found = batch_counts.row_counts(trace)
+    expected = np.array([count_row(trace, row) for row in range(len(trace))]).reshape(-1, 4)
+    for column, name in enumerate(("achieved", "ideal", "excessive", "conflicts")):
+        np.testing.assert_array_equal(getattr(found, name), expected[:, column], err_msg=name)
+    reads = [
+        copied.excessive if (copied := global_memory.copy_reads(trace, row)) is not None else 0
+        for row in range(len(trace))
+    ]
+    np.testing.assert_array_equal(batch_counts.copy_read_excess(trace), reads)
+
+
 def test_row_counts_of_no_rows_are_empty():
     found = batch_counts.row_counts(demos.transpose_trace(), np.array([], dtype=np.intp))
     assert found.achieved.shape == (0,)

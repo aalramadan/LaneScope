@@ -205,6 +205,11 @@ export function diagnosis(record, access, totals) {
   };
 }
 
+// What the summary says of a line whose conflicts follow the values a kernel reads.
+export const DATA_DEPENDENT_TITLE =
+  "The banks of this line follow the values that the kernel reads, such as the bins of a histogram. " +
+  "A layout change may remove a part of them, and the fixes of its instructions count each change on the recorded values.";
+
 // What the page says in place of a fix for conflicts that follow the values a kernel reads.
 export const DATA_DEPENDENT =
   "No layout of the buffer removes these conflicts. They fall only when each lane, or each group of lanes, " +
@@ -292,27 +297,51 @@ export function searchFacts(answer) {
     const verb = answer.split_pcs.length === 1 ? "has" : "have";
     lines.push(
       sentence(
-        `${instructionNames(answer.split_pcs)} ${verb} lanes inside and outside the buffer. A change moves only the lanes inside, a layout that no index expression gives`,
+        `${instructionNames(answer.split_pcs)} ${verb} lanes inside and outside the buffer, or below and above it. A change moves the lanes inside and a padding those above, and leaves the others, a layout that no index expression gives`,
       ),
     );
   }
-  const dependent = answer.dependent_instructions;
-  if (dependent.length && !answer.ranks_dependent) {
-    const before = dependent.reduce((total, item) => total + item.excessive_before, 0);
-    const after = dependent.reduce((total, item) => total + item.excessive_after, 0);
-    const under = answer.found ? `, ${count(after)} under the first change` : "";
-    const pcs = dependent.map((item) => item.pc);
-    lines.push(
-      `The ranking leaves out ${instructionNames(pcs)}, whose conflicts follow the input values: ${plural(before, "excess wavefront")}${under}.`,
-    );
+  if (!answer.ranks_dependent) {
+    for (const item of answer.dependent_instructions) {
+      lines.push(...leftOut(item, answer.found));
+    }
   }
   if (answer.ranks_dependent && answer.found) {
     lines.push(DATA_DEPENDENT_FIX);
   }
-  if (answer.data_dependent && !answer.found) {
+  if (answer.data_dependent && !answer.found && !answer.dependent_fewest?.layout_helps) {
     lines.push(DATA_DEPENDENT);
   }
   return lines;
+}
+
+// The lines on an instruction that follows the input values and stays out of a ranking: its
+// excess under the first change, and the change that helps it on its recorded values.
+function leftOut(item, found) {
+  const before = item.excessive_before;
+  const after = item.excessive_after;
+  let under = "";
+  if (found) {
+    under = after === before ? ", which the first change leaves as they are" : `, which the first change ${after > before ? "raises" : "lowers"} to ${count(after)}`;
+  }
+  const lines = [
+    `The ranking leaves out ${instructionNames([item.pc])}, whose conflicts follow the input values: ${plural(before, "excess wavefront")}${under}.`,
+  ];
+  if (item.layout_helps) {
+    lines.push(
+      `On its recorded values, ${item.fewest_change} removes ${count(before - item.fewest_excessive)} of the ${count(before)} extra passes of ${instructionNames([item.pc])}, ` +
+        `lower in ${count(item.fewest_warps_lowered)} of ${count(item.fewest_warps_with_excess)} warps; a search from that instruction ranks the changes by them.`,
+    );
+  }
+  return lines;
+}
+
+// What a fix ranked on the recorded values of a kernel adds, or nothing for another fix.
+export function recordedValues(item) {
+  if (item.warps_with_excess === null || item.warps_with_excess === undefined) {
+    return "";
+  }
+  return `On the recorded input, lower in ${count(item.warps_lowered)} of ${count(item.warps_with_excess)} warps; other inputs can give other counts.`;
 }
 
 // What the top-ranked change does, such as "removes all 3,968 extra passes on this buffer".

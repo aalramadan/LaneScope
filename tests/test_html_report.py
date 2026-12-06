@@ -125,6 +125,8 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
         "excessive_sectors_before": 0,
         "excessive_sectors_after": 256,
         "extra_bytes": 1024,
+        "warps_lowered": None,
+        "warps_with_excess": None,
         "launch": None,
     }
     found = {
@@ -141,15 +143,11 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
     assert "0 → 256" in page
 
 
-def test_a_conflict_that_follows_the_input_values_says_that_fixes_may_help_less():
-    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
-    scatter = [
-        Access(0x150, Space.SHARED, Kind.STORE, 4, tuple(4 * int(k) for k in keys[cta, w]), cta, w)
-        for cta in range(16)
-        for w in range(8)
-    ]
-    page = html_report.render_trace_report(Trace.from_accesses(scatter, {"arch": "sm_89"}))
+def test_a_conflict_that_follows_the_input_values_says_that_fixes_may_help_less(tree_reads):
+    page = html_report.render_trace_report(tree_reads)
     assert "may help less on other inputs" in page
+    assert "lower in 16 of 16 warps" in page
+    assert "No layout of the buffer removes them." not in page
 
 
 def test_a_ranking_that_leaves_out_the_conflicts_that_follow_the_input_values_gives_no_caution():

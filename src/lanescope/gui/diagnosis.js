@@ -60,27 +60,19 @@ function fixLine(advice) {
     return line;
   }
   const { suggestions } = state;
-  if (state.selected?.data_dependent) {
-    what.textContent = format.DATA_DEPENDENT;
-    const [item] = suggestions && sameBuffer(suggestions.buffer, state.buffer) ? suggestions.changes : [];
-    if (item) {
-      const removed = format.count(item.excessive_before - item.excessive_after);
-      what.textContent +=
-        ` On this recording, the best change, ${format.fixName(item.params)}, removes ${removed} ` +
-        `of the ${format.count(item.excessive_before)} extra passes on this buffer.`;
-    }
-    return line;
-  }
   if (!suggestions || !sameBuffer(suggestions.buffer, state.buffer)) {
     what.textContent = state.suggestionError || "Looking for a layout of the buffer that removes the conflicts...";
     return line;
   }
   const [item] = suggestions.changes;
   if (!item) {
-    what.textContent = "No padding, swizzle, or column layout of this buffer lowers its extra passes.";
+    what.textContent = state.selected?.data_dependent
+      ? format.DATA_DEPENDENT
+      : "No padding, swizzle, or column layout of this buffer lowers its extra passes.";
     return line;
   }
-  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item)}.`;
+  const recorded = format.recordedValues(item);
+  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item)}.${recorded ? ` ${recorded}` : ""}`;
   const shown = Object.entries(item.params).every(([key, value]) => state.change[key] === value);
   const button = document.createElement("button");
   button.type = "button";

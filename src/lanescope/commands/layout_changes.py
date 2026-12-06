@@ -4,12 +4,9 @@ import pathlib
 
 from lanescope import kernel_times, summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types, trace_views
-from lanescope.fixes import codegen, layouts
+from lanescope.fixes import codegen, layouts, ranking
 from lanescope.trace import Space, Trace
 
-# A best fix that removes less than one part in this many of the excess of an instruction
-# whose conflicts follow the input values removes none of them in practice.
-MEANINGFUL_SHARE = 10
 NO_LAUNCH_FACTS = (
     "A recording made with this version of LaneScope also shows what each fix costs at "
     "launch, such as fewer blocks per SM."
@@ -102,11 +99,12 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
 
 
 def _split_note(pcs: list[str]) -> str:
-    """Return the line that names the instructions with lanes on each side of the buffer."""
+    """Return the line that names the instructions whose lanes a change moves in part."""
     verb = "has" if len(pcs) == 1 else "have"
     return (
-        f"{_pc_names(pcs)} {verb} lanes inside and outside the buffer. A change moves only "
-        "the lanes inside, a layout that no index expression gives."
+        f"{_pc_names(pcs)} {verb} lanes inside and outside the buffer, or below and above it. "
+        "A change moves the lanes inside and a padding those above, and leaves the others, a "
+        "layout that no index expression gives."
     )
 
 
@@ -229,7 +227,7 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
     notes += _dependence_lines(data)
     if data["found"] == 0:
         notes.append(data["note"])
-        if data["data_dependent"]:
+        if data["data_dependent"] and _no_layout_helps(data):
             notes.append(text_view.DATA_DEPENDENT)
     if left := data["launch_left_out"]:
         fixes = "fix" if left == 1 else "fixes"
@@ -247,28 +245,49 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
             print(line)
 
 
+def _no_layout_helps(data: dict) -> bool:
+    """Return whether no change tried helps the conflicts that follow the input values.
+
+    A change helps when it removes a tenth of their excess in more warps than luck does.
+    The conflicts are those of the instructions of the search, or of every such
+    instruction of a given buffer.
+    """
+    fewest = data["dependent_fewest"]
+    return fewest is not None and fewest["excessive_before"] > 0 and not fewest["layout_helps"]
+
+
 def _dependent_share(data: dict) -> str | None:
     """Return the line that says no layout removes conflicts that follow the input values.
 
-    It appears when the best fix removes less than a tenth of the excess of the instruction
-    of the search, or of every such instruction of a given buffer.
+    It appears when no change tried removes a tenth of the excess of the instructions of the
+    search, or of every such instruction of a given buffer.
     """
-    origin = data["inferred"]
-    dependent = [
-        item
-        for item in data["dependent_instructions"]
-        if origin is None or item["pc"] == origin["pc"]
-    ]
-    before = sum(item["excessive_before"] for item in dependent)
-    if not data["found"] or not before:
+    if not data["found"] or not _no_layout_helps(data):
         return None
-    removed = before - sum(item["excessive_after"] for item in dependent)
-    if removed * MEANINGFUL_SHARE >= before:
-        return None
+    fewest = data["dependent_fewest"]
+    before = fewest["excessive_before"]
+    removed = before - fewest["fewest_excessive"]
+    picked = [item for item in data["dependent_instructions"] if item["pc"] in fewest["pcs"]]
+    first = before - sum(item["excessive_after"] for item in picked)
+    part = summary_text.percent(removed, before)
+    if removed <= 0:
+        share = f"none of the {data['tried']} changes tried lowers their excess wavefronts"
+    elif removed * ranking.MEANINGFUL_SHARE >= before:
+        share = (
+            f"the change that lowers them most, of the {data['tried']} tried, removes {part} "
+            "of their excess wavefronts on the recorded input, but in too few warps to tell "
+            "from luck"
+        )
+    elif first == removed:
+        share = f"the best fix below removes {part} of their excess wavefronts"
+    else:
+        share = (
+            f"the change that lowers them most, of the {data['tried']} tried, removes {part} "
+            "of their excess wavefronts"
+        )
     return (
         "No layout change removes these conflicts, since they follow the values that the "
-        f"kernel reads: the best fix below removes {summary_text.percent(removed, before)} of "
-        "their excess wavefronts."
+        f"kernel reads: {share}."
     )
 
 
@@ -307,10 +326,17 @@ def _fix_lines(number: int, item: dict) -> list[str]:
     indent = " " * (len(str(number)) + 2)
     before, after = item["excessive_sectors_before"], item["excessive_sectors_after"]
     sectors = f", excessive global sectors {before} -> {after}" if before != after else ""
+    recorded = ""
+    if item["warps_with_excess"] is not None:
+        warps = item["warps_with_excess"]
+        recorded = (
+            f" on the recorded input, lower in {item['warps_lowered']} of {warps} "
+            f"warp{'' if warps == 1 else 's'}"
+        )
     lines = [
         f"{number}. {item['change']}",
         f"{indent}excessive wavefronts {item['excessive_before']} -> {item['excessive_after']}"
-        f"{sectors}, {item['extra_bytes']} extra bytes",
+        f"{recorded}{sectors}, {item['extra_bytes']} extra bytes",
     ]
     lines += [f"{indent}{line}" for line in _code_lines(item["forms"])]
     if item["launch"] is not None:
@@ -343,16 +369,29 @@ def _dependence_lines(data: dict) -> list[str]:
         return []
     if data["ranks_dependent"]:
         return [text_view.DATA_DEPENDENT_FIX] if data["found"] else []
-    pcs = [item["pc"] for item in dependent]
-    before = sum(item["excessive_before"] for item in dependent)
-    after = sum(item["excessive_after"] for item in dependent)
-    counts = f"{before} excess wavefronts" + (
-        f", {after} under the first change" if data["found"] else ""
-    )
-    return [
-        f"the ranking leaves out {_pc_names(pcs)}, whose conflicts follow the input values: "
-        f"{counts}"
-    ]
+    lines = []
+    for item in dependent:
+        before, after = item["excessive_before"], item["excessive_after"]
+        counts = f"{before} excess wavefronts"
+        if data["found"] and after != before:
+            verb = "raises" if after > before else "lowers"
+            counts += f", which the first fix {verb} to {after}"
+        elif data["found"]:
+            counts += ", which the first fix leaves as they are"
+        lines.append(
+            f"the ranking leaves out pc {item['pc']}, whose conflicts follow the input "
+            f"values: {counts}"
+        )
+        if item["layout_helps"]:
+            removed = before - item["fewest_excessive"]
+            lines.append(
+                f"On its recorded values, {item['fewest_change']} removes "
+                f"{summary_text.percent(removed, before)} of the excess of pc {item['pc']}, "
+                f"lower in {item['fewest_warps_lowered']} of "
+                f"{item['fewest_warps_with_excess']} warps, and suggest --pc {item['pc']} "
+                "ranks the changes by them."
+            )
+    return lines
 
 
 def _code_lines(forms: list[dict]) -> list[str]:

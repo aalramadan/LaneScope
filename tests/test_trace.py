@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from lanescope.model import counters
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace, read_metadata
 
 COLUMNS = ("pc", "space", "kind", "width", "mask", "cta", "warp", "addr")
@@ -433,6 +434,20 @@ def test_a_subset_of_a_trace_keeps_the_shared_side_of_each_copy():
         trace.addr + np.uint64(16) * (trace.space == Space.SHARED)[:, None]
     )
     assert moved.copy_destinations == {0: tuple(address + 16 for address in apart)}
+
+
+def test_new_addresses_of_a_subset_keep_the_shared_side_of_each_copy():
+    lanes = tuple(16 * lane for lane in range(WARP_SIZE))
+    apart = tuple(32 * lane for lane in range(WARP_SIZE))
+    accesses = [
+        Access(0x40, Space.GLOBAL, Kind.LOAD, 16, lanes),
+        Access(0x40, Space.SHARED, Kind.STORE, 16, apart),
+    ]
+    trace = Trace.from_accesses(accesses, {"opcodes": {"0x40": "LDGSTS.E.BYPASS.128"}})
+    reads = trace.select(trace.space == Space.GLOBAL)
+    again = reads.with_addresses(reads.addr)
+    assert again.copy_destinations == {0: apart}
+    assert counters.count_instructions(again) == counters.count_instructions(reads)
 
 
 ORIGINS = {

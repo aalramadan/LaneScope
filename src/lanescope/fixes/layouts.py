@@ -269,10 +269,16 @@ def lanes_inside(trace: Trace, buffer: Buffer) -> np.ndarray:
 
 
 def split_pcs(trace: Trace, buffer: Buffer) -> list[int]:
-    """Return the PCs of the rows with active shared lanes inside and outside the buffer."""
+    """Return the PCs of the rows that the buffer splits.
+
+    These rows have active shared lanes inside the buffer and outside it, or below it and
+    above it, which a padding moves.
+    """
     inside = lanes_inside(trace, buffer)
     shared = (trace.space == Space.SHARED)[:, None] & trace.active()
-    split = inside.any(axis=1) & (shared & ~inside).any(axis=1)
+    below = (shared & (trace.addr < buffer.start)).any(axis=1)
+    above = (shared & (trace.addr >= buffer.end)).any(axis=1)
+    split = inside.any(axis=1) & (shared & ~inside).any(axis=1) | below & above
     return np.unique(trace.pc[split]).tolist()
 
 

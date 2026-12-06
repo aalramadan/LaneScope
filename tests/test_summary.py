@@ -193,11 +193,23 @@ def test_the_text_of_a_summary_ranks_kernels_and_lines_and_names_the_next_comman
     first = lines[lines.index("Lines by extra passes") + 2]
     assert "transpose" in first and "line 10 load" in first
     assert any("line 6 atomic *" in line for line in lines)
-    assert "No padding or swizzle removes them." in text
+    assert (
+        "A layout change may remove a part of them, and lanescope suggest counts each change "
+        "on the recorded values." in text
+    )
     assert text.endswith(
         "Worst line: lanescope suggest run/trace-0.npz --pc 0x120 ranks its fixes, and "
         "lanescope gui run opens it in the browser."
     )
+
+
+def test_the_text_of_a_summary_points_a_worst_line_that_follows_the_input_to_suggest():
+    items = [("h.npz", "h.npz", facts(demos.histogram_trace()))]
+    text = summary_text.render_summary_text(summary.summarize(items))
+    assert (
+        "Worst line: lanescope suggest h.npz --pc 0x170 counts each layout change on its " in text
+    )
+    assert "recorded values, and lanescope gui h.npz opens it in the browser." in text
 
 
 def test_the_text_of_global_memory_points_to_the_lanes_of_the_worst_line():

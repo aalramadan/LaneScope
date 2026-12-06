@@ -2,7 +2,7 @@ import dataclasses
 
 import numpy as np
 
-from lanescope.model import batch_counts, global_memory, shared_memory
+from lanescope.model import async_copy, batch_counts, global_memory, shared_memory
 from lanescope.model.global_memory import LINE_BYTES
 from lanescope.trace import Kind, Space, Trace
 
@@ -101,28 +101,31 @@ def count_instructions(trace: Trace) -> list[InstructionCounters]:
 
 
 def lacks_opcode_rules(trace: Trace) -> bool:
-    """Return whether the ldmatrix, cp.async, and shared atomic rules could not apply to a trace.
+    """Return whether a count of a trace could change with opcodes that the trace lacks.
 
-    These rules need the opcode of each PC, which only the instruction listing gives. A trace
-    of an earlier version, which does not say whether the recorder read it, gives False.
+    The ldmatrix, stmatrix, cp.async, and compare-and-swap rules need the opcode of each PC,
+    which only the instruction listing gives. Without it, a 16-byte load could be an
+    ldmatrix, a store a stmatrix or a cp.async, and an atomic a compare-and-swap. A
+    narrower load counts alike under every opcode. A trace of an earlier version, which
+    does not say whether the recorder read the listing, gives False.
     """
-    return trace.listing is False and bool((trace.space == Space.SHARED).any())
+    if trace.listing is not False:
+        return False
+    shared = trace.space == Space.SHARED
+    narrow_loads = (trace.kind == Kind.LOAD) & (trace.width < async_copy.ROW_BYTES)
+    return bool((shared & ~narrow_loads).any())
 
 
 def guessed_source_instructions(trace: Trace) -> set[InstructionKey]:
-    """Return the instructions whose counts rest on a guessed global address of a zero lane."""
+    """Return the instructions whose counts rest on a global address that the trace lacks."""
     arch = str(trace.metadata.get("arch", ""))
-    guessing: dict[InstructionKey, bool] = {}
     found: set[InstructionKey] = set()
     for row, sources in trace.copy_sources.items():
         key = instruction_key(trace, row)
-        if key not in guessing:
-            guessing[key] = shared_memory.guesses_zero_sources(trace.opcode(key[0]), key[3], arch)
-        if key in found or not guessing[key]:
+        if key in found:
             continue
-        lanes = trace.lane_addresses(row)
-        if any(
-            lane is not None and source is None for lane, source in zip(lanes, sources, strict=True)
+        if shared_memory.assumes_sources(
+            trace.lane_addresses(row), key[3], arch, trace.opcode(key[0]), sources
         ):
             found.add(key)
     return found
@@ -161,16 +164,25 @@ def row_keys(trace: Trace) -> np.ndarray:
 
 def distinct_rows(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
     """Return the first row of each distinct row key in trace order and how many rows share it."""
+    first, inverse = row_classes(trace)
+    return first, np.bincount(inverse, minlength=first.size)
+
+
+def row_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
+    """Return the first row of each distinct row key in trace order and the class of each row.
+
+    The class of a row is the place of its first row in the returned array.
+    """
     keys = row_keys(trace)
     # Sorting one hash per row is far faster than sorting whole rows. Comparing every row
     # with the first row of its hash keeps the result exact.
-    _, first, inverse, repeats = np.unique(
-        row_hashes(keys), return_index=True, return_inverse=True, return_counts=True
-    )
+    _, first, inverse = np.unique(row_hashes(keys), return_index=True, return_inverse=True)
     if not np.array_equal(keys, keys[first[inverse]]):
-        _, first, repeats = np.unique(keys, axis=0, return_index=True, return_counts=True)
+        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     order = np.argsort(first)
-    return first[order], repeats[order]
+    place = np.empty_like(order)
+    place[order] = np.arange(order.size)
+    return first[order], place[inverse.reshape(-1)]
 
 
 def row_hashes(keys: np.ndarray) -> np.ndarray:

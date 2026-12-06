@@ -897,35 +897,23 @@ def test_explain_gives_each_excess_as_a_part_of_the_kernel_and_marks_input_value
     assert "No layout of the buffer removes them." in out
 
 
-def test_suggest_leaves_out_of_the_ranking_an_instruction_that_follows_the_input(tmp_path, capsys):
+def test_suggest_finds_no_change_that_lowers_a_histogram_in_more_warps_than_luck(tmp_path, capsys):
     path = tmp_path / "histogram.npz"
     demos.histogram_trace().save(path)
     assert main(["suggest", str(path)]) == 0
     out = capsys.readouterr().out
-    assert "the ranking leaves out pc 0x170, whose conflicts follow the input values" in out
-    assert "paddings, swizzles, and column layouts tried lowers the excess wavefronts" in out
+    assert (
+        "paddings, swizzles, and column layouts tried lowers the excess wavefronts of this "
+        "buffer on the recorded input in more warps than luck does" in out
+    )
     assert "They fall only when each lane, or each group of lanes" in out
 
 
 def test_suggest_warns_that_a_fix_ranked_on_input_values_may_help_less_on_other_inputs(
-    tmp_path, capsys
+    tmp_path, capsys, tree_reads
 ):
-    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
-    scatter = [
-        Access(
-            0x150,
-            Space.SHARED,
-            Kind.STORE,
-            4,
-            tuple(4 * int(k) for k in keys[cta, warp]),
-            cta,
-            warp,
-        )
-        for cta in range(16)
-        for warp in range(8)
-    ]
-    path = tmp_path / "scatter.npz"
-    Trace.from_accesses(scatter, {"arch": "sm_89"}).save(path)
+    path = tmp_path / "trees.npz"
+    tree_reads.save(path)
     assert main(["suggest", str(path)]) == 0
     assert "may help less on other inputs" in capsys.readouterr().out
 
@@ -1025,7 +1013,10 @@ def test_whatif_stores_the_rows_of_a_buffer_by_columns(trace_path, capsys):
 
 def test_whatif_names_the_instructions_that_a_buffer_splits(trace_path, capsys):
     assert main(["whatif", str(trace_path), "--buffer", "4:4096", "--pad", "128:4"]) == 0
-    assert "pcs 0xb0 and 0x120 have lanes inside and outside the buffer." in capsys.readouterr().out
+    assert (
+        "pcs 0xb0 and 0x120 have lanes inside and outside the buffer, or below and above it."
+        in capsys.readouterr().out
+    )
 
 
 def test_suggest_prints_the_index_expression_under_each_change(trace_path, capsys):
@@ -1537,14 +1528,46 @@ def test_suggest_says_first_that_no_layout_removes_conflicts_that_follow_the_inp
         for cta in range(16)
         for warp in range(8)
     ]
+    transpose = demos.transpose_trace()
+    accesses = [*(transpose.access(row) for row in range(len(transpose))), *scatter]
     path = tmp_path / "scatter.npz"
-    Trace.from_accesses(scatter, {"arch": "sm_89"}).save(path)
-    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    Trace.from_accesses(accesses, {"arch": "sm_89"}).save(path)
+    assert main(["suggest", str(path), "--buffer", "0+4096", "--limit", "1"]) == 0
     first = capsys.readouterr().out.splitlines()[0]
-    assert first == (
+    assert first.startswith(
         "No layout change removes these conflicts, since they follow the values that the "
-        "kernel reads: the best fix below removes 4.2% of their excess wavefronts."
+        "kernel reads: the change that lowers them most, of the 407 tried, removes "
     )
+
+
+def test_suggest_says_no_layout_helps_only_when_no_change_removes_a_tenth(
+    tmp_path, capsys, value_driven
+):
+    path = tmp_path / "gather.npz"
+    value_driven().save(path)
+    assert main(["suggest", str(path), "--buffer", "0x400+8064"]) == 0
+    out = capsys.readouterr().out
+    assert "No layout change removes" not in out
+    assert not re.search(r"-\d+(\.\d+)?%", out)
+    assert (
+        "the ranking leaves out pc 0x110, whose conflicts follow the input values: "
+        "163 excess wavefronts, which the first fix raises to 244" in out
+    )
+    assert "suggest --pc 0x110 ranks the changes by them" in out
+
+
+def test_suggest_ranks_the_changes_of_a_tree_walk_on_its_recorded_values(
+    tmp_path, capsys, tree_reads
+):
+    path = tmp_path / "trees.npz"
+    tree_reads.save(path)
+    assert main(["suggest", str(path), "--pc", "0x100"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    first = next(index for index, line in enumerate(lines) if line.startswith("1. "))
+    assert "on the recorded input, lower in 16 of 16 warps, " in lines[first + 1]
+    assert "No layout" not in out
+    assert "may help less on other inputs" in out
 
 
 def test_suggest_json_keeps_every_key_and_adds_the_launch(trace_path, capsys):

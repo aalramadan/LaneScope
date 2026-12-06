@@ -23,6 +23,10 @@ _REQUIRED_KEYS = (
     "blocks_per_sm",
 )
 _OPTIONAL_KEYS = ("registers_per_sm", "sm_count")
+# Measured with Nsight Compute on sm_120: a warp takes registers in units of 256, and each of
+# the four sub-partitions of an SM holds whole warps in a quarter of the registers.
+REGISTER_UNIT = 256
+SUB_PARTITIONS = 4
 
 
 class SharedLimit(enum.StrEnum):
@@ -73,16 +77,21 @@ class BlockShared:
 
 @dataclasses.dataclass(frozen=True)
 class ResidentBlocks:
-    """The thread blocks per SM that shared memory, the thread limit, and the device allow."""
+    """The thread blocks per SM that shared memory, threads, registers, and the device allow.
+
+    The register limit is None without the register count of the kernel or of the SM.
+    """
 
     by_shared: int
     by_threads: int
     by_device: int
+    by_registers: int | None = None
 
     @property
     def blocks(self) -> int:
-        """Return the blocks per SM that all three limits allow together."""
-        return min(self.by_shared, self.by_threads, self.by_device)
+        """Return the blocks per SM that all the known limits allow together."""
+        known = (self.by_shared, self.by_threads, self.by_device, self.by_registers)
+        return min(limit for limit in known if limit is not None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -98,15 +107,46 @@ class LayoutVerdict:
     limit_after: SharedLimit
     shared_bytes_per_block: int
     shared_bytes_per_block_optin: int
+    static_bytes: int | None = None
+    dynamic_limit: int | None = None
+    static_buffer: bool | None = None
+
+    @property
+    def passes_static_limit(self) -> bool:
+        """Return whether the change grows a static array past what a block can declare."""
+        return (
+            self.static_buffer is True
+            and self.static_bytes is not None
+            and self.static_bytes + self.bytes_after - self.bytes_before
+            > self.shared_bytes_per_block
+        )
+
+    @property
+    def passes_dynamic_limit(self) -> bool:
+        """Return whether the change grows dynamic memory past the limit that the kernel set."""
+        return (
+            self.static_buffer is False
+            and self.static_bytes is not None
+            and self.dynamic_limit is not None
+            and self.bytes_after - self.static_bytes > self.dynamic_limit
+        )
+
+    @property
+    def upper_bound(self) -> bool:
+        """Return whether the blocks per SM are an upper bound, without a register limit."""
+        return self.lower_bound or self.blocks_before.by_registers is None
 
     @property
     def outcome(self) -> Outcome:
         """Return the outcome of the change for the launch."""
         if self.bytes_after == self.bytes_before:
             return Outcome.SAME_LAUNCH
-        if self.limit_after is SharedLimit.BEYOND or (
-            self.limit_before is SharedLimit.DEFAULT and self.limit_after is SharedLimit.OPTIN
-        ):
+        if self.limit_after is SharedLimit.BEYOND:
+            return Outcome.OVER_LIMIT
+        if self.static_buffer is None or self.static_bytes is None:
+            if self.limit_before is SharedLimit.DEFAULT and self.limit_after is SharedLimit.OPTIN:
+                return Outcome.OVER_LIMIT
+        elif self.passes_static_limit or self.passes_dynamic_limit:
             return Outcome.OVER_LIMIT
         if self.blocks_after.blocks < self.blocks_before.blocks:
             return Outcome.FEWER_BLOCKS
@@ -116,7 +156,7 @@ class LayoutVerdict:
     def sentence(self) -> str:
         """Return one plain sentence on the change that a command can print."""
         least = "at least " if self.lower_bound else ""
-        most = "at most " if self.lower_bound else ""
+        most = "at most " if self.upper_bound else ""
         before, after = self.blocks_before.blocks, self.blocks_after.blocks
         outcome = self.outcome
         if outcome is Outcome.SAME_LAUNCH:
@@ -133,6 +173,19 @@ class LayoutVerdict:
             return (
                 f"{grows}, which passes the {_size(self.shared_bytes_per_block_optin)} that a "
                 "block can get even with an opt-in; the kernel no longer launches."
+            )
+        if self.passes_static_limit:
+            return (
+                f"{grows}, which passes the {_size(self.shared_bytes_per_block)} that the static "
+                "arrays of a block can take; the kernel must declare the array as extern "
+                "__shared__ and raise its limit with cudaFuncSetAttribute and "
+                "cudaFuncAttributeMaxDynamicSharedMemorySize."
+            )
+        if self.passes_dynamic_limit:
+            return (
+                f"{grows}, which passes the {self.dynamic_limit:,} bytes of dynamic shared memory "
+                "that the kernel allows; the kernel must raise that limit with "
+                "cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize."
             )
         if outcome is Outcome.OVER_LIMIT:
             return (
@@ -191,20 +244,73 @@ def block_shared(
     return BlockShared(max(static if _count(static) else 0, touched, 0), lower_bound=True)
 
 
+def block_registers(trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()) -> int | None:
+    """Return the registers per thread of the recorded kernel, or None when nothing gives them.
+
+    The launch resources that `lanescope time` measured give the count that the driver
+    allocates when they hold one count for the block size of the trace. Otherwise the
+    count that the compiler gives stands in, which the register unit of a warp rounds alike.
+    """
+    block = trace.metadata.get("block")
+    counts = {
+        resource.get("registers") for resource in launch_resources if resource.get("block") == block
+    }
+    if len(counts) == 1 and _count(found := counts.pop()):
+        return found
+    compiled = trace.metadata.get("compiled_registers")
+    return compiled if _count(compiled) else None
+
+
+def block_static_bytes(
+    trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()
+) -> int | None:
+    """Return the static shared memory of a block, from the launch resources or the trace."""
+    block = trace.metadata.get("block")
+    sizes = {
+        resource.get("static_shared_bytes")
+        for resource in launch_resources
+        if resource.get("block") == block
+    }
+    if len(sizes) == 1 and _count(found := sizes.pop()):
+        return found
+    static = trace.metadata.get("static_shared_bytes")
+    return static if _count(static) else None
+
+
+def dynamic_shared_limit(metadata: Mapping[str, Any]) -> int | None:
+    """Return the dynamic shared memory that the kernel allows a block, or None if unknown."""
+    found = metadata.get("max_dynamic_shared_bytes")
+    return found if _count(found) else None
+
+
 def charged_shared_bytes(request: int, limits: DeviceLimits) -> int:
     """Return the shared memory an SM sets aside for a block that asks for `request` bytes."""
     unit = limits.allocation_unit
     return -(-(request + limits.reserved_shared_bytes_per_block) // unit) * unit
 
 
-def resident_blocks(threads: int, request: int, limits: DeviceLimits) -> ResidentBlocks:
-    """Return the blocks per SM for a block of `threads` threads that asks for `request` bytes."""
+def resident_blocks(
+    threads: int, request: int, limits: DeviceLimits, registers: int | None = None
+) -> ResidentBlocks:
+    """Return the blocks per SM for a block of `threads` threads that asks for `request` bytes.
+
+    `registers` is the register count of a thread, which the register limit needs.
+    """
     charged = charged_shared_bytes(request, limits)
     by_shared = limits.shared_bytes_per_sm // charged if charged else limits.blocks_per_sm
     warps = -(-threads // WARP_SIZE)
+    by_registers = None
+    if registers is not None and limits.registers_per_sm is not None:
+        by_registers = register_blocks(warps, registers, limits.registers_per_sm)
     return ResidentBlocks(
-        by_shared, limits.threads_per_sm // (warps * WARP_SIZE), limits.blocks_per_sm
+        by_shared, limits.threads_per_sm // (warps * WARP_SIZE), limits.blocks_per_sm, by_registers
     )
+
+
+def register_blocks(warps: int, registers: int, registers_per_sm: int) -> int:
+    """Return the blocks of `warps` warps per SM that `registers` registers per thread allow."""
+    per_warp = -(-max(registers, 1) * WARP_SIZE // REGISTER_UNIT) * REGISTER_UNIT
+    return registers_per_sm // SUB_PARTITIONS // per_warp * SUB_PARTITIONS // warps
 
 
 def shared_limit(request: int, limits: DeviceLimits) -> SharedLimit:
@@ -217,20 +323,37 @@ def shared_limit(request: int, limits: DeviceLimits) -> SharedLimit:
 
 
 def layout_verdict(
-    shared: BlockShared, extra_bytes: int, threads: int, limits: DeviceLimits
+    shared: BlockShared,
+    extra_bytes: int,
+    threads: int,
+    limits: DeviceLimits,
+    registers: int | None = None,
+    *,
+    static_bytes: int | None = None,
+    dynamic_limit: int | None = None,
+    static_buffer: bool | None = None,
 ) -> LayoutVerdict:
-    """Return what adding `extra_bytes` of shared memory to every block does to the launch."""
+    """Return what adding `extra_bytes` of shared memory to every block does to the launch.
+
+    `registers` is the register count of a thread, without which the blocks per SM are an
+    upper bound. `static_bytes`, the dynamic shared memory limit that the kernel set, and
+    whether the buffer is a static array judge a change past 48 KB; without them a change
+    that passes 48 KB is over the limit.
+    """
     after = shared.bytes + extra_bytes
     return LayoutVerdict(
         bytes_before=shared.bytes,
         bytes_after=after,
         lower_bound=shared.lower_bound,
-        blocks_before=resident_blocks(threads, shared.bytes, limits),
-        blocks_after=resident_blocks(threads, after, limits),
+        blocks_before=resident_blocks(threads, shared.bytes, limits, registers),
+        blocks_after=resident_blocks(threads, after, limits, registers),
         limit_before=shared_limit(shared.bytes, limits),
         limit_after=shared_limit(after, limits),
         shared_bytes_per_block=limits.shared_bytes_per_block,
         shared_bytes_per_block_optin=limits.shared_bytes_per_block_optin,
+        static_bytes=static_bytes,
+        dynamic_limit=dynamic_limit,
+        static_buffer=static_buffer,
     )
 
 

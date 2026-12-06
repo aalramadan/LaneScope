@@ -146,12 +146,30 @@ def analyze_row(trace: Trace, row: int) -> SharedAccess:
     )
 
 
-def guesses_zero_sources(opcode: str, width: int, arch: str) -> bool:
-    """Return whether the count of a cp.async rests on a guessed address for its zero lanes."""
-    # Only a 16-byte copy that bypasses L1 without a zero pass writes such a lane where its
-    # unrecorded global address puts it.
-    bypass = opcode.split(".")[0] == _ASYNC_COPY_OPCODE and "BYPASS" in opcode
-    return bypass and width == async_copy.ROW_BYTES and not _zero_pass(arch)
+def assumes_sources(
+    addresses: Sequence[int | None],
+    width: int,
+    arch: str,
+    opcode: str,
+    sources: Sequence[int | None] | None,
+) -> bool:
+    """Return whether the count of a cp.async rests on a global address the trace lacks.
+
+    A lane that fills zeros has no recorded address. Without a zero pass, a 16-byte copy
+    that bypasses L1 gives it the address that the layout of the data lanes suggests.
+    Through L1, it reads width * lane unless it joins the line of a data lane among its eight.
+    """
+    if opcode.split(".")[0] != _ASYNC_COPY_OPCODE:
+        return False
+    active = _active(tuple(addresses), _ALL_LANES)
+    lanes = tuple(sources) if sources is not None else (None,) * len(addresses)
+    missing = {lane for lane in active if lanes[lane] is None}
+    if not missing:
+        return False
+    zero_pass = _zero_pass(arch)
+    if width == async_copy.ROW_BYTES and "BYPASS" in opcode:
+        return not zero_pass
+    return bool(missing - _joining_zeros(active, width, lanes, zero_pass))
 
 
 def words(address: int, width: int) -> range:

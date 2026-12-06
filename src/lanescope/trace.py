@@ -144,7 +144,8 @@ class Trace:
 
         The copy keeps the global addresses of each cp.async, which a move of shared
         addresses leaves as they are, and takes the shared side of each copy from the new
-        addresses.
+        addresses. A copy whose shared row this trace lacks, as in a subset, keeps the shared
+        side that it had.
         """
         # The other columns and the metadata passed their checks in this trace, and a check of
         # the metadata costs more than a layout change for a kernel with many lines.
@@ -154,6 +155,14 @@ class Trace:
         object.__setattr__(changed, "addr", _column("addr", addr, np.uint64))
         _check_trace_columns(changed)
         changed.__dict__["copy_sources"] = self.copy_sources
+        destinations = self.copy_destinations
+        if destinations:
+            partners = self.copy_partners
+            changed.__dict__["copy_partners"] = partners
+            changed.__dict__["copy_destinations"] = {
+                row: changed.lane_addresses(partners[row]) if row in partners else lanes
+                for row, lanes in destinations.items()
+            }
         return changed
 
     def select(self, rows: np.ndarray) -> "Trace":

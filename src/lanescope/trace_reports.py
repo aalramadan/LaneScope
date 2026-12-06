@@ -36,6 +36,7 @@ BLOCK_LIMITS = (
     ("by_shared", "shared", "shared memory"),
     ("by_threads", "threads", "the thread limit"),
     ("by_device", "device", "the block limit of the GPU"),
+    ("by_registers", "registers", "registers"),
 )
 NO_LAUNCH_FACTS = (
     "--same-launch needs the block size and the device facts that a recording made with this "
@@ -177,8 +178,8 @@ def whatif(
 ) -> dict:
     """Return the counters before and after a layout change of every instruction it affects.
 
-    `split_pcs` names the instructions with lanes inside and outside the buffer, of which
-    the change moves only the lanes inside. `launch` says what the extra bytes do to the
+    `split_pcs` names the instructions with lanes inside and outside the buffer, or below
+    and above it, of which the change moves only some. `launch` says what the extra bytes do to the
     launch, or is None without device facts.
     """
     comparisons = compare_layout_counters(trace, buffer, change)
@@ -190,7 +191,7 @@ def whatif(
         "change": change.describe(),
         "params": change_params(change),
         "extra_bytes": extra,
-        "launch": launch_record(check.verdict(extra)) if check else None,
+        "launch": launch_record(check.verdict(extra, buffer)) if check else None,
         "later_shift": later_shift(buffer, change),
         "split_pcs": [f"{pc:#x}" for pc in split_pcs(trace, buffer)],
         "instructions": [
@@ -215,8 +216,14 @@ def suggest(
     An inferred buffer is the range of the instruction or that range grown through the
     instructions that overlap it, whichever change removes more excess; `passed_over` gives
     the other. The ranking counts the instructions with fixed lane patterns, and
-    `dependent_instructions` gives those whose conflicts follow the input values. Each
-    change gives its C++ forms for elements of `element_bytes` bytes, by default the width
+    `dependent_instructions` gives those whose conflicts follow the input values, with the
+    least excess that a change leaves them and whether that change helps: whether it removes
+    a tenth of their excess in more warps than luck does. A search from such an instruction
+    ranks every instruction on its recorded values, which `ranks_dependent` tells, and lists
+    only the changes that lower the excess in more warps than luck does, each with those
+    warps. `dependent_fewest` gives the same for the instructions of the
+    search that follow the input values, or for every such instruction of a given buffer.
+    Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
     that most accesses of the buffer use, and its `launch`. `same_launch` lists only the
     changes that keep the blocks per SM and stay inside the shared memory limit, and
     `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
@@ -256,6 +263,8 @@ def suggest(
         chosen = ranking.search(trace, buffer, launch_resources, searches)
     element = element_bytes or _most_used_width(trace, chosen.buffer)
     best = chosen.suggestions[0] if chosen.suggestions else None
+    searched = [item for item in chosen.dependent if inferred is None or item.pc == pc]
+    pcs = {item.pc for item in searched}
     listed = [item for item in chosen.suggestions if item.keeps_launch or not same_launch]
     return {
         **_kernel(trace),
@@ -272,14 +281,19 @@ def suggest(
                 "excessive_before": item.excessive_before,
                 "excessive_after": item.excessive_after,
                 "after_change": best.change.describe() if best else None,
+                "fewest_excessive": item.fewest_excessive,
+                "fewest_change": item.fewest_change.describe() if item.fewest_change else None,
+                **_warp_counts(item.fewest_warps, "fewest_"),
+                "layout_helps": item.layout_helps,
             }
             for item in chosen.dependent
         ],
+        "dependent_fewest": _fewest_record(chosen, pcs, searched) if searched else None,
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
         "found": len(chosen.suggestions),
         "tried": chosen.tried,
         "removed": chosen.removed,
-        "note": None if chosen.suggestions else _nothing_lowers(chosen.tried),
+        "note": None if chosen.suggestions else _nothing_lowers(chosen),
         "launch": launch,
         "launch_left_out": len(chosen.suggestions) - len(listed),
         "element_bytes": element,
@@ -294,6 +308,7 @@ def suggest(
                 "excessive_sectors_before": item.excessive_sectors_before,
                 "excessive_sectors_after": item.excessive_sectors_after,
                 "extra_bytes": item.extra_bytes,
+                **_warp_counts(item.warps),
                 "launch": launch_record(item.launch) if item.launch else None,
                 "forms": codegen.layout_change_code(chosen.buffer, item.change, element),
             }
@@ -302,20 +317,47 @@ def suggest(
     }
 
 
+def _fewest_record(
+    search: ranking.LayoutSearch, pcs: set[int], picked: list[ranking.DependentInstruction]
+) -> dict:
+    """Return the least excess that one change leaves the instructions at the PCs, and the change.
+
+    `layout_helps` tells whether a change helps any of them.
+    """
+    before, fewest, change = search.fewest_dependent(pcs)
+    return {
+        "pcs": [f"{pc:#x}" for pc in sorted(pcs)],
+        "excessive_before": before,
+        "fewest_excessive": fewest,
+        "fewest_change": change.describe() if change else None,
+        "layout_helps": any(item.layout_helps for item in picked),
+    }
+
+
+def _warp_counts(spread: ranking.WarpSpread | None, prefix: str = "") -> dict:
+    """Return the warps whose excess a change lowers and those with excess, or None for each."""
+    return {
+        f"{prefix}warps_lowered": spread.lowered if spread else None,
+        f"{prefix}warps_with_excess": spread.with_excess if spread else None,
+    }
+
+
 def recorded_launch(
     trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()
 ) -> dict | None:
     """Return the threads, the shared memory, and the blocks per SM of the recorded launch.
 
-    `limited_by` names the limits that set the blocks per SM: shared, threads, or device.
-    Without the block size and the device facts of the trace, the answer is None.
+    `limited_by` names the limits that set the blocks per SM: shared, threads, device, or
+    registers. Without a register count, the blocks per SM are an upper bound. Without the
+    block size and the device facts of the trace, the answer is None.
     """
     check = ranking.launch_check(trace, launch_resources)
     if check is None:
         return None
     blocks = check.blocks
     setting = [limit for limit in BLOCK_LIMITS if getattr(blocks, limit[0]) == blocks.blocks]
-    least, most = ("at least ", "at most ") if check.shared.lower_bound else ("", "")
+    least = "at least " if check.shared.lower_bound else ""
+    most = "at most " if check.shared.lower_bound or blocks.by_registers is None else ""
     count = f"{blocks.blocks} block{'' if blocks.blocks == 1 else 's'}"
     return {
         "threads": check.threads,
@@ -352,6 +394,7 @@ def _blocks_record(blocks: launch_limits.ResidentBlocks) -> dict:
         "by_shared": blocks.by_shared,
         "by_threads": blocks.by_threads,
         "by_device": blocks.by_device,
+        "by_registers": blocks.by_registers,
     }
 
 
@@ -362,12 +405,15 @@ def _instruction_name(trace: Trace, pc: int) -> str:
     return trace.opcode(pc) or f"shared {kind}"
 
 
-def _nothing_lowers(tried: int) -> str:
+def _nothing_lowers(search: ranking.LayoutSearch) -> str:
     """Return the sentence for a search in which no candidate change lowers the excess."""
-    return (
-        f"none of the {tried} paddings, swizzles, and column layouts tried lowers the excess "
-        "wavefronts of this buffer"
+    found = (
+        f"none of the {search.tried} paddings, swizzles, and column layouts tried lowers the "
+        "excess wavefronts of this buffer"
     )
+    if search.ranks_dependent:
+        found += " on the recorded input in more warps than luck does"
+    return found
 
 
 def worst_shared_pc(trace: Trace) -> int:

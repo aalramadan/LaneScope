@@ -80,6 +80,7 @@ test("conflicts that follow the input values name their cause and the spread of 
   assert.match(verdict.cause, /hit follow the values it reads, such as the bins of a histogram\./);
   assert.match(verdict.cause, /Its warps take from 1 to 5 extra passes each\.$/);
   assert.match(format.DATA_DEPENDENT, /^No layout of the buffer removes these conflicts\./);
+  assert.match(format.DATA_DEPENDENT_TITLE, /A layout change may remove a part of them/);
 });
 
 test("a kernel whose total is unknown leaves out the cut of a fix", () => {
@@ -187,22 +188,55 @@ test("a search names the buffer it passed over in one line", () => {
 
 test("a search names the instructions that its buffer splits", () => {
   assert.deepEqual(format.searchFacts({ ...SEARCH, split_pcs: ["0x60", "0x70"] }), [
-    "The instructions at 0x60 and 0x70 have lanes inside and outside the buffer. A change moves only the lanes inside, a layout that no index expression gives.",
+    "The instructions at 0x60 and 0x70 have lanes inside and outside the buffer, or below and above it. A change moves the lanes inside and a padding those above, and leaves the others, a layout that no index expression gives.",
   ]);
 });
 
+const LEFT_OUT = { layout_helps: false, fewest_excessive: 0, fewest_change: null };
+
 test("a search names the instructions that follow the input values and stay out of its ranking", () => {
   const dependent = [
-    { pc: "0x150", excessive_before: 900, excessive_after: 880 },
-    { pc: "0x160", excessive_before: 100, excessive_after: 100 },
+    { ...LEFT_OUT, pc: "0x150", excessive_before: 900, excessive_after: 960 },
+    { ...LEFT_OUT, pc: "0x160", excessive_before: 100, excessive_after: 100 },
   ];
   const answer = { ...SEARCH, dependent_instructions: dependent, data_dependent: true };
   assert.deepEqual(format.searchFacts(answer), [
-    "The ranking leaves out the instructions at 0x150 and 0x160, whose conflicts follow the input values: 1,000 excess wavefronts, 980 under the first change.",
+    "The ranking leaves out the instruction at 0x150, whose conflicts follow the input values: 900 excess wavefronts, which the first change raises to 960.",
+    "The ranking leaves out the instruction at 0x160, whose conflicts follow the input values: 100 excess wavefronts, which the first change leaves as they are.",
   ]);
-  const ranked = { ...answer, ranks_dependent: true };
+  const ranked = { ...answer, ranks_dependent: true, dependent_fewest: { layout_helps: false } };
   assert.deepEqual(format.searchFacts(ranked), [format.DATA_DEPENDENT_FIX]);
   assert.deepEqual(format.searchFacts({ ...ranked, found: 0 }), [format.DATA_DEPENDENT]);
+});
+
+test("a search points to the change that helps an instruction it leaves out", () => {
+  const helped = {
+    pc: "0x150",
+    excessive_before: 1000,
+    excessive_after: 1000,
+    fewest_excessive: 100,
+    fewest_change: "pad each 128-byte row by 4 bytes",
+    fewest_warps_lowered: 60,
+    fewest_warps_with_excess: 64,
+    layout_helps: true,
+  };
+  const answer = { ...SEARCH, dependent_instructions: [helped], data_dependent: true };
+  assert.equal(
+    format.searchFacts(answer)[1],
+    "On its recorded values, pad each 128-byte row by 4 bytes removes 900 of the 1,000 extra passes of the instruction at 0x150, lower in 60 of 64 warps; a search from that instruction ranks the changes by them.",
+  );
+  const unhelped = { ...SEARCH, data_dependent: true, found: 0, dependent_fewest: { layout_helps: true } };
+  assert.deepEqual(format.searchFacts(unhelped), []);
+});
+
+test("a fix ranked on recorded values says so and gives its warps", () => {
+  const item = { excessive_before: 1000, excessive_after: 100, extra_bytes: 0, excessive_sectors_before: 0,
+    excessive_sectors_after: 0, warps_lowered: 64, warps_with_excess: 64 };
+  assert.equal(
+    format.recordedValues(item),
+    "On the recorded input, lower in 64 of 64 warps; other inputs can give other counts.",
+  );
+  assert.equal(format.recordedValues({ ...item, warps_with_excess: null }), "");
 });
 
 test("a column layout reads as the object of a fix", () => {

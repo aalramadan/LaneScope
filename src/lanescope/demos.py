@@ -438,10 +438,14 @@ def demo_traces() -> dict[str, Trace]:
 
 # Two CTAs of the lightning indexer of llama.cpp at commit
 # 4b77dee0524c64b8471869232e2958bd9589607d, recorded on an RTX 5070 before and after the fix
-# of examples/llama.cpp.
+# of examples/llama.cpp. One CTA of the inference kernel of nvForest at commit
+# 301118879851f0a973188ef38551a913f08ffc8d and at its fix,
+# 0d4ad9e9135ede3aa237b15cf0ec1c1ddb8c2366, recorded as examples/nvforest describes.
 RECORDINGS = {
     "6_llama_cpp_indexer.npz": "llama_cpp_indexer.npz",
     "7_llama_cpp_indexer_fixed.npz": "llama_cpp_indexer_fixed.npz",
+    "8_nvforest_infer.npz": "nvforest_infer.npz",
+    "9_nvforest_infer_fixed.npz": "nvforest_infer_fixed.npz",
 }
 
 

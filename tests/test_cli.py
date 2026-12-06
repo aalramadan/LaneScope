@@ -549,6 +549,8 @@ def test_gui_demo_serves_the_demo_traces_and_the_llama_cpp_recordings(monkeypatc
         "5_histogram.npz",
         "6_llama_cpp_indexer.npz",
         "7_llama_cpp_indexer_fixed.npz",
+        "8_nvforest_infer.npz",
+        "9_nvforest_infer_fixed.npz",
     ]
     assert served["address"] == ("0.0.0.0", gui.DEFAULT_PORT, ["box"], False)
     assert served["processes"] is True
@@ -602,6 +604,8 @@ def test_gui_demo_stopped_by_a_signal_removes_its_demo_folder(stop):
                 "5_histogram.npz",
                 "6_llama_cpp_indexer.npz",
                 "7_llama_cpp_indexer_fixed.npz",
+                "8_nvforest_infer.npz",
+                "9_nvforest_infer_fixed.npz",
             ]
             process.send_signal(stop)
             assert process.wait(timeout=10) == 0

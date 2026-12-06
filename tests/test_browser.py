@@ -30,6 +30,8 @@ def test_browser_api_lists_the_demo_traces_and_the_llama_cpp_recordings(api):
         "5_histogram.npz",
         "6_llama_cpp_indexer.npz",
         "7_llama_cpp_indexer_fixed.npz",
+        "8_nvforest_infer.npz",
+        "9_nvforest_infer_fixed.npz",
     ]
 
 
@@ -83,7 +85,7 @@ def test_browser_api_sums_the_demo_in_one_call_without_threads(api):
     assert answer["status"] == 200
     data = answer["data"]
     assert data["state"] == "done"
-    assert data["traces"] == 7
+    assert data["traces"] == 9
     runs = {line["run"] for line in data["lines"]}
     assert "demo/5_histogram.npz" in runs
     histogram = next(line for line in data["lines"] if line["run"] == "demo/5_histogram.npz")

@@ -98,7 +98,9 @@ def test_the_llama_cpp_recordings_show_the_conflicts_that_the_fix_removes():
 
 
 def test_the_llama_cpp_recordings_name_the_kernel_and_the_file_of_llama_cpp():
-    for trace in demos.recorded_traces().values():
+    traces = demos.recorded_traces()
+    for name in ("6_llama_cpp_indexer.npz", "7_llama_cpp_indexer_fixed.npz"):
+        trace = traces[name]
         assert (
             trace.metadata["kernel"]
             == "lightning_indexer_kernel_mma<4, 32, 128, 64, GGML_TYPE_F16>"
@@ -115,6 +117,39 @@ def test_the_qk_chunk_store_of_the_llama_cpp_recording_takes_four_times_its_idea
         if counter.space == Space.SHARED and (trace.source_line(counter.pc) or (0, ""))[0] == 147
     ]
     assert stores and all(counter.achieved == 4 * counter.ideal for counter in stores)
+
+
+def test_the_nvforest_recordings_show_the_conflicts_that_the_fix_removes():
+    traces = demos.recorded_traces()
+    before = trace_reports.overview(traces["8_nvforest_infer.npz"])["totals"]["wavefronts"]
+    after = trace_reports.overview(traces["9_nvforest_infer_fixed.npz"])["totals"]["wavefronts"]
+    assert (before["achieved"], before["ideal"], before["excessive"]) == (18795, 1599, 17196)
+    assert (after["achieved"], after["ideal"], after["excessive"]) == (12796, 1600, 11196)
+
+
+def test_the_nvforest_recordings_name_the_kernel_and_the_files_of_nvforest_without_local_paths():
+    traces = demos.recorded_traces()
+    for name in ("8_nvforest_infer.npz", "9_nvforest_infer_fixed.npz"):
+        metadata = traces[name].metadata
+        assert metadata["kernel"].startswith("void nvforest::detail::infer_kernel<false, 32u, ")
+        assert metadata["source_file"] == "cpp/include/nvforest/detail/infer_kernel/gpu.cuh"
+        assert metadata["arch"] == "sm_120"
+        assert "pid" not in metadata
+        assert not any(path.startswith("/") for path in metadata["origin_files"])
+
+
+def test_the_workspace_accesses_of_the_nvforest_recording_lose_their_conflicts_with_the_fix():
+    traces = demos.recorded_traces()
+
+    def workspace_excess(trace):
+        return sum(
+            counter.excessive
+            for counter in count_instructions(trace)
+            if counter.space == Space.SHARED and trace.origin(counter.pc) is None
+        )
+
+    assert workspace_excess(traces["8_nvforest_infer.npz"]) == 6000
+    assert workspace_excess(traces["9_nvforest_infer_fixed.npz"]) == 0
 
 
 def test_the_gallery_lists_the_demo_traces_before_the_recordings():

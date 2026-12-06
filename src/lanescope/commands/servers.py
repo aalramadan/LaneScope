@@ -38,7 +38,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     )
     window.add_argument("--open", action="store_true", help="open the page in the browser")
     window.add_argument(
-        "--demo", action="store_true", help="add five demo kernels and two recordings of llama.cpp"
+        "--demo",
+        action="store_true",
+        help="add five demo kernels and the recordings of llama.cpp and nvForest",
     )
     window.set_defaults(run=_gui)
 

@@ -51,6 +51,15 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | 🖥️ Three interfaces | A browser GUI, a command line, and a Model Context Protocol (MCP) server for coding agents |
 | 🎮 Tested GPUs | Counts checked against Nsight Compute on an RTX 4060 and an RTX 5070 Laptop GPU |
 
+## ⚙️ How It Works
+
+Shared memory is split into 32 banks. Threads of a warp that need the same bank take turns. Each extra turn costs the kernel one more pass.
+
+1. **Record.** `lanescope record` runs your program under Compute Sanitizer and saves the address that each thread touches in memory.
+2. **Count.** LaneScope maps each address to its bank and counts the extra passes of each line of your code.
+3. **Fix.** `lanescope suggest` tries paddings, swizzles, and column layouts on the recorded addresses and ranks them by the passes they remove.
+4. **Check.** `lanescope time` and `lanescope compare` measure the kernel before and after your fix.
+
 ## 📦 Installation
 
 ```bash
@@ -282,7 +291,9 @@ On the RTX 4060, the swizzle that LaneScope ranks first makes its built-in trans
 - For recording and timing, `g++` and an NVIDIA GPU with a driver for CUDA 12.4 or later
 - Counts validated on an RTX 4060 and an RTX 5070 Laptop GPU. `lanescope validate` checks them on any other GPU.
 
-## ⚙️ How It Works
+## 🗂️ Code Layout
+
+These modules carry out the steps of How It Works.
 
 | Step | Module | Description |
 |---|---|---|

@@ -1,5 +1,7 @@
 import dataclasses
 import math
+from collections.abc import Generator, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -16,10 +18,10 @@ from lanescope.fixes.layouts import (
     rows_of_instructions,
     split_pcs,
 )
-from lanescope.model import batch_counts
+from lanescope.model import batch_counts, launch_limits
 from lanescope.model.counters import count_instructions, distinct_rows
 from lanescope.model.data_dependence import data_dependent
-from lanescope.trace import Kind, Trace
+from lanescope.trace import Kind, Space, Trace
 
 # A pad of p bytes and one of p + 128 bytes put every word in the same bank.
 MAX_PAD = 124
@@ -30,6 +32,19 @@ MIN_ROW = 16
 MAX_ELEMENT = 16
 # Among changes of equal counts and bytes, a column layout needs no arithmetic per access.
 KIND_ORDER = {ColumnMajor: 0, XorSwizzle: 1, Padding: 2}
+# Among changes of equal counts, one that keeps the launch comes first and one that passes a
+# shared memory limit last.
+LAUNCH_ORDER = {
+    launch_limits.Outcome.SAME_LAUNCH: 0,
+    launch_limits.Outcome.FITS: 0,
+    launch_limits.Outcome.FEWER_BLOCKS: 1,
+    launch_limits.Outcome.OVER_LIMIT: 2,
+}
+KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
+# The metadata of a trace that the counts of its accesses read.
+COUNTED_METADATA = ("arch", "opcodes")
+# The most rows that one count of many candidate changes stacks, which bounds its memory.
+STACKED_ROWS = 1 << 15
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,6 +65,31 @@ class Suggestion:
     excessive_sectors_before: int
     excessive_sectors_after: int
     extra_bytes: int
+    # What the extra bytes do to the launch, or None for a trace without device facts.
+    launch: launch_limits.LayoutVerdict | None = None
+
+    @property
+    def keeps_launch(self) -> bool:
+        """Return whether the change keeps the blocks per SM and stays inside the limit."""
+        return self.launch is None or self.launch.outcome in KEEPS_LAUNCH
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchCheck:
+    """The recorded launch of a trace, which a change that adds shared memory may alter."""
+
+    threads: int
+    shared: launch_limits.BlockShared
+    limits: launch_limits.DeviceLimits
+
+    @property
+    def blocks(self) -> launch_limits.ResidentBlocks:
+        """Return the blocks per SM of the recorded launch."""
+        return launch_limits.resident_blocks(self.threads, self.shared.bytes, self.limits)
+
+    def verdict(self, extra_bytes: int) -> launch_limits.LayoutVerdict:
+        """Return what adding `extra_bytes` of shared memory to every block does to the launch."""
+        return launch_limits.layout_verdict(self.shared, extra_bytes, self.threads, self.limits)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +128,49 @@ class LayoutSearch:
         if not self.suggestions:
             return 0
         return self.suggestions[0].excessive_before - self.suggestions[0].excessive_after
+
+
+class SearchCache:
+    """The searches of the buffers of one trace, kept for the next call on the same trace.
+
+    The launch resources of the first search of a buffer hold for its later calls.
+    """
+
+    def __init__(self) -> None:
+        self._trace: Trace | None = None
+        self._shared = Trace.from_accesses([])
+        self._searches: dict[Buffer, LayoutSearch | ValueError] = {}
+
+    def shared_rows(self, trace: Trace) -> Trace:
+        """Return the shared rows of the trace with the metadata that their counts read.
+
+        Each subset of a trace checks its metadata again, which the source lines of a large
+        kernel make slow. Each row of a copy keeps the global side of the copy.
+        """
+        if trace is not self._trace:
+            counted = {
+                key: trace.metadata[key] for key in COUNTED_METADATA if key in trace.metadata
+            }
+            lean = dataclasses.replace(trace, metadata=counted)
+            self._trace, self._searches = trace, {}
+            self._shared = lean.select(lean.space == Space.SHARED)
+        return self._shared
+
+    def search(
+        self, trace: Trace, buffer: Buffer, launch_resources: Sequence[Mapping[str, Any]]
+    ) -> LayoutSearch:
+        """Return the search of a buffer of the trace, from memory after the first call."""
+        shared = self.shared_rows(trace)
+        if buffer not in self._searches:
+            try:
+                launch = launch_check(trace, launch_resources)
+                self._searches[buffer] = _search(shared, buffer, launch)
+            except ValueError as error:
+                self._searches[buffer] = error
+        found = self._searches[buffer]
+        if isinstance(found, ValueError):
+            raise found
+        return found
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,8 +228,37 @@ def layout_candidates(buffer: Buffer, widest: int) -> list[Change]:
     return found
 
 
-def search(trace: Trace, buffer: Buffer) -> LayoutSearch:
-    """Return every candidate change that lowers the excess wavefronts of the buffer, best first."""
+def launch_check(
+    trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()
+) -> LaunchCheck | None:
+    """Return the recorded launch of a trace, or None without its block size and device facts.
+
+    The launch resources that `lanescope time` measured make the shared memory of a block
+    exact. Without them it is a lower bound.
+    """
+    limits = launch_limits.device_limits(trace.metadata)
+    threads = launch_limits.block_threads(trace.metadata)
+    if limits is None or threads is None:
+        return None
+    return LaunchCheck(threads, launch_limits.block_shared(trace, limits, launch_resources), limits)
+
+
+def search(
+    trace: Trace,
+    buffer: Buffer,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
+    searches: SearchCache | None = None,
+) -> LayoutSearch:
+    """Return every candidate change that lowers the excess wavefronts of the buffer, best first.
+
+    With the device facts of the trace, each change also says what it does to the launch.
+    `searches` keeps the search of each buffer of the trace for the next call on it.
+    """
+    return (searches or SearchCache()).search(trace, buffer, launch_resources)
+
+
+def _search(trace: Trace, buffer: Buffer, launch: LaunchCheck | None) -> LayoutSearch:
+    """Return the search of a buffer in the shared rows of a trace."""
     on_buffer = lanes_inside(trace, buffer).any(axis=1)
     if not on_buffer.any():
         raise ValueError("no shared access of the trace falls inside the buffer")
@@ -154,47 +266,63 @@ def search(trace: Trace, buffer: Buffer) -> LayoutSearch:
     ranks_dependent = bool((on_buffer == dependent).all())
     ranked = on_buffer if ranks_dependent else on_buffer & ~dependent
     counts = _CandidateCounts(trace.select(ranked), buffer)
-    wavefronts_before, excessive_before, sectors_before = counts.totals(None)
-    found = []
-    for change in layout_candidates(buffer, int(trace.width[on_buffer].max())):
-        try:
-            wavefronts_after, excessive_after, sectors_after = counts.totals(change)
-        except ValueError:
-            continue
-        found.append(
-            Suggestion(
-                change=change,
-                wavefronts_before=wavefronts_before,
-                wavefronts_after=wavefronts_after,
-                excessive_before=excessive_before,
-                excessive_after=excessive_after,
-                excessive_sectors_before=sectors_before,
-                excessive_sectors_after=sectors_after,
-                extra_bytes=change.extra_bytes(buffer),
-            )
+    [before] = counts.wavefronts([None])
+    assert before is not None
+    wavefronts_before, excessive_before = before
+    [sectors_before] = counts.copy_sectors([None])
+    candidates = layout_candidates(buffer, int(trace.width[on_buffer].max()))
+    fitting = [
+        (change, found)
+        for change, found in zip(candidates, counts.wavefronts(candidates), strict=True)
+        if found is not None
+    ]
+    # A change that removes no excess wavefront is no suggestion, whatever its copy sectors.
+    lower = [(change, found) for change, found in fitting if found[1] < excessive_before]
+    sectors = counts.copy_sectors([change for change, _ in lower])
+    found = [
+        Suggestion(
+            change=change,
+            wavefronts_before=wavefronts_before,
+            wavefronts_after=wavefronts_after,
+            excessive_before=excessive_before,
+            excessive_after=excessive_after,
+            excessive_sectors_before=sectors_before,
+            excessive_sectors_after=sectors_after,
+            extra_bytes=change.extra_bytes(buffer),
+            launch=launch.verdict(change.extra_bytes(buffer)) if launch else None,
         )
-    better = sorted(
-        _without_wider_pads([s for s in found if s.excessive_after < s.excessive_before]),
-        key=suggestion_sort_key,
-    )
+        for (change, (wavefronts_after, excessive_after)), sectors_after in zip(
+            lower, sectors, strict=True
+        )
+    ]
+    better = sorted(_without_wider_pads(found), key=suggestion_sort_key)
     best = better[0].change if better else None
     return LayoutSearch(
         buffer=buffer,
         suggestions=tuple(better),
-        tried=len(found),
+        tried=len(fitting),
         dependent=_dependent_excess(trace, buffer, dependent, best),
         ranks_dependent=ranks_dependent,
         split_pcs=tuple(split_pcs(trace, buffer)),
     )
 
 
-def search_instruction(trace: Trace, pc: int) -> InstructionSearch:
-    """Return the searches of the buffers that the shared accesses of one PC suggest."""
+def search_instruction(
+    trace: Trace,
+    pc: int,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
+    searches: SearchCache | None = None,
+) -> InstructionSearch:
+    """Return the searches of the buffers that the shared accesses of one PC suggest.
+
+    `searches` keeps the search of each buffer for the next instruction on it.
+    """
+    searches = searches or SearchCache()
     found: list[LayoutSearch | None] = []
     error = None
-    for buffer in buffer_choices(trace, pc):
+    for buffer in buffer_choices(searches.shared_rows(trace), pc):
         try:
-            found.append(search(trace, buffer))
+            found.append(searches.search(trace, buffer, launch_resources))
         except ValueError as reason:
             found.append(None)
             error = reason
@@ -208,11 +336,13 @@ def search_instruction(trace: Trace, pc: int) -> InstructionSearch:
 
 
 def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
-    """Return the order of a suggestion: fewest excess wavefronts, sectors, and bytes first.
+    """Return the order of a suggestion: fewest excess wavefronts and sectors first.
 
-    Among equals, a column layout comes before a swizzle, a swizzle with fewer bits and
-    a smaller shift first, and a padding or a column layout of a larger row first, since
-    a padding of the declared row changes one declaration and no index.
+    Among equal counts, a change that keeps the launch comes before one that lowers the
+    blocks per SM, and that one before one over a shared memory limit; then fewer bytes
+    first. Among equals, a column layout comes before a swizzle, a swizzle with fewer bits
+    and a smaller shift first, and a padding or a column layout of a larger row first,
+    since a padding of the declared row changes one declaration and no index.
     """
     change = suggestion.change
     if isinstance(change, XorSwizzle):
@@ -224,6 +354,7 @@ def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     return (
         suggestion.excessive_after,
         suggestion.excessive_sectors_after,
+        LAUNCH_ORDER[suggestion.launch.outcome] if suggestion.launch else 0,
         suggestion.extra_bytes,
         KIND_ORDER[type(change)],
         *detail,
@@ -258,25 +389,73 @@ class _CandidateCounts:
         rows, self.repeats = distinct_rows(accesses)
         self.accesses = accesses.select(rows)
         self.lanes = BufferLanes(self.accesses, buffer)
-        # Each change writes its addresses into one copy, which spares the column checks of a
-        # new trace per change. These cost about as much as the count itself.
-        self.moved = self.accesses.with_addresses(self.accesses.addr.copy())
 
-    def totals(self, change: Change | None) -> tuple[int, int, int]:
-        """Return the wavefronts, excess wavefronts, and excess copy sectors after a change."""
-        counted = self.accesses
-        if change is not None:
-            self.moved.addr[...] = self.lanes.moved(change)
-            counted = self.moved
-        # Every row is a shared access, as only those fall inside a buffer. The shared row of
-        # a copy also gives the reads of its global side.
-        measured = batch_counts.row_counts(counted)
-        reads = batch_counts.copy_read_excess(counted)
-        return (
-            int(self.repeats @ measured.achieved),
-            int(self.repeats @ measured.excessive),
-            int(self.repeats @ reads),
-        )
+    def wavefronts(self, changes: Sequence[Change | None]) -> list[tuple[int, int] | None]:
+        """Return the wavefronts and excess wavefronts after each change, None for a misfit.
+
+        A change that splits or misaligns an access does not fit, and None stands for the
+        layout as it lies.
+        """
+        found: list[tuple[int, int] | None] = [None] * len(changes)
+        for places, stacked in self._stacks(changes):
+            # Every row is a shared access, as only those fall inside a buffer.
+            measured = batch_counts.row_counts(stacked)
+            achieved = self._per_change(measured.achieved, len(places))
+            excessive = self._per_change(measured.excessive, len(places))
+            for index, place in enumerate(places):
+                found[place] = (int(achieved[index]), int(excessive[index]))
+        return found
+
+    def copy_sectors(self, changes: Sequence[Change | None]) -> list[int]:
+        """Return the excess sectors of the global reads of the copies after each change.
+
+        Each change must fit. The shared row of a copy gives the reads of its global side.
+        """
+        found = [0] * len(changes)
+        if not self.accesses.copy_sources:
+            return found
+        for places, stacked in self._stacks(changes):
+            reads = self._per_change(batch_counts.copy_read_excess(stacked), len(places))
+            for index, place in enumerate(places):
+                found[place] = int(reads[index])
+        return found
+
+    def _per_change(self, values: np.ndarray, changes: int) -> np.ndarray:
+        return values.reshape(changes, len(self.accesses)) @ self.repeats
+
+    def _stacks(
+        self, changes: Sequence[Change | None]
+    ) -> Generator[tuple[list[int], Trace], None, None]:
+        """Yield the changes that fit, by their place, with the rows they move, stacked.
+
+        One count of many changes spares the setup of a count per change, which costs more
+        than the count of the few rows of a buffer.
+        """
+        per_stack = max(1, STACKED_ROWS // len(self.accesses))
+        places: list[int] = []
+        moves: list[np.ndarray] = []
+        for place, change in enumerate(changes):
+            try:
+                moves.append(self.accesses.addr if change is None else self.lanes.moved(change))
+            except ValueError:
+                continue
+            places.append(place)
+            if len(moves) == per_stack:
+                yield places, self._stacked(moves)
+                places, moves = [], []
+        if moves:
+            yield places, self._stacked(moves)
+
+    def _stacked(self, moves: list[np.ndarray]) -> Trace:
+        """Return the accesses once per move, each copy with the addresses of its move."""
+        rows = len(self.accesses)
+        stacked = self.accesses.select(np.tile(np.arange(rows), len(moves)))
+        sources = self.accesses.copy_sources
+        # Trace.select keeps the global side of each copy for one row, and a stack repeats it.
+        stacked.__dict__["copy_sources"] = {
+            copy * rows + row: lanes for copy in range(len(moves)) for row, lanes in sources.items()
+        }
+        return stacked.with_addresses(np.concatenate(moves))
 
 
 def _dependent_rows(trace: Trace, on_buffer: np.ndarray) -> np.ndarray:

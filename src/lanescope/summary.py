@@ -10,9 +10,13 @@ import statistics
 import sys
 from collections.abc import Generator, Iterable, Mapping, Sequence
 
-from lanescope import kernel_names, kernel_times
+from lanescope import kernel_names, kernel_times, trace_reports
 from lanescope.model import data_dependence
-from lanescope.model.counters import count_instructions
+from lanescope.model.counters import (
+    count_instructions,
+    guessed_source_instructions,
+    lacks_opcode_rules,
+)
 from lanescope.trace import Trace
 
 # The recorder names the traces of one run trace-<n>.npz, and the launches of a run add
@@ -33,6 +37,8 @@ WINDOW_PER_WORKER = 4
 # A summary names this many of its files without a trace, with the reason of each.
 NAMED_UNREADABLE = 3
 DIGITS = re.compile(r"(\d+)")
+# The flags of a line whose counts rest on a guess, one per kind of guess.
+ESTIMATE_FLAGS = ("guessed_zero_fill", "without_opcode_rules")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,6 +67,10 @@ class Instruction:
     # The file, line, and text that an inlined instruction comes from, such as a line of a
     # header that the kernel calls.
     origin: tuple[str, int, str] | None = None
+    # Whether the counts rest on a guessed address of a cp.async lane that fills zeros, and
+    # whether the shared counts took the plain rules for want of the instruction listing.
+    guessed_zero_fill: bool = False
+    without_opcode_rules: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -182,10 +192,13 @@ def trace_facts(trace: Trace) -> TraceFacts:
     """Return the facts of one trace that a summary adds up."""
     counters = count_instructions(trace)
     evidence = data_dependence.input_evidence(trace, counters)
+    guessed = guessed_source_instructions(trace)
+    plain = lacks_opcode_rules(trace)
     instructions = []
     for counter in counters:
         line = trace.source_line(counter.pc)
-        found = evidence.get((counter.pc, int(counter.space), int(counter.kind), counter.width))
+        key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
+        found = evidence.get(key)
         instructions.append(
             Instruction(
                 pc=counter.pc,
@@ -207,6 +220,7 @@ def trace_facts(trace: Trace) -> TraceFacts:
                 patterns=found.patterns if found else frozenset(),
                 excess_counts=found.excess_counts if found else frozenset(),
                 origin=trace.origin(counter.pc),
+                **trace_reports.estimate_flags(counter, guessed, plain),
             )
         )
     metadata = trace.metadata
@@ -232,7 +246,8 @@ def summarize(
     instances, and without `by_template` each instance stands alone. The lines keep only
     instructions with extra passes or sectors. `times` holds the kernel times of the runs
     that lanescope time timed, by run, and `unreadable_times` the files of times that
-    run_times could not read.
+    run_times could not read. A line flags with guessed_zero_fill and without_opcode_rules
+    the counts that rest on a guess in any of its launches.
     """
     times = times or {}
     traces = unreadable = without_lines = dropped_traces = dropped = 0
@@ -499,6 +514,8 @@ def _merge_lines(
             entry[name] += line[name]
         entry["instances"] += 1
         entry["traces"] |= line["traces"]
+        for flag in ESTIMATE_FLAGS:
+            entry[flag] |= line[flag]
         entry["data_dependent"] |= line["data_dependent"]
         entry["fewest"] = min(entry["fewest"], line["fewest"])
         entry["most"] = max(entry["most"], line["most"])
@@ -591,6 +608,8 @@ def _line_entry(run: str, facts: TraceFacts, item: Instruction) -> dict:
             else dict(zip(("file", "line", "text"), item.origin, strict=True))
         ),
         "traces": set(),
+        "guessed_zero_fill": False,
+        "without_opcode_rules": False,
         "data_dependent": False,
         "fewest": item.fewest,
         "most": item.most,
@@ -604,6 +623,8 @@ def _line_entry(run: str, facts: TraceFacts, item: Instruction) -> dict:
 def _add_to_line(entry: dict, trace_id: str, item: Instruction) -> None:
     _add(entry, item)
     entry["traces"].add(trace_id)
+    for flag in ESTIMATE_FLAGS:
+        entry[flag] |= getattr(item, flag)
     entry["data_dependent"] |= item.data_dependent
     entry["fewest"] = min(entry["fewest"], item.fewest)
     entry["most"] = max(entry["most"], item.most)

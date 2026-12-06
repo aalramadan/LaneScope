@@ -68,6 +68,7 @@ export async function showSummary({ push = false, keepError = false } = {}) {
   $("summary-button").setAttribute("aria-pressed", "true");
   $("trace-select").value = "";
   $("kernel-info").replaceChildren();
+  $("launch-info").hidden = true;
   $("totals").replaceChildren();
   document.title = "Summary - LaneScope";
   clearHash({ push });

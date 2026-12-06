@@ -835,3 +835,53 @@ def test_a_search_without_a_fix_says_how_many_changes_it_tried(page):
     expect(note).to_have_text(
         re.compile(r"^None of the [\d,]+ paddings, swizzles, and column layouts tried lowers")
     )
+
+
+def test_each_ranked_fix_and_the_header_show_the_launch_with_a_warning_for_fewer_blocks(
+    browser, tmp_path, serve, crowded_transpose
+):
+    crowded_transpose.save(tmp_path / "crowded.npz")
+    with serve([tmp_path]) as server:
+        context = browser.new_context(viewport={"width": 1600, "height": 1000})
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        expect(page.locator("#launch-info")).to_have_text(
+            "Launch: 256 threads and at least 16,000 bytes of shared memory per block; the SM "
+            "holds at most 6 blocks, set by shared memory and the thread limit."
+        )
+        fixes = page.locator("#suggestion-list button")
+        expect(fixes.first.locator(".launch")).to_contain_text("the SM still holds at most 6")
+        expect(fixes.first.locator(".launch.warn")).to_have_count(0)
+        padding = fixes.filter(has_text="pad each 128-byte row by 4 bytes")
+        expect(padding.locator(".launch.warn")).to_have_text(
+            "Shared memory per block grows from at least 16,000 to at least 16,128 bytes; the "
+            "SM holds at most 5 blocks in place of 6."
+        )
+        padding.click()
+        expect(page.locator("#result .launch.warn")).to_contain_text(
+            "at most 5 blocks in place of 6"
+        )
+        context.close()
+
+
+def test_a_trace_without_device_facts_shows_no_launch(page):
+    expect(page.locator("#suggestion-list button").first).to_be_visible()
+    expect(page.locator("#launch-info")).to_be_hidden()
+    expect(page.locator("#suggestion-list .launch")).to_have_count(0)
+
+
+def test_estimated_counts_carry_a_tag_and_one_footnote_per_kind(
+    browser, tmp_path, serve, unlisted_transpose
+):
+    unlisted_transpose.save(tmp_path / "unlisted.npz")
+    with serve([tmp_path]) as server:
+        context = browser.new_context(viewport={"width": 1600, "height": 1000})
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        rows = page.locator("#instruction-rows tr")
+        expect(rows.filter(has_text="shared load").locator(".tag")).to_have_text("estimated")
+        expect(rows.filter(has_text="global load").locator(".tag")).to_have_count(0)
+        expect(page.locator("#instruction-note")).to_have_text(
+            re.compile(r"^Estimated: LaneScope could not read the machine code of the kernel")
+        )
+        context.close()

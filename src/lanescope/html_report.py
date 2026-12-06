@@ -1,8 +1,15 @@
 import html
 
 from lanescope import __version__, text_view, trace_reports
+from lanescope.fixes import ranking
 from lanescope.model import global_memory, shared_memory
-from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
+from lanescope.model.counters import (
+    InstructionCounters,
+    count_instructions,
+    guessed_source_instructions,
+    lacks_opcode_rules,
+    worst_first,
+)
 from lanescope.trace import WARP_SIZE, Space, Trace
 
 CELL = 14
@@ -13,6 +20,8 @@ BAR_WIDTH = 10
 TOP = 16
 AXIS = 18
 SVG_NS = "http://www.w3.org/2000/svg"
+# The launch outcomes of a change that the report shows as a warning.
+WARNED_OUTCOMES = ("fewer blocks", "over the limit")
 
 # Five ordinal blue steps for the distinct words of a bank (1, 2, 3-4, 5-8, 9 or more).
 # Each step keeps at least 2:1 contrast against its surface in the light and dark themes.
@@ -28,6 +37,7 @@ LIGHT = {
     "grid": "#e1e0d9",
     "empty": "#f0efec",
     "bar": "#2a78d6",
+    "warning": "#8a5200",
 }
 DARK = {
     "surface": "#1a1a19",
@@ -38,6 +48,7 @@ DARK = {
     "grid": "#2c2c2a",
     "empty": "#262624",
     "bar": "#3987e5",
+    "warning": "#f0b955",
 }
 
 
@@ -65,8 +76,9 @@ def render_trace_report(trace: Trace, limit: int = 20) -> str:
     ]
     if not worst:
         parts.append("<p>No instruction exceeds its ideal count.</p>")
+    searches = ranking.SearchCache()
     for counter in worst[:limit]:
-        parts.append(_instruction_section(trace, counter))
+        parts.append(_instruction_section(trace, counter, searches))
     if len(worst) > limit:
         parts.append(
             f"<p>{len(worst) - limit} more instructions exceed their ideal count. "
@@ -97,6 +109,9 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
             ("Achieved", True), ("Ideal", True), ("Excessive", True), ("Bank conflicts", True),
         )
     )  # fmt: skip
+    guessed = guessed_source_instructions(trace)
+    plain = lacks_opcode_rules(trace)
+    marked = {text_view.GUESSED_MARK: False, text_view.PLAIN_RULES_MARK: False}
     rows = []
     for counter in counters:
         line = trace.source_line(counter.pc)
@@ -104,6 +119,14 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
         # Only the worst instructions up to the limit get a section to link to.
         if _anchor(counter) in drawn:
             pc = f'<a href="#{_anchor(counter)}">{pc}</a>'
+        flags = trace_reports.estimate_flags(counter, guessed, plain)
+        marks = {
+            text_view.GUESSED_MARK: flags["guessed_zero_fill"],
+            text_view.PLAIN_RULES_MARK: flags["without_opcode_rules"],
+        }
+        for mark, found in marks.items():
+            marked[mark] |= found
+        pc += "".join(f" {mark}" for mark, found in marks.items() if found)
         conflicts = counter.conflicts if counter.space == Space.SHARED else ""
         origin = text_view.describe_origin(trace, counter.pc)
         cells = [
@@ -123,10 +146,21 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
             f'<td class="num">{conflicts}</td>',
         ]
         rows.append(f"<tr>{''.join(cells)}</tr>")
-    return f'<div class="scroll"><table><tr>{head}</tr>{"".join(rows)}</table></div>'
+    notes = {
+        text_view.GUESSED_MARK: text_view.GUESSED_ZERO_FILL,
+        text_view.PLAIN_RULES_MARK: text_view.WITHOUT_OPCODE_RULES,
+    }
+    footnotes = "".join(
+        f'<p class="sub">{mark} {html.escape(notes[mark])}</p>'
+        for mark, found in marked.items()
+        if found
+    )
+    return f'<div class="scroll"><table><tr>{head}</tr>{"".join(rows)}</table></div>{footnotes}'
 
 
-def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
+def _instruction_section(
+    trace: Trace, counter: InstructionCounters, searches: ranking.SearchCache
+) -> str:
     access = trace.access(counter.worst_row)
     line = trace.source_line(counter.pc)
     title = (
@@ -152,7 +186,7 @@ def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
             grid = f"{_anchor(counter)}-phase-{number}"
             parts.append(_bank_svg(phase, access.addresses, access.width, grid))
         parts.append(_legend())
-        parts.append(_suggestions(trace, counter.pc))
+        parts.append(_suggestions(trace, counter.pc, searches))
         text = text_view.bank_grid(result, access.addresses)
     else:
         sectors = global_memory.analyze_row(trace, counter.worst_row)
@@ -167,8 +201,8 @@ def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
     return "\n".join(parts)
 
 
-def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
-    data = trace_reports.suggest(trace, pc=pc, limit=limit)
+def _suggestions(trace: Trace, pc: int, searches: ranking.SearchCache, limit: int = 3) -> str:
+    data = trace_reports.suggest(trace, pc=pc, limit=limit, searches=searches)
     if not data["changes"]:
         none = f"<p>{html.escape(data['note'][0].upper() + data['note'][1:])}.</p>"
         if data["data_dependent"]:
@@ -191,6 +225,7 @@ def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
             else ""
         )
         + f'<td class="num">{item["extra_bytes"]}</td></tr>'
+        + _launch_row(item["launch"], 5 if sectors else 4)
         for item in data["changes"]
     )
     buffer = data["buffer"]
@@ -205,6 +240,14 @@ def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
         f'<th class="num">Excess after</th>{sector_header}<th class="num">Extra bytes</th></tr>'
         f"{rows}</table></div>"
     )
+
+
+def _launch_row(launch: dict | None, columns: int) -> str:
+    """Return the row under a change that says what it does to the launch, or nothing."""
+    if launch is None:
+        return ""
+    css = "launch warn" if launch["outcome"] in WARNED_OUTCOMES else "launch"
+    return f'<tr class="{css}"><td colspan="{columns}">{html.escape(launch["sentence"])}</td></tr>'
 
 
 def _bank_svg(
@@ -347,7 +390,7 @@ def _css() -> str:
         f"th,td{{border-color:{DARK['grid']}}}.sub,.phase,.legend{{color:{DARK['ink2']}}}"
         f".ink{{fill:{DARK['ink']}}}.muted{{fill:{DARK['muted']}}}"
         f".empty{{fill:{DARK['empty']}}}.bar,.touched{{fill:{DARK['bar']}}}{ramp}"
-        f"a{{color:{DARK['bar']}}}"
+        f"a{{color:{DARK['bar']}}}.warn td{{color:{DARK['warning']}}}"
     )
     return (
         ":root{color-scheme:light dark}"
@@ -363,6 +406,8 @@ def _css() -> str:
         f"th,td{{border-bottom:1px solid {LIGHT['grid']};padding:4px 8px;text-align:left;"
         "white-space:nowrap}"
         ".num{text-align:right}code{font-size:12px}"
+        f".launch td{{white-space:normal;color:{LIGHT['ink2']}}}"
+        f".warn td{{color:{LIGHT['warning']}}}"
         ".key{display:inline-flex;align-items:center;gap:4px;margin-left:12px}"
         "rect.cell:hover,path.bar:hover{opacity:.75}"
         f"a{{color:{LIGHT['bar']}}}"

@@ -155,6 +155,8 @@ def print_explanation(args: argparse.Namespace) -> int:
     kernel = text_view.printable(data["name"] or "?")
     arch = text_view.printable(trace.metadata.get("arch", "?"))
     print(f"kernel {kernel} ({arch}), {len(trace)} warp-level accesses")
+    if data["launch"] is not None:
+        print(f"launch: {data['launch']['sentence']}")
     print()
     print(TABLE_HEADER)
     achieved: dict[str, int] = {}
@@ -162,7 +164,8 @@ def print_explanation(args: argparse.Namespace) -> int:
         achieved[record["unit"]] = achieved.get(record["unit"], 0) + record["achieved"]
     for record in data["instructions"]:
         share = summary_text.percent(record["excessive"], achieved[record["unit"]])
-        mark = f" {summary_text.MARK}" if record["data_dependent"] else ""
+        marks = summary_text.line_marks(record)
+        mark = f" {marks}" if marks else ""
         print(
             f"{int(record['pc'], 16):#06x}  {record['line'] or '-':>5}  {record['space']:7}"
             f"{record['kind']:6}{record['width']:5d}{record['requests']:10d}  {record['unit']:11}"
@@ -170,9 +173,12 @@ def print_explanation(args: argparse.Namespace) -> int:
         )
         if origin := text_view.describe_origin(trace, int(record["pc"], 16)):
             print(f"{'':15}{text_view.printable(origin)}")
+    notes = summary_text.estimate_notes(data["instructions"])
     if any(record["data_dependent"] for record in data["instructions"]):
+        notes.insert(0, f"{summary_text.MARK} {text_view.DATA_DEPENDENT}")
+    if notes:
         print()
-        print(f"{summary_text.MARK} {text_view.DATA_DEPENDENT}")
+        print("\n".join(notes))
     return 0
 
 

@@ -146,7 +146,13 @@ class Trace:
         addresses leaves as they are, and takes the shared side of each copy from the new
         addresses.
         """
-        changed = dataclasses.replace(self, addr=addr)
+        # The other columns and the metadata passed their checks in this trace, and a check of
+        # the metadata costs more than a layout change for a kernel with many lines.
+        changed = object.__new__(Trace)
+        for field in dataclasses.fields(self):
+            object.__setattr__(changed, field.name, getattr(self, field.name))
+        object.__setattr__(changed, "addr", _column("addr", addr, np.uint64))
+        _check_trace_columns(changed)
         changed.__dict__["copy_sources"] = self.copy_sources
         return changed
 

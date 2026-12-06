@@ -19,9 +19,8 @@ from typing import TypeVar
 import numpy as np
 
 from lanescope import __version__, kernel_names, summary, trace_reports
-from lanescope.fixes import codegen
+from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import Buffer, apply_layout_change, infer_buffer, lanes_inside
-from lanescope.fixes.ranking import divisors
 from lanescope.nsight import validate
 from lanescope.trace import Space, Trace, read_metadata
 
@@ -81,12 +80,16 @@ class LoadedTrace:
     trace: Trace
     overview: dict
     searches: dict[tuple[Buffer | None, int | None], dict] = dataclasses.field(default_factory=dict)
+    # The ranking of each buffer, which the instructions on one buffer share.
+    rankings: ranking.SearchCache = dataclasses.field(default_factory=ranking.SearchCache)
 
     def suggest(self, buffer: Buffer | None, pc: int | None) -> dict:
         """Return the ranked fixes of a buffer or of the buffer that an instruction suggests."""
         key = (buffer, pc)
         if key not in self.searches:
-            self.searches[key] = trace_reports.suggest(self.trace, buffer, pc, SUGGESTIONS)
+            self.searches[key] = trace_reports.suggest(
+                self.trace, buffer, pc, SUGGESTIONS, searches=self.rankings
+            )
         return self.searches[key]
 
 
@@ -670,7 +673,7 @@ def _buffer_facts(trace: Trace, buffer: Buffer) -> dict:
         "size": buffer.size,
         "element_bytes": _element_bytes(widths),
         "widest": widest,
-        "row_sizes": [size for size in divisors(buffer.size) if size % unit == 0],
+        "row_sizes": [size for size in ranking.divisors(buffer.size) if size % unit == 0],
         "max_end": MAX_BUFFER_END,
     }
 

@@ -16,7 +16,18 @@ except ImportError:  # The MCP SDK is an optional dependency.
 
 
 def explain(trace_path: str) -> dict:
-    """Return the shared wavefronts and global sectors of every instruction, worst first."""
+    """Return the shared wavefronts and global sectors of every instruction, worst first.
+
+    An instruction with guessed_zero_fill has counts that rest on an inferred address of a
+    cp.async lane that fills zeros, which the recording hides. One with without_opcode_rules
+    is a shared access of a kernel whose instruction listing could not be read, counted as a
+    plain load or store even where it is an ldmatrix, a cp.async, or a shared atomic.
+    launch gives the recorded launch: the threads and the shared memory of a block,
+    shared_bytes being a lower bound when lower_bound is true, the blocks per SM with the
+    limit of each of shared memory, threads, and the device, limited_by naming those that
+    set them, and a sentence to show. It is null for a trace without device facts, such
+    as one recorded by an earlier version.
+    """
     return trace_reports.explain(Trace.load(trace_path))
 
 
@@ -43,7 +54,13 @@ def whatif(
     and swizzle_shift for the CuTe Swizzle<bits, base, shift> on byte offsets, or
     columns_row_bytes and columns_element_bytes to store the rows of the buffer by columns
     of elements. Give exactly one of the three. split_pcs names the instructions with lanes
-    inside and outside the buffer, of which the change moves only the lanes inside.
+    inside and outside the buffer, of which the change moves only the lanes inside. launch
+    says what the extra bytes do to the launch of the kernel: the outcome (same launch,
+    fits, fewer blocks, or over the limit), the shared memory of a block before and after,
+    whether it is a lower bound, the blocks per SM before and after with the limit of each
+    of shared memory, threads, and the device, the shared memory limit it stays under before
+    and after (default, opt-in, or beyond the opt-in), and a sentence to show. It is null
+    for a trace without device facts.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -77,6 +94,7 @@ def suggest(
     buffer_size: int = 0,
     limit: int = 5,
     element_bytes: int = 0,
+    same_launch: bool = False,
 ) -> dict:
     """Rank paddings, swizzles, and column layouts of a shared buffer.
 
@@ -90,11 +108,20 @@ def suggest(
     with the excess wavefronts that its best change removes, against removed in the chosen
     buffer. The ranking counts the instructions with fixed lane patterns.
     dependent_instructions lists those whose conflicts follow the input values with their
-    excess before and after the first change. ranks_dependent is true when every
-    instruction of the buffer follows the input values and the ranking counts them, which
-    makes a fix help less on other inputs. split_pcs names the instructions with lanes
-    inside and outside the buffer. tried counts the changes that fit the buffer, and with
-    no change found, note says that none of them lowers the excess.
+    excess before and after the first change. ranks_dependent is true when every instruction
+    of the buffer follows the input values and the ranking counts them, which makes a fix
+    help less on other inputs. split_pcs names the instructions with lanes inside and
+    outside the buffer. tried counts the changes that fit the buffer, and with no change
+    found, note says that none of them lowers the excess. Each change gives in launch what
+    its extra bytes do to the launch of the kernel: the outcome (same launch, fits, fewer
+    blocks, or over the limit), the shared memory of a block before and after, whether it is
+    a lower bound, the blocks per SM before and after with the limit of each of shared
+    memory, threads, and the device, the shared memory limit it stays under before and after
+    (default, opt-in, or beyond the opt-in), and a sentence to show. Among changes of equal
+    counts, one that keeps the launch ranks first. The top-level launch gives the recorded
+    launch as explain does. Both are null for a trace without device facts. same_launch
+    lists only the changes that keep the blocks per SM and stay inside the limit, and
+    launch_left_out counts the others.
     """
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
@@ -105,6 +132,7 @@ def suggest(
         int(pc, 0) if pc else None,
         limit,
         element_bytes or None,
+        same_launch,
     )
 
 
@@ -120,7 +148,8 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     keys on its origin there, with the call line in file, line, and source. After
     lanescope time, each kernel gives time_ns, its median time over the rounds, and times
     gives the kernel time of the run. unreadable_times names each kernel-times.json that
-    could not be read, whose run keeps its counts without times.
+    could not be read, whose run keeps its counts without times. A line flags with
+    guessed_zero_fill and without_opcode_rules the estimated counts that explain describes.
     """
     # A negative limit would slice lines off the end of each unit.
     if limit < 0:

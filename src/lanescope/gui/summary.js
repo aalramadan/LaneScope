@@ -1,5 +1,5 @@
 import * as format from "./format.js";
-import { $, cellSubline, meter, stat, tableCell } from "./dom.js";
+import { $, cellSubline, estimateTag, meter, stat, tableCell } from "./dom.js";
 
 // The rows that the table of lines shows, worst first. The summary keeps more.
 export const SHOWN_LINES = 50;
@@ -114,12 +114,13 @@ function renderLines(data, unit, open) {
       return row;
     }),
   );
-  $("summary-lines-note").textContent =
+  const count =
     lines.length === 0
       ? `No line takes extra ${noun}.`
       : lines.length > shown.length
         ? `The table shows the ${shown.length} worst of ${format.count(lines.length)} lines.`
         : "";
+  $("summary-lines-note").textContent = [count, ...format.estimateNotes(shown)].filter(Boolean).join(" ");
 }
 
 function renderKernels(data, unit, open) {
@@ -256,6 +257,10 @@ function lineCell(line) {
     tag.textContent = "follows the input";
     tag.title = DATA_DEPENDENT_TITLE;
     what.append(tag);
+  }
+  const estimated = estimateTag(line);
+  if (estimated) {
+    what.append(estimated);
   }
   element.append(what);
   const text = line.origin ? line.origin.text : line.source;

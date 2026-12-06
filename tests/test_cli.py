@@ -99,10 +99,13 @@ def test_suggest_names_the_global_sectors_only_of_a_change_that_alters_them(tmp_
     demos.matmul_tile_trace().save(path)
     assert main(["suggest", str(path), "--limit", "50"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    (padding,) = [line for line in lines if line.startswith("pad each 128-byte row by 16 bytes")]
-    best = next(line for line in lines if line.startswith("XOR swizzle"))
-    assert "excessive global sectors 0 -> 256" in padding
-    assert best.endswith("excessive wavefronts 896 -> 0, 0 extra bytes")
+    (padding,) = [line for line in lines if line.endswith(". pad each 128-byte row by 16 bytes")]
+    assert lines[lines.index(padding) + 1].endswith(
+        "excessive global sectors 0 -> 256, 1024 extra bytes"
+    )
+    assert lines[lines.index("1. XOR swizzle Swizzle<3,4,3> on byte offsets") + 1] == (
+        "   excessive wavefronts 896 -> 0, 0 extra bytes"
+    )
 
 
 def test_report_command_writes_the_html_file(trace_path, tmp_path):
@@ -889,11 +892,14 @@ def test_whatif_names_the_instructions_that_a_buffer_splits(trace_path, capsys):
 def test_suggest_prints_the_index_expression_under_each_change(trace_path, capsys):
     assert main(["suggest", str(trace_path), "--limit", "2"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    swizzle = lines.index(
-        "XOR swizzle Swizzle<5,2,5> on byte offsets: excessive wavefronts 3968 -> 0, 0 extra bytes"
-    )
-    assert lines[swizzle + 1] == "    index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)"
-    assert "    __shared__ T tile[32][32 + 1];" in lines
+    swizzle = lines.index("1. XOR swizzle Swizzle<5,2,5> on byte offsets")
+    assert lines[swizzle + 1 : swizzle + 5] == [
+        "   excessive wavefronts 3968 -> 0, 0 extra bytes",
+        "   index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)",
+        "   __shared__ T tile[32][32];",
+        "   tile[r][c ^ (r & 0x1f)]",
+    ]
+    assert "   __shared__ T tile[32][32 + 1];" in lines
 
 
 def test_suggest_prints_the_code_for_the_element_size_it_is_given(tmp_path, capsys):
@@ -902,7 +908,7 @@ def test_suggest_prints_the_code_for_the_element_size_it_is_given(tmp_path, caps
     assert main(["suggest", str(path), "--limit", "1", "--element", "2"]) == 0
     out = capsys.readouterr().out
     assert "code for 2-byte elements, T such as __half" in out
-    assert "    index i of 2-byte elements: i ^ ((i >> 3) & 0x38)" in out
+    assert "   index i of 2-byte elements: i ^ ((i >> 3) & 0x38)" in out
 
 
 def test_suggest_of_a_recording_picks_the_worst_line_that_a_layout_can_fix(recording, capsys):
@@ -910,7 +916,8 @@ def test_suggest_of_a_recording_picks_the_worst_line_that_a_layout_can_fix(recor
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith(f"picked pc 0x120 of {recording / 'trace-0.npz'} in transpose, ")
     assert lines[0].endswith("the line with the most excess wavefronts that a layout can remove")
-    assert lines[1].startswith("buffer 0x0+4096, the accesses of pc 0x120")
+    assert lines[1] == "fixes for the shared load at pc 0x120 of transpose, line 10"
+    assert lines[3] == "buffer 0x0+4096, the accesses of pc 0x120"
 
 
 def test_suggest_json_of_a_recording_names_the_picked_trace(recording, capsys):
@@ -1242,3 +1249,160 @@ def test_gui_says_how_to_open_its_page_and_warns_about_a_folder_without_traces(
     captured = capsys.readouterr()
     assert "Open this address in a browser, or start lanescope gui with --open" in captured.out
     assert f"found no trace files in {tmp_path}" in captured.err
+
+
+def test_suggest_prints_a_launch_line_under_the_code_of_each_fix(
+    tmp_path, capsys, crowded_transpose
+):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["suggest", str(path), "--limit", "2"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    padding = lines.index("2. pad each 128-byte row by 4 bytes")
+    assert lines[padding + 4] == (
+        "   launch: Shared memory per block grows from at least 16,000 to at least 16,128 "
+        "bytes; the SM holds at most 5 blocks in place of 6."
+    )
+    assert lines[padding - 1] == ""
+    assert not any("A recording made with this version" in line for line in lines)
+
+
+def test_suggest_without_device_facts_closes_with_a_line_on_the_launch(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == (
+        "A recording made with this version of LaneScope also shows what each fix costs at "
+        "launch, such as fewer blocks per SM."
+    )
+    assert not any("launch:" in line for line in lines)
+
+
+def test_suggest_same_launch_says_how_many_fixes_it_left_out(tmp_path, capsys, crowded_transpose):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["suggest", str(path), "--same-launch", "--limit", "50"]) == 0
+    out = capsys.readouterr().out
+    assert "pad each" not in out
+    assert "--same-launch left out 8 fixes that lower the blocks per SM or pass the" in out
+
+
+def test_suggest_same_launch_of_a_trace_without_device_facts_says_what_it_needs(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--same-launch"]) == 2
+    assert "--same-launch needs the block size and the device facts" in capsys.readouterr().err
+
+
+def test_whatif_prints_what_the_change_does_to_the_launch(tmp_path, capsys, crowded_transpose):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["whatif", str(path), "--buffer", "0:4096", "--pad", "128:4"]) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("launch: Shared memory per block grows from at least 16,000")
+
+
+def test_explain_prints_the_launch_of_the_trace(tmp_path, capsys, crowded_transpose):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["explain", str(path)]) == 0
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "launch: 256 threads and at least 16,000 bytes of shared memory per block; the SM "
+        "holds at most 6 blocks, set by shared memory and the thread limit."
+    )
+
+
+def test_suggest_opens_with_a_header_and_numbers_its_fixes(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--limit", "2"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:5] == [
+        "fixes for the shared load at pc 0x120 of transpose, line 10",
+        "    out[(y + j) * n + x] = tile[threadIdx.x][threadIdx.y + j];",
+        "buffer 0x0+4096, the accesses of pc 0x120",
+        "code for 4-byte elements, T such as float; --element picks another size",
+        "",
+    ]
+    assert lines[5] == "1. XOR swizzle Swizzle<5,2,5> on byte offsets"
+    assert lines[lines.index("2. pad each 128-byte row by 4 bytes") - 1] == ""
+
+
+def test_suggest_puts_the_notes_after_the_fixes(tmp_path, capsys):
+    path = tmp_path / "matmul_tile.npz"
+    demos.matmul_tile_trace().save(path)
+    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    passed = next(i for i, line in enumerate(lines) if line.startswith("buffer 0x0+6144 of pc"))
+    assert passed > lines.index("1. XOR swizzle Swizzle<3,4,3> on byte offsets")
+
+
+def test_suggest_says_first_that_no_layout_removes_conflicts_that_follow_the_input(
+    tmp_path, capsys
+):
+    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
+    scatter = [
+        Access(
+            0x150,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(4 * int(k) for k in keys[cta, warp]),
+            cta,
+            warp,
+        )
+        for cta in range(16)
+        for warp in range(8)
+    ]
+    path = tmp_path / "scatter.npz"
+    Trace.from_accesses(scatter, {"arch": "sm_89"}).save(path)
+    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first == (
+        "No layout change removes these conflicts, since they follow the values that the "
+        "kernel reads: the best fix below removes 4.2% of their excess wavefronts."
+    )
+
+
+def test_suggest_json_keeps_every_key_and_adds_the_launch(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    kept = {
+        "buffer", "inferred", "passed_over", "data_dependent", "ranks_dependent",
+        "dependent_instructions", "split_pcs", "found", "tried", "removed", "note",
+        "element_bytes", "changes",
+    }  # fmt: skip
+    assert kept | {"launch", "launch_left_out", "kernel", "name", "full_name"} <= set(data)
+    assert {"change", "params", "excessive_before", "excessive_after", "wavefronts_before",
+            "wavefronts_after", "excessive_sectors_before", "excessive_sectors_after",
+            "extra_bytes", "forms", "launch"} <= set(data["changes"][0])  # fmt: skip
+
+
+def test_explain_marks_estimated_counts_with_one_footnote_per_kind(
+    tmp_path, capsys, zero_fill_copy
+):
+    path = tmp_path / "copy.npz"
+    zero_fill_copy.save(path)
+    assert main(["explain", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert next(
+        line for line in lines if line.startswith("0x0040  ") and "shared" in line
+    ).endswith(" +")
+    assert lines[-1].startswith("+ Estimated: some lanes of a cp.async copy here fill zeros")
+    assert not any(line.startswith("~ ") for line in lines)
+
+
+def test_summary_marks_lines_counted_without_the_listing(tmp_path, capsys, unlisted_transpose):
+    unlisted_transpose.save(tmp_path / "trace-0.npz")
+    assert main(["summary", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "line 10 load ~" in out
+    assert "~ Estimated: LaneScope could not read the machine code of the kernel" in out
+
+
+def test_summary_markdown_escapes_the_marks_of_estimated_lines(
+    tmp_path, capsys, unlisted_transpose
+):
+    unlisted_transpose.save(tmp_path / "trace-0.npz")
+    assert main(["summary", str(tmp_path), "--markdown"]) == 0
+    assert "\n\n\\~ Estimated: LaneScope could not read" in capsys.readouterr().out
+
+
+def test_whatif_without_device_facts_prints_no_launch_line(trace_path, capsys):
+    assert main(["whatif", str(trace_path), "--buffer", "0:4096", "--pad", "128:4"]) == 0
+    assert "launch" not in capsys.readouterr().out

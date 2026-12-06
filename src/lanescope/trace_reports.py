@@ -1,3 +1,6 @@
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import numpy as np
 
 from lanescope import kernel_names, text_view
@@ -13,7 +16,7 @@ from lanescope.fixes.layouts import (
     later_shift,
     split_pcs,
 )
-from lanescope.model import global_memory, shared_memory
+from lanescope.model import global_memory, launch_limits, shared_memory
 from lanescope.model.counters import (
     InstructionCounters,
     InstructionKey,
@@ -21,31 +24,60 @@ from lanescope.model.counters import (
     count_instructions,
     count_row,
     distinct_rows,
+    guessed_source_instructions,
+    lacks_opcode_rules,
     worst_first,
 )
 from lanescope.model.data_dependence import data_dependent
-from lanescope.trace import Space, Trace
+from lanescope.trace import Kind, Space, Trace
+
+# The limits that set the blocks per SM, by their field of ResidentBlocks, with their names.
+BLOCK_LIMITS = (
+    ("by_shared", "shared", "shared memory"),
+    ("by_threads", "threads", "the thread limit"),
+    ("by_device", "device", "the block limit of the GPU"),
+)
+NO_LAUNCH_FACTS = (
+    "--same-launch needs the block size and the device facts that a recording made with this "
+    "version of LaneScope holds, and this trace has none. lanescope record records the "
+    "program again."
+)
 
 
 def explain(trace: Trace) -> dict:
     """Return the counters of every instruction of a trace, worst first.
 
     Each instruction also tells whether its bank conflicts follow the input values and
-    gives the excess of its least and its most conflicted access.
+    gives the excess of its least and its most conflicted access. `guessed_zero_fill`
+    marks counts that rest on an inferred address of a cp.async lane that fills zeros, and
+    `without_opcode_rules` the shared counts of a kernel whose instruction listing could not
+    be read. `launch` gives the recorded launch, or None without device facts.
     """
     counters = count_instructions(trace)
     dependent = data_dependent(trace, counters)
+    guessed = guessed_source_instructions(trace)
+    plain = lacks_opcode_rules(trace)
+    return {
+        **_kernel(trace),
+        "arch": trace.metadata.get("arch"),
+        "launch": recorded_launch(trace),
+        "instructions": [
+            as_record(trace, counter)
+            | _spread(counter, dependent)
+            | estimate_flags(counter, guessed, plain)
+            for counter in worst_first(counters)
+        ],
+    }
+
+
+def _kernel(trace: Trace) -> dict:
+    """Return the kernel of a trace as recorded, with its readable name in full and in short."""
     kernel = trace.metadata.get("kernel")
     full = kernel_names.readable([kernel])[kernel] if isinstance(kernel, str) and kernel else None
     return {
         "kernel": kernel,
         "name": kernel_names.short_name(full) if full else None,
         "full_name": full,
-        "arch": trace.metadata.get("arch"),
-        "instructions": [
-            as_record(trace, counter) | _spread(counter, dependent)
-            for counter in worst_first(counters)
-        ],
     }
 
 
@@ -136,19 +168,28 @@ def access(trace: Trace, row: int) -> dict:
     return data | _global_lanes(trace, row)
 
 
-def whatif(trace: Trace, buffer: Buffer, change: Change) -> dict:
+def whatif(
+    trace: Trace,
+    buffer: Buffer,
+    change: Change,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
+) -> dict:
     """Return the counters before and after a layout change of every instruction it affects.
 
     `split_pcs` names the instructions with lanes inside and outside the buffer, of which
-    the change moves only the lanes inside.
+    the change moves only the lanes inside. `launch` says what the extra bytes do to the
+    launch, or is None without device facts.
     """
     comparisons = compare_layout_counters(trace, buffer, change)
     if not comparisons:
         raise ValueError("no shared access of the trace falls inside the buffer")
+    check = ranking.launch_check(trace, launch_resources)
+    extra = change.extra_bytes(buffer)
     return {
         "change": change.describe(),
         "params": change_params(change),
-        "extra_bytes": change.extra_bytes(buffer),
+        "extra_bytes": extra,
+        "launch": launch_record(check.verdict(extra)) if check else None,
         "later_shift": later_shift(buffer, change),
         "split_pcs": [f"{pc:#x}" for pc in split_pcs(trace, buffer)],
         "instructions": [
@@ -164,6 +205,9 @@ def suggest(
     pc: int | None = None,
     limit: int = 5,
     element_bytes: int | None = None,
+    same_launch: bool = False,
+    launch_resources: Sequence[Mapping[str, Any]] = (),
+    searches: ranking.SearchCache | None = None,
 ) -> dict:
     """Return the best layout changes for a buffer, inferred from an instruction by default.
 
@@ -172,20 +216,27 @@ def suggest(
     the other. The ranking counts the instructions with fixed lane patterns, and
     `dependent_instructions` gives those whose conflicts follow the input values. Each
     change gives its C++ forms for elements of `element_bytes` bytes, by default the width
-    that most accesses of the buffer use.
+    that most accesses of the buffer use, and its `launch`. `same_launch` lists only the
+    changes that keep the blocks per SM and stay inside the shared memory limit, and
+    `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
+    trace for the next call, such as for the next instruction of a report.
     """
     # A negative limit would slice changes off the end of the ranking.
     if limit < 0:
         raise ValueError("limit must be zero or more")
+    launch = recorded_launch(trace, launch_resources)
+    if same_launch and launch is None:
+        raise ValueError(NO_LAUNCH_FACTS)
     inferred = None
     passed_over = []
     if buffer is None:
         pc = worst_shared_pc(trace) if pc is None else pc
-        found = ranking.search_instruction(trace, pc)
+        found = ranking.search_instruction(trace, pc, launch_resources, searches)
         chosen = found.best
         line = trace.source_line(pc)
         inferred = {
             "pc": f"{pc:#x}",
+            "instruction": _instruction_name(trace, pc),
             "grown": chosen is found.grown,
             "line": line[0] if line else None,
             "source": line[1] if line else None,
@@ -201,10 +252,12 @@ def suggest(
             if item is not None and item is not chosen
         ]
     else:
-        chosen = ranking.search(trace, buffer)
+        chosen = ranking.search(trace, buffer, launch_resources, searches)
     element = element_bytes or _most_used_width(trace, chosen.buffer)
     best = chosen.suggestions[0] if chosen.suggestions else None
+    listed = [item for item in chosen.suggestions if item.keeps_launch or not same_launch]
     return {
+        **_kernel(trace),
         "buffer": {"start": chosen.buffer.start, "size": chosen.buffer.size},
         "inferred": inferred,
         "passed_over": passed_over,
@@ -226,6 +279,8 @@ def suggest(
         "tried": chosen.tried,
         "removed": chosen.removed,
         "note": None if chosen.suggestions else _nothing_lowers(chosen.tried),
+        "launch": launch,
+        "launch_left_out": len(chosen.suggestions) - len(listed),
         "element_bytes": element,
         "changes": [
             {
@@ -238,11 +293,72 @@ def suggest(
                 "excessive_sectors_before": item.excessive_sectors_before,
                 "excessive_sectors_after": item.excessive_sectors_after,
                 "extra_bytes": item.extra_bytes,
+                "launch": launch_record(item.launch) if item.launch else None,
                 "forms": codegen.layout_change_code(chosen.buffer, item.change, element),
             }
-            for item in chosen.suggestions[:limit]
+            for item in listed[:limit]
         ],
     }
+
+
+def recorded_launch(
+    trace: Trace, launch_resources: Sequence[Mapping[str, Any]] = ()
+) -> dict | None:
+    """Return the threads, the shared memory, and the blocks per SM of the recorded launch.
+
+    `limited_by` names the limits that set the blocks per SM: shared, threads, or device.
+    Without the block size and the device facts of the trace, the answer is None.
+    """
+    check = ranking.launch_check(trace, launch_resources)
+    if check is None:
+        return None
+    blocks = check.blocks
+    setting = [limit for limit in BLOCK_LIMITS if getattr(blocks, limit[0]) == blocks.blocks]
+    least, most = ("at least ", "at most ") if check.shared.lower_bound else ("", "")
+    count = f"{blocks.blocks} block{'' if blocks.blocks == 1 else 's'}"
+    return {
+        "threads": check.threads,
+        "shared_bytes": check.shared.bytes,
+        "lower_bound": check.shared.lower_bound,
+        "blocks": _blocks_record(blocks),
+        "limited_by": [key for _, key, _ in setting],
+        "sentence": (
+            f"{check.threads:,} threads and {least}{check.shared.bytes:,} bytes of shared memory "
+            f"per block; the SM holds {most}{count}, set by "
+            f"{' and '.join(name for _, _, name in setting)}."
+        ),
+    }
+
+
+def launch_record(verdict: launch_limits.LayoutVerdict) -> dict:
+    """Return what a layout change does to the launch as JSON-ready data."""
+    return {
+        "outcome": verdict.outcome.value,
+        "bytes_before": verdict.bytes_before,
+        "bytes_after": verdict.bytes_after,
+        "lower_bound": verdict.lower_bound,
+        "blocks_before": _blocks_record(verdict.blocks_before),
+        "blocks_after": _blocks_record(verdict.blocks_after),
+        "limit_before": verdict.limit_before.value,
+        "limit_after": verdict.limit_after.value,
+        "sentence": verdict.sentence,
+    }
+
+
+def _blocks_record(blocks: launch_limits.ResidentBlocks) -> dict:
+    return {
+        "blocks": blocks.blocks,
+        "by_shared": blocks.by_shared,
+        "by_threads": blocks.by_threads,
+        "by_device": blocks.by_device,
+    }
+
+
+def _instruction_name(trace: Trace, pc: int) -> str:
+    """Return the SASS opcode of a PC, or its shared access kind, such as shared load."""
+    kinds = {int(kind) for kind in trace.kind[(trace.pc == pc) & (trace.space == Space.SHARED)]}
+    kind = Kind(kinds.pop()).name.lower() if len(kinds) == 1 else "access"
+    return trace.opcode(pc) or f"shared {kind}"
 
 
 def _nothing_lowers(tried: int) -> str:
@@ -269,6 +385,20 @@ def _spread(counter: InstructionCounters, dependent: set[InstructionKey]) -> dic
     """Return whether the conflicts of an instruction follow the input values, with its range."""
     key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
     return {"data_dependent": key in dependent, "excess_range": [counter.fewest, counter.most]}
+
+
+def estimate_flags(
+    counter: InstructionCounters, guessed: set[InstructionKey], plain: bool
+) -> dict[str, bool]:
+    """Return whether the counts of an instruction rest on a guess, by the kind of guess.
+
+    `guessed` gives counters.guessed_source_instructions and `plain` lacks_opcode_rules.
+    """
+    key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
+    return {
+        "guessed_zero_fill": key in guessed,
+        "without_opcode_rules": plain and counter.space == Space.SHARED,
+    }
 
 
 CHANGE_FIELDS = {

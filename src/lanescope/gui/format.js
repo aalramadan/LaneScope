@@ -333,3 +333,33 @@ export function fixEffect(item) {
   }
   return parts.length === 3 ? `${parts[0]}, ${parts[1]}, and ${parts[2]}` : parts.join(" and ");
 }
+
+// The launch outcomes of a change that the page shows in the warning style.
+const WARNED_LAUNCH = new Set(["fewer blocks", "over the limit"]);
+
+// The class of the line that says what a change does to the launch of the kernel.
+export function launchClass(launch) {
+  return WARNED_LAUNCH.has(launch.outcome) ? "launch warn" : "launch";
+}
+
+// Each kind of guess that a count can rest on: its flag and its footnote.
+export const ESTIMATES = [
+  {
+    flag: "guessed_zero_fill",
+    note:
+      "Estimated: some lanes of a cp.async copy here fill zeros in place of reading memory, and the recording " +
+      "does not show the address that such a lane skips, therefore LaneScope infers it.",
+  },
+  {
+    flag: "without_opcode_rules",
+    note:
+      "Estimated: LaneScope could not read the machine code of the kernel, which tells ldmatrix, cp.async, and " +
+      "shared atomic instructions apart from plain loads and stores, therefore it counted each of them as a plain " +
+      "load or store.",
+  },
+];
+
+// The footnotes of the kinds of guess that the counts of some row rest on, one per kind.
+export function estimateNotes(rows) {
+  return ESTIMATES.filter(({ flag }) => rows.some((row) => row[flag])).map(({ note }) => note);
+}

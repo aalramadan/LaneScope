@@ -55,6 +55,9 @@ export function renderHeader() {
   name.textContent = overview.name || overview.kernel || "kernel";
   name.title = overview.full_name || "";
   info.append(name, ` on ${overview.arch || "an unknown GPU"}, ${format.count(overview.rows)} accesses`);
+  const launch = $("launch-info");
+  launch.hidden = !overview.launch;
+  launch.textContent = overview.launch ? `Launch: ${overview.launch.sentence}` : "";
   const totals = $("totals");
   totals.replaceChildren();
   for (const [unit, label] of [

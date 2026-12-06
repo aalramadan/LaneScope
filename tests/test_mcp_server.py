@@ -295,3 +295,26 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "forms",
     ):
         assert key in description
+
+
+def test_suggest_tool_gives_the_launch_of_each_change_and_keeps_only_the_same_launch(
+    tmp_path, crowded_transpose
+):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    every = mcp_server.suggest(str(path), limit=2)
+    assert [change["launch"]["outcome"] for change in every["changes"]] == [
+        "same launch",
+        "fewer blocks",
+    ]
+    kept = mcp_server.suggest(str(path), limit=2, same_launch=True)
+    assert all(change["launch"]["outcome"] == "same launch" for change in kept["changes"])
+    assert kept["launch_left_out"] > 0
+
+
+def test_explain_and_whatif_tools_give_the_launch(tmp_path, crowded_transpose):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert mcp_server.explain(str(path))["launch"]["blocks"]["blocks"] == 6
+    changed = mcp_server.whatif(str(path), 0, 4096, pad_row_bytes=128, pad_bytes=4)
+    assert changed["launch"]["blocks_after"]["blocks"] == 5

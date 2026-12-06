@@ -100,6 +100,17 @@ def test_with_addresses_leaves_the_original_unchanged():
     assert moved.lane_addresses(0)[0] == 128
 
 
+def test_with_addresses_keeps_the_metadata_and_checks_the_new_addresses():
+    trace = Trace.from_accesses([make_access(contiguous())], metadata={"kernel": "k"})
+    assert trace.with_addresses(trace.addr).metadata == {"kernel": "k"}
+    with pytest.raises(ValueError, match="addresses per row"):
+        trace.with_addresses(trace.addr[:, :16])
+    with pytest.raises(ValueError, match="outside"):
+        trace.with_addresses(trace.addr.astype(np.int64) - 1)
+    with pytest.raises(ValueError, match="not aligned"):
+        trace.with_addresses(trace.addr + 1)
+
+
 def test_misaligned_address_is_rejected():
     addresses = contiguous(8)
     addresses[7] = 60

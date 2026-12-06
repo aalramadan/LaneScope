@@ -1,3 +1,5 @@
+import { estimateNotes } from "./format.js";
+
 export const $ = (id) => document.getElementById(id);
 
 export function stat(label, value, title = "") {
@@ -34,4 +36,17 @@ export function cellSubline(text, className = "where") {
   element.className = className;
   element.textContent = text;
   return element;
+}
+
+// The tag of a row whose counts rest on a guess, with the footnote of each guess as its title.
+export function estimateTag(row) {
+  const notes = estimateNotes([row]);
+  if (!notes.length) {
+    return null;
+  }
+  const tag = document.createElement("span");
+  tag.className = "tag";
+  tag.textContent = "estimated";
+  tag.title = notes.join(" ");
+  return tag;
 }

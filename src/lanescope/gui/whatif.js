@@ -102,7 +102,14 @@ function renderWhatifResult() {
   const note = document.createElement("p");
   note.className = "note";
   note.textContent = notes.join(" ");
-  holder.append(note, affectedTable(result.instructions));
+  holder.append(note);
+  if (result.launch) {
+    const launch = document.createElement("p");
+    launch.className = format.launchClass(result.launch);
+    launch.textContent = result.launch.sentence;
+    holder.append(launch);
+  }
+  holder.append(affectedTable(result.instructions));
 }
 
 function affectedTable(items) {

@@ -1,5 +1,5 @@
 import { showError } from "./banner.js";
-import { $, cellSubline, meter, tableCell } from "./dom.js";
+import { $, cellSubline, estimateTag, meter, tableCell } from "./dom.js";
 import * as format from "./format.js";
 import { state } from "./state.js";
 
@@ -27,9 +27,10 @@ export function renderInstructions() {
     body.append(row);
   }
   const hidden = state.overview.instructions.length - records.length;
-  $("instruction-note").textContent = hidden
-    ? `${hidden} more instructions are hidden by the filter.`
-    : "";
+  $("instruction-note").textContent = [
+    ...(hidden ? [`${hidden} more instructions are hidden by the filter.`] : []),
+    ...format.estimateNotes(records),
+  ].join(" ");
   renderInstructionSelection();
 }
 
@@ -52,6 +53,10 @@ function accessCell(record) {
   const what = document.createElement("span");
   what.className = "what";
   what.textContent = `${record.space} ${record.kind}`;
+  const tag = estimateTag(record);
+  if (tag) {
+    what.append(tag);
+  }
   const where = document.createElement("span");
   where.className = "where";
   where.textContent = `${record.width} B, ${record.line ? `line ${record.line}` : "no source line"}`;

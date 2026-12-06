@@ -13,6 +13,19 @@ DATA_DEPENDENT = (
     "lane, or each group of lanes, updates a copy of the buffer of its own in other banks, "
     "at the cost of more shared memory and a merge of the copies."
 )
+# The marks and the footnotes of counts that rest on a guess.
+GUESSED_MARK = "+"
+GUESSED_ZERO_FILL = (
+    "Estimated: some lanes of a cp.async copy here fill zeros in place of reading memory, and "
+    "the recording does not show the address that such a lane skips, therefore LaneScope "
+    "infers it."
+)
+PLAIN_RULES_MARK = "~"
+WITHOUT_OPCODE_RULES = (
+    "Estimated: LaneScope could not read the machine code of the kernel, which tells "
+    "ldmatrix, cp.async, and shared atomic instructions apart from plain loads and stores, "
+    "therefore it counted each of them as a plain load or store."
+)
 DATA_DEPENDENT_FIX = (
     "These conflicts follow the values that the kernel reads, therefore a fix ranked on "
     "this recording may help less on other inputs."

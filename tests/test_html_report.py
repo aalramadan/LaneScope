@@ -125,6 +125,7 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
         "excessive_sectors_before": 0,
         "excessive_sectors_after": 256,
         "extra_bytes": 1024,
+        "launch": None,
     }
     found = {
         "buffer": {"start": 0, "size": 8192},
@@ -183,3 +184,23 @@ def test_the_report_names_the_origin_under_the_source_line_of_an_inlined_instruc
     section = page.split('<section id="pc-120-shared">')[1].split("</section>")[0]
     assert f'<p class="sub">{origin}</p>' in section
     assert page.count("inlined from") == 2
+
+
+def test_suggestions_say_what_each_change_does_to_the_launch(crowded_transpose):
+    page = html_report.render_trace_report(crowded_transpose)
+    assert '<tr class="launch"><td colspan="4">Shared memory per block stays at' in page
+    assert (
+        '<tr class="launch warn"><td colspan="4">Shared memory per block grows from at least '
+        "16,000 to at least 16,128 bytes; the SM holds at most 5 blocks in place of 6.</td></tr>"
+    ) in page
+
+
+def test_suggestions_of_a_trace_without_device_facts_have_no_launch_rows():
+    assert 'class="launch' not in html_report.render_trace_report(demos.transpose_trace())
+
+
+def test_table_marks_estimated_counts_with_one_footnote_per_kind(zero_fill_copy):
+    page = html_report.render_trace_report(zero_fill_copy)
+    assert page.count('<p class="sub">+ Estimated: some lanes of a cp.async copy') == 1
+    assert "~ Estimated" not in page
+    assert re.search(r"0x0040</a> \+</td>", page)

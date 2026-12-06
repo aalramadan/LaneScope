@@ -135,6 +135,12 @@ function renderSuggestions() {
     }
     extra.textContent = notes.join(", ");
     button.append(what, after, extra);
+    if (item.launch) {
+      const launch = document.createElement("span");
+      launch.className = format.launchClass(item.launch);
+      launch.textContent = item.launch.sentence;
+      button.append(launch);
+    }
     button.addEventListener("click", () => applySuggestion(item));
     entry.append(button);
     list.append(entry);

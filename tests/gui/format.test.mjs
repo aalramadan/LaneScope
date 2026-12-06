@@ -210,3 +210,22 @@ test("a column layout reads as the object of a fix", () => {
   assert.equal(format.fixName(params), "storing the 32 rows of 128 bytes by columns of 4-byte elements");
   assert.equal(format.sentence("none of the 40 changes tried lowers it"), "None of the 40 changes tried lowers it.");
 });
+
+test("a launch line takes the warning style for fewer blocks and over the limit", () => {
+  assert.equal(format.launchClass({ outcome: "same launch" }), "launch");
+  assert.equal(format.launchClass({ outcome: "fits" }), "launch");
+  assert.equal(format.launchClass({ outcome: "fewer blocks" }), "launch warn");
+  assert.equal(format.launchClass({ outcome: "over the limit" }), "launch warn");
+});
+
+test("estimate notes give one footnote per kind of guess among the rows", () => {
+  const rows = [
+    { guessed_zero_fill: true, without_opcode_rules: false },
+    { guessed_zero_fill: true, without_opcode_rules: false },
+  ];
+  const notes = format.estimateNotes(rows);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /^Estimated: some lanes of a cp\.async copy/);
+  assert.deepEqual(format.estimateNotes([{ guessed_zero_fill: false, without_opcode_rules: false }]), []);
+  assert.equal(format.estimateNotes([{ without_opcode_rules: true }]).length, 1);
+});

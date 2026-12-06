@@ -7,6 +7,7 @@ import time
 import pytest
 
 from lanescope import demos
+from lanescope.fixes import layouts
 from lanescope.gui import server as gui
 from lanescope.trace import Access, Kind, Space, Trace
 
@@ -630,7 +631,9 @@ def test_the_search_of_an_instruction_runs_once_per_trace(tmp_path, monkeypatch)
     searches = []
     suggest = gui.trace_reports.suggest
     monkeypatch.setattr(
-        gui.trace_reports, "suggest", lambda *args: searches.append(args[1:]) or suggest(*args)
+        gui.trace_reports,
+        "suggest",
+        lambda *args, **kwargs: searches.append(args[1:]) or suggest(*args, **kwargs),
     )
     library = gui.Library([tmp_path])
     query = {"id": "0/transpose.npz", "pc": "0x120"}
@@ -691,3 +694,16 @@ def test_the_traces_of_one_gpu_check_read_its_summary_once(tmp_path, monkeypatch
         overview = library.load(f"0/record/trace-{index}.npz").overview
         assert overview["measured"] == {"matched": 1, "total": 1}
     assert len(reads) == 1
+
+
+def test_the_instructions_on_one_buffer_share_its_ranking(tmp_path, monkeypatch):
+    demos.transpose_trace().save(tmp_path / "transpose.npz")
+    ranked = []
+    search = gui.ranking._search
+    monkeypatch.setattr(
+        gui.ranking, "_search", lambda *args: ranked.append(args[1]) or search(*args)
+    )
+    library = gui.Library([tmp_path])
+    for pc in ("0x120", "0xb0"):
+        gui.answer_get(library, "/api/suggest", {"id": "0/transpose.npz", "pc": pc})
+    assert ranked == [layouts.Buffer(0, 4096)]

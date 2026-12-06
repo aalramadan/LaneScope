@@ -6,7 +6,13 @@ import shlex
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from lanescope.text_view import printable
+from lanescope.text_view import (
+    GUESSED_MARK,
+    GUESSED_ZERO_FILL,
+    PLAIN_RULES_MARK,
+    WITHOUT_OPCODE_RULES,
+    printable,
+)
 
 # The memory, the counted unit, and the cause of the extra units of each unit.
 UNITS = {
@@ -18,7 +24,7 @@ MARK = "*"
 ORDERS = ("extra", "time")
 DURATION_UNITS = ((1e9, "s"), (1e6, "ms"), (1e3, "us"))
 # Markdown gives these characters a meaning of their own in plain text.
-MARKDOWN_SPECIAL = "\\`*_[]<>|"
+MARKDOWN_SPECIAL = "\\`*_[]<>|+~"
 BACKTICKS = re.compile("`+")
 
 
@@ -239,7 +245,7 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int, name: str)
                 ratio,
                 percent(line["excessive"], line["kernel_achieved"]),
                 f"{line['launches']:,}",
-                Code(_place(line), MARK if line["data_dependent"] else ""),
+                Code(_place(line), line_marks(line)),
                 Code(line[name]),
             ]
         )
@@ -253,7 +259,33 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int, name: str)
                 "as the bins of a histogram. No padding or swizzle removes them.",
             )
         )
+    table.footnotes += [(note,) for note in estimate_notes(lines[:limit])]
     return table
+
+
+def line_marks(row: dict) -> str:
+    """Return the marks of a line or an instruction: input values first, then each guess."""
+    return "".join(
+        mark
+        for mark, flag in (
+            (MARK, "data_dependent"),
+            (GUESSED_MARK, "guessed_zero_fill"),
+            (PLAIN_RULES_MARK, "without_opcode_rules"),
+        )
+        if row[flag]
+    )
+
+
+def estimate_notes(rows: Sequence[dict]) -> list[str]:
+    """Return the footnote of each kind of guess that the counts of some row rest on."""
+    return [
+        f"{mark} {note}"
+        for mark, flag, note in (
+            (GUESSED_MARK, "guessed_zero_fill", GUESSED_ZERO_FILL),
+            (PLAIN_RULES_MARK, "without_opcode_rules", WITHOUT_OPCODE_RULES),
+        )
+        if any(row[flag] for row in rows)
+    ]
 
 
 def _more_lines(more: int, limit: int, kept: int) -> Sentence:

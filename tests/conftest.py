@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import json
+import pathlib
 import re
 import threading
 import time
@@ -10,6 +11,13 @@ import pytest
 from lanescope import demos
 from lanescope.gui import server as gui
 from lanescope.trace import Access, Kind, Space, Trace
+
+RTX_5070_DEVICE = json.loads(
+    (pathlib.Path(__file__).parent / "data" / "rtx5070_launch_limits.json").read_text()
+)["device"]
+# A block of 256 threads with this much static shared memory fills an RTX 5070 with 6 blocks
+# per SM, and a pad of 128 bytes leaves room for 5.
+CROWDED_STATIC_BYTES = 16_000
 
 
 @contextlib.contextmanager
@@ -176,3 +184,54 @@ def slow():
         return call
 
     return wrap
+
+
+def on_rtx_5070(trace, static_shared_bytes, block=(32, 8, 1)):
+    """Return the trace with the block size, the shared memory, and the limits of an RTX 5070."""
+    launch = {
+        "arch": "sm_120",
+        "block": list(block),
+        "static_shared_bytes": static_shared_bytes,
+        "max_dynamic_shared_bytes": 0,
+        "registers": 32,
+        "device": RTX_5070_DEVICE,
+    }
+    return dataclasses.replace(trace, metadata=trace.metadata | launch)
+
+
+@pytest.fixture(scope="session")
+def rtx_5070_launch():
+    """Return the function that gives a trace the launch facts of a recording on an RTX 5070."""
+    return on_rtx_5070
+
+
+@pytest.fixture(scope="session")
+def crowded_transpose():
+    """Return the transpose with the launch facts of an RTX 5070 and 16,000 bytes per block.
+
+    Its padding lowers the blocks per SM from 6 to 5, and its swizzle keeps them.
+    """
+    return on_rtx_5070(demos.transpose_trace(), CROWDED_STATIC_BYTES)
+
+
+@pytest.fixture(scope="session")
+def zero_fill_copy():
+    """Return a 16-byte cp.async on an RTX 5070 whose lane 0 fills zeros, with conflicts.
+
+    Its count rests on the address that LaneScope infers for the zero lane.
+    """
+    lanes = range(32)
+    reads = (None, *(4096 + 16 * lane for lane in lanes if lane))
+    accesses = [
+        Access(0x40, Space.GLOBAL, Kind.LOAD, 16, reads),
+        Access(0x40, Space.SHARED, Kind.STORE, 16, tuple(256 * lane for lane in lanes)),
+    ]
+    metadata = {"kernel": "copy", "arch": "sm_120", "opcodes": {"0x40": "LDGSTS.E.BYPASS.128"}}
+    return Trace.from_accesses(accesses, metadata)
+
+
+@pytest.fixture(scope="session")
+def unlisted_transpose():
+    """Return the transpose as a recorder that could not read its instruction listing saves it."""
+    trace = demos.transpose_trace()
+    return dataclasses.replace(trace, metadata=trace.metadata | {"listing": False})

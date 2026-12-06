@@ -2,10 +2,18 @@ import argparse
 import json
 import pathlib
 
-from lanescope import summary, text_view, trace_reports
+from lanescope import summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types, trace_views
 from lanescope.fixes import codegen, layouts
 from lanescope.trace import Space, Trace
+
+# A best fix that removes less than one part in this many of the excess of an instruction
+# whose conflicts follow the input values removes none of them in practice.
+MEANINGFUL_SHARE = 10
+NO_LAUNCH_FACTS = (
+    "A recording made with this version of LaneScope also shows what each fix costs at "
+    "launch, such as fewer blocks per SM."
+)
 
 
 def add_parsers(commands: argparse._SubParsersAction) -> None:
@@ -59,6 +67,11 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         type=argument_types.element_size,
         help="element size in bytes of the printed code, the width most accesses use by default",
     )
+    search.add_argument(
+        "--same-launch",
+        action="store_true",
+        help="list only the fixes that keep the blocks per SM and the shared memory limit",
+    )
     search.add_argument("--json", action="store_true", help="print JSON for tools and agents")
     search.set_defaults(run=_suggest)
 
@@ -84,6 +97,8 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
             f"{old['unit']:11}{old['achieved']:8d}{new['achieved']:8d}{old['ideal']:7d}"
             f"{old['excessive']:18d}{new['excessive']:7d}"
         )
+    if data["launch"] is not None:
+        print(f"launch: {data['launch']['sentence']}")
 
 
 def _split_note(pcs: list[str]) -> str:
@@ -118,7 +133,9 @@ def _suggest(args: argparse.Namespace) -> int:
         trace = Trace.load(args.trace)
         if pc is not None:
             trace_views.require_pc(trace, pc, Space.SHARED)
-    data = trace_reports.suggest(trace, args.buffer, pc, args.limit, args.element)
+    data = trace_reports.suggest(
+        trace, args.buffer, pc, args.limit, args.element, same_launch=args.same_launch
+    )
     if picked is not None:
         data = {"picked": picked} | data
     if args.json:
@@ -161,46 +178,115 @@ def _worst_fixable_line(root: pathlib.Path) -> dict:
 
 
 def _print_suggestions(data: dict) -> None:
-    for line in _buffer_lines(data):
+    """Print the header of a search, its numbered fixes, and the notes after them."""
+    if note := _dependent_share(data):
+        print(note)
+    for line in _header_lines(data):
         print(line)
+    for number, item in enumerate(data["changes"], start=1):
+        print()
+        for line in _fix_lines(number, item):
+            print(line)
+    notes = [*_passed_over_lines(data)]
     if data["split_pcs"]:
-        print(_split_note(data["split_pcs"]))
-    _print_dependence(data)
+        notes.append(_split_note(data["split_pcs"]))
+    notes += _dependence_lines(data)
     if data["found"] == 0:
-        print(data["note"])
+        notes.append(data["note"])
         if data["data_dependent"]:
-            print(text_view.DATA_DEPENDENT)
-    elif data["changes"]:
-        element = data["element_bytes"]
-        print(
-            f"code for {element}-byte elements, T such as {codegen.ELEMENT_TYPES[element]}; "
-            "--element picks another size"
+            notes.append(text_view.DATA_DEPENDENT)
+    if left := data["launch_left_out"]:
+        fixes = "fix" if left == 1 else "fixes"
+        notes.append(
+            f"--same-launch left out {left} {fixes} that lower the blocks per SM or pass the "
+            "shared memory limit of a block."
         )
-    for item in data["changes"]:
-        before, after = item["excessive_sectors_before"], item["excessive_sectors_after"]
-        sectors = f", excessive global sectors {before} -> {after}" if before != after else ""
-        print(
-            f"{item['change']}: excessive wavefronts {item['excessive_before']} -> "
-            f"{item['excessive_after']}{sectors}, {item['extra_bytes']} extra bytes"
-        )
-        for line in _code_lines(item["forms"]):
-            print(f"    {line}")
+    if data["changes"] and data["launch"] is None:
+        notes.append(NO_LAUNCH_FACTS)
+    if notes:
+        print()
+        for line in notes:
+            print(line)
 
 
-def _buffer_lines(data: dict) -> list[str]:
-    """Return the buffer and where an inferred one comes from, then each buffer it won over."""
+def _dependent_share(data: dict) -> str | None:
+    """Return the line that says no layout removes conflicts that follow the input values.
+
+    It appears when the best fix removes less than a tenth of the excess of the instruction
+    of the search, or of every such instruction of a given buffer.
+    """
+    origin = data["inferred"]
+    dependent = [
+        item
+        for item in data["dependent_instructions"]
+        if origin is None or item["pc"] == origin["pc"]
+    ]
+    before = sum(item["excessive_before"] for item in dependent)
+    if not data["found"] or not before:
+        return None
+    removed = before - sum(item["excessive_after"] for item in dependent)
+    if removed * MEANINGFUL_SHARE >= before:
+        return None
+    return (
+        "No layout change removes these conflicts, since they follow the values that the "
+        f"kernel reads: the best fix below removes {summary_text.percent(removed, before)} of "
+        "their excess wavefronts."
+    )
+
+
+def _header_lines(data: dict) -> list[str]:
+    """Return the instruction, the kernel, and the line of a search, its buffer, and its code."""
+    kernel = text_view.printable(data["name"] or "the kernel")
     buffer = data["buffer"]
     found = f"buffer {buffer['start']:#x}+{buffer['size']}"
     origin = data["inferred"]
     if origin is None:
-        return [found]
+        lines = [f"fixes for {found} of {kernel}", found]
+    else:
+        pc = origin["pc"]
+        where = f", line {origin['line']}" if origin["line"] is not None else ""
+        instruction = text_view.printable(origin["instruction"])
+        if instruction.startswith("shared "):
+            instruction = f"the {instruction}"
+        lines = [f"fixes for {instruction} at pc {pc} of {kernel}{where}"]
+        if origin["source"]:
+            lines.append(f"    {text_view.printable(origin['source'])}")
+        found += f", the accesses of pc {pc}"
+        if origin["grown"]:
+            found += " and of the instructions that overlap them"
+        lines.append(found)
+    if data["changes"]:
+        element = data["element_bytes"]
+        lines.append(
+            f"code for {element}-byte elements, T such as {codegen.ELEMENT_TYPES[element]}; "
+            "--element picks another size"
+        )
+    return lines
+
+
+def _fix_lines(number: int, item: dict) -> list[str]:
+    """Return one numbered fix: its change, its counts, its code, and its launch line."""
+    indent = " " * (len(str(number)) + 2)
+    before, after = item["excessive_sectors_before"], item["excessive_sectors_after"]
+    sectors = f", excessive global sectors {before} -> {after}" if before != after else ""
+    lines = [
+        f"{number}. {item['change']}",
+        f"{indent}excessive wavefronts {item['excessive_before']} -> {item['excessive_after']}"
+        f"{sectors}, {item['extra_bytes']} extra bytes",
+    ]
+    lines += [f"{indent}{line}" for line in _code_lines(item["forms"])]
+    if item["launch"] is not None:
+        lines.append(f"{indent}launch: {item['launch']['sentence']}")
+    return lines
+
+
+def _passed_over_lines(data: dict) -> list[str]:
+    """Return a line for each buffer that the inferred buffer won over."""
+    origin = data["inferred"]
+    if origin is None:
+        return []
     pc = origin["pc"]
-    found += f", the accesses of pc {pc}"
-    if origin["grown"]:
-        found += " and of the instructions that overlap them"
-    if origin["line"] is not None:
-        found += f", line {origin['line']}: {text_view.printable(origin['source'])}"
-    lines = [found]
+    lines = []
     for other in data["passed_over"]:
         what = (
             f"of the instructions that overlap pc {pc}" if other["grown"] else f"of pc {pc} alone"
@@ -212,24 +298,23 @@ def _buffer_lines(data: dict) -> list[str]:
     return lines
 
 
-def _print_dependence(data: dict) -> None:
+def _dependence_lines(data: dict) -> list[str]:
+    """Return the notes on the instructions of the buffer whose conflicts follow the input."""
     dependent = data["dependent_instructions"]
     if not dependent:
-        return
+        return []
     if data["ranks_dependent"]:
-        if data["found"]:
-            print(text_view.DATA_DEPENDENT_FIX)
-        return
+        return [text_view.DATA_DEPENDENT_FIX] if data["found"] else []
     pcs = [item["pc"] for item in dependent]
     before = sum(item["excessive_before"] for item in dependent)
     after = sum(item["excessive_after"] for item in dependent)
     counts = f"{before} excess wavefronts" + (
         f", {after} under the first change" if data["found"] else ""
     )
-    print(
+    return [
         f"the ranking leaves out {_pc_names(pcs)}, whose conflicts follow the input values: "
         f"{counts}"
-    )
+    ]
 
 
 def _code_lines(forms: list[dict]) -> list[str]:

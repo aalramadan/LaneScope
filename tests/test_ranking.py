@@ -3,7 +3,7 @@ import pytest
 
 from lanescope import demos
 from lanescope.fixes import layouts, ranking
-from lanescope.model import counters, data_dependence
+from lanescope.model import counters, data_dependence, launch_limits
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 TILE_BUFFER = layouts.Buffer(0, 4096)
@@ -450,4 +450,107 @@ def test_search_predicts_the_counts_of_the_rebuilt_trace_for_every_kind_of_chang
     expected = ranked_by_counting_every_row(trace, buffer)
     kinds = {type(s.change) for s in expected}
     assert kinds == {layouts.Padding, layouts.XorSwizzle, layouts.ColumnMajor}
+    assert ranking.search(trace, buffer).suggestions == expected
+
+
+def suggestion_with_launch(change, excessive_after, outcome_bytes, crowded_launch):
+    """Return a suggestion of the transpose whose extra bytes give the launch a verdict."""
+    return ranking.Suggestion(
+        change, 4096, 128 + excessive_after, 3968, excessive_after, 0, 0,
+        change.extra_bytes(TILE_BUFFER), crowded_launch.verdict(outcome_bytes),
+    )  # fmt: skip
+
+
+def test_search_without_device_facts_judges_no_launch():
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER).suggestions
+    assert all(item.launch is None and item.keeps_launch for item in found)
+
+
+def test_search_gives_each_change_what_it_does_to_the_launch(crowded_transpose):
+    found = {
+        item.change: item for item in ranking.search(crowded_transpose, TILE_BUFFER).suggestions
+    }
+    swizzle, padding = found[layouts.XorSwizzle(5, 2, 5)], found[layouts.Padding(128, 4)]
+    assert swizzle.launch is not None and padding.launch is not None
+    assert swizzle.launch.outcome is launch_limits.Outcome.SAME_LAUNCH and swizzle.keeps_launch
+    assert padding.launch.outcome is launch_limits.Outcome.FEWER_BLOCKS
+    assert (padding.launch.blocks_before.blocks, padding.launch.blocks_after.blocks) == (6, 5)
+    assert not padding.keeps_launch
+
+
+def test_launch_check_is_exact_with_the_resources_that_lanescope_time_measured(crowded_transpose):
+    resources = [{"block": [32, 8, 1], "static_shared_bytes": 16_000, "dynamic_shared_bytes": 512}]
+    check = ranking.launch_check(crowded_transpose, resources)
+    assert check is not None
+    assert check.shared == launch_limits.BlockShared(16_512, lower_bound=False)
+    lower = ranking.launch_check(crowded_transpose)
+    assert lower is not None and lower.shared.lower_bound
+
+
+def test_launch_check_needs_the_block_size_and_the_device_facts(crowded_transpose):
+    without_block = {
+        key: value for key, value in crowded_transpose.metadata.items() if key != "block"
+    }
+    assert ranking.launch_check(Trace.from_accesses([], without_block)) is None
+    assert ranking.launch_check(demos.transpose_trace()) is None
+
+
+def test_among_equal_counts_a_change_that_keeps_the_launch_ranks_before_one_that_lowers_it(
+    crowded_transpose,
+):
+    check = ranking.launch_check(crowded_transpose)
+    assert check is not None
+    over = suggestion_with_launch(layouts.Padding(128, 4), 0, 40_000, check)
+    fewer = suggestion_with_launch(layouts.Padding(256, 4), 0, 128, check)
+    kept = suggestion_with_launch(layouts.Padding(512, 4), 0, 0, check)
+    ranked = sorted([over, fewer, kept], key=ranking.suggestion_sort_key)
+    assert [item.launch.outcome for item in ranked if item.launch] == [
+        launch_limits.Outcome.SAME_LAUNCH,
+        launch_limits.Outcome.FEWER_BLOCKS,
+        launch_limits.Outcome.OVER_LIMIT,
+    ]
+
+
+def test_a_change_that_removes_more_excess_ranks_first_whatever_it_does_to_the_launch(
+    crowded_transpose,
+):
+    check = ranking.launch_check(crowded_transpose)
+    assert check is not None
+    padding = suggestion_with_launch(layouts.Padding(128, 4), 0, 128, check)
+    swizzle = suggestion_with_launch(layouts.XorSwizzle(4, 3, 4), 128, 0, check)
+    assert sorted([swizzle, padding], key=ranking.suggestion_sort_key) == [padding, swizzle]
+
+
+def test_a_search_cache_ranks_each_buffer_once_per_trace(monkeypatch):
+    ranked = []
+    search = ranking._search
+    monkeypatch.setattr(ranking, "_search", lambda *args: ranked.append(args[1]) or search(*args))
+    cache = ranking.SearchCache()
+    trace = demos.transpose_trace()
+    first = ranking.search_instruction(trace, demos.PC_LOAD_TILE, searches=cache)
+    again = ranking.search_instruction(trace, demos.PC_STORE_TILE, searches=cache)
+    assert again.best is first.best
+    assert ranked == [TILE_BUFFER]
+    ranking.search(demos.transpose_trace(), TILE_BUFFER, searches=cache)
+    assert ranked == [TILE_BUFFER, TILE_BUFFER]
+
+
+def test_a_search_cache_keeps_the_failure_of_a_buffer():
+    cache = ranking.SearchCache()
+    trace = demos.transpose_trace()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="cross the edge of the buffer"):
+            ranking.search(trace, layouts.Buffer(2, 1024), searches=cache)
+
+
+def test_a_search_with_a_cache_ranks_as_one_without(crowded_transpose):
+    cached = ranking.search(crowded_transpose, TILE_BUFFER, searches=ranking.SearchCache())
+    assert cached == ranking.search(crowded_transpose, TILE_BUFFER)
+
+
+def test_the_stacked_counts_of_many_changes_match_one_count_per_change(monkeypatch):
+    trace = demos.matmul_tile_trace()
+    buffer = layouts.Buffer(0, 8192)
+    expected = ranking.search(trace, buffer).suggestions
+    monkeypatch.setattr(ranking, "STACKED_ROWS", 1)
     assert ranking.search(trace, buffer).suggestions == expected

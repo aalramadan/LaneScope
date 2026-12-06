@@ -864,3 +864,13 @@ def test_the_markdown_of_a_summary_keeps_its_tables_whole_for_names_with_pipes_a
     assert "`lanescope suggest 'my run/trace-0.npz' --pc 0x120`" in markdown
     assert "| extra passes | of kernel | launches | time | of run | kernel |" in markdown
     assert "| ---: | ---: | ---: | ---: | ---: | --- |" in markdown
+
+
+def test_a_line_flags_the_guesses_of_any_of_its_launches(zero_fill_copy, unlisted_transpose):
+    copy = summary.summarize([("a", "run", summary.trace_facts(zero_fill_copy))])
+    (shared,) = [line for line in copy["lines"] if line["space"] == "shared"]
+    assert (shared["guessed_zero_fill"], shared["without_opcode_rules"]) == (True, False)
+    plain = summary.summarize([("b", "run", summary.trace_facts(unlisted_transpose))])
+    assert all(
+        line["without_opcode_rules"] == (line["space"] == "shared") for line in plain["lines"]
+    )

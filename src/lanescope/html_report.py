@@ -149,7 +149,8 @@ def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
                 f'<p class="phase">Phase {number}, lanes {text_view.lane_ranges(phase.lanes)}, '
                 f"{phase.wavefronts} wavefronts</p>"
             )
-            parts.append(_bank_svg(phase, access.addresses, access.width))
+            grid = f"{_anchor(counter)}-phase-{number}"
+            parts.append(_bank_svg(phase, access.addresses, access.width, grid))
         parts.append(_legend())
         parts.append(_suggestions(trace, counter.pc))
         text = text_view.bank_grid(result, access.addresses)
@@ -159,7 +160,7 @@ def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
             f"<p>Warp {access.warp} of CTA {access.cta} touches {sectors.sectors} sectors in "
             f"{sectors.lines} lines against an ideal of {sectors.ideal}.</p>"
         )
-        parts.append(_sector_svg(sectors))
+        parts.append(_sector_svg(sectors, f"{_anchor(counter)}-sectors"))
         text = text_view.sector_table(sectors)
     parts.append(f"<details><summary>Text view</summary><pre>{html.escape(text)}</pre></details>")
     parts.append("</section>")
@@ -169,7 +170,7 @@ def _instruction_section(trace: Trace, counter: InstructionCounters) -> str:
 def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
     data = trace_reports.suggest(trace, pc=pc, limit=limit)
     if not data["changes"]:
-        none = "<p>No padding or swizzle lowers the excess wavefronts of this buffer.</p>"
+        none = f"<p>{html.escape(data['note'][0].upper() + data['note'][1:])}.</p>"
         if data["data_dependent"]:
             none += f"<p>{html.escape(text_view.DATA_DEPENDENT)}</p>"
         return none
@@ -195,7 +196,7 @@ def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
     buffer = data["buffer"]
     sector_header = '<th class="num">Excess sectors</th>' if sectors else ""
     caution = (
-        f"<p>{html.escape(text_view.DATA_DEPENDENT_FIX)}</p>" if data["data_dependent"] else ""
+        f"<p>{html.escape(text_view.DATA_DEPENDENT_FIX)}</p>" if data["ranks_dependent"] else ""
     )
     return (
         f"<p>Predicted changes for the buffer at {buffer['start']:#x} of {buffer['size']} bytes, "
@@ -206,7 +207,9 @@ def _suggestions(trace: Trace, pc: int, limit: int = 3) -> str:
     )
 
 
-def _bank_svg(phase: shared_memory.Phase, addresses: tuple[int | None, ...], width: int) -> str:
+def _bank_svg(
+    phase: shared_memory.Phase, addresses: tuple[int | None, ...], width: int, grid: str
+) -> str:
     degrees = [len(words) for words in phase.bank_words]
     peak = max(degrees)
     grid_top = TOP + BAR_AREA + AXIS
@@ -218,6 +221,7 @@ def _bank_svg(phase: shared_memory.Phase, addresses: tuple[int | None, ...], wid
         _svg_open(label, shared_memory.BANKS, grid_top + len(phase.lanes) * STEP + 4),
         _label(LEFT + phase.worst_bank * STEP + CELL / 2, TOP - 4, str(peak), css="ink"),
         _label(LEFT - 6, TOP + BAR_AREA + 13, "bank", anchor="end"),
+        _empty_grid(grid, grid_top, shared_memory.BANKS, len(phase.lanes)),
     ]
     for bank, degree in enumerate(degrees):
         if degree:
@@ -233,10 +237,6 @@ def _bank_svg(phase: shared_memory.Phase, addresses: tuple[int | None, ...], wid
         y = grid_top + row * STEP
         if row % 4 == 0 or row == len(phase.lanes) - 1:
             parts.append(_label(LEFT - 6, y + 11, f"lane {lane}", anchor="end"))
-        parts.extend(
-            _cell(LEFT + bank * STEP, y, "empty", LIGHT["empty"])
-            for bank in range(shared_memory.BANKS)
-        )
         address = addresses[lane]
         assert address is not None
         for word in shared_memory.words(address, width):
@@ -252,13 +252,14 @@ def _bank_svg(phase: shared_memory.Phase, addresses: tuple[int | None, ...], wid
     return "".join(parts)
 
 
-def _sector_svg(result: global_memory.GlobalAccess) -> str:
+def _sector_svg(result: global_memory.GlobalAccess, grid: str) -> str:
     columns = [sector for sector, _ in result.sector_lanes]
     grid_top = TOP + AXIS
     label = f"Sector grid of {WARP_SIZE} lanes and {len(columns)} sectors."
     parts = [
         _svg_open(label, len(columns), grid_top + WARP_SIZE * STEP + 4),
         _label(LEFT - 6, TOP + 13, "sector", anchor="end"),
+        _empty_grid(grid, grid_top, len(columns), WARP_SIZE),
     ]
     for column in range(0, len(columns), 4):
         parts.append(_label(LEFT + column * STEP + CELL / 2, TOP + 13, str(column)))
@@ -272,8 +273,6 @@ def _sector_svg(result: global_memory.GlobalAccess) -> str:
             if (lane, sector) in touched:
                 tip = f"lane {lane}, sector at {result.sector_address(sector):#x}"
                 parts.append(_cell(x, y, "cell touched", LIGHT["bar"], tip))
-            else:
-                parts.append(_cell(x, y, "empty", LIGHT["empty"]))
     parts.append("</svg></div>")
     return "".join(parts)
 
@@ -289,6 +288,17 @@ def _svg_open(label: str, columns: int, height: int) -> str:
         f'<div class="scroll"><svg xmlns="{SVG_NS}" role="img" aria-label="{html.escape(label)}" '
         f'width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
         'font-family="system-ui, sans-serif" font-size="10">'
+    )
+
+
+def _empty_grid(grid: str, top: float, columns: int, rows: int) -> str:
+    """Return the empty cells of a grid as one rectangle that repeats a cell, with id `grid`."""
+    return (
+        f'<defs><pattern id="{grid}" x="{LEFT}" y="{top}" width="{STEP}" height="{STEP}" '
+        f'patternUnits="userSpaceOnUse"><rect class="empty" fill="{LIGHT["empty"]}" '
+        f'width="{CELL}" height="{CELL}" rx="2"/></pattern></defs>'
+        f'<rect fill="url(#{grid})" x="{LEFT}" y="{top}" width="{columns * STEP}" '
+        f'height="{rows * STEP}"/>'
     )
 
 

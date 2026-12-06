@@ -4,21 +4,38 @@ import { renderDiagnosis } from "./diagnosis.js";
 import { $ } from "./dom.js";
 import { readControls, writeControls } from "./fix-form.js";
 import * as format from "./format.js";
-import { fixControlsMatchSelection, latest, sameBuffer, state } from "./state.js";
+import { fixControlsMatchSelection, latest, state } from "./state.js";
 import { scheduleWhatif } from "./whatif.js";
 
-// The buffer of the running search. Instructions of one buffer share its ranked fixes,
-// which take seconds on a large trace, so a new instruction lets that search finish.
+// The key of the running search. A search takes seconds on a large trace, and a new
+// instruction that asks for the same search lets it finish.
 let searching = null;
+// The key of the search whose answer the panel shows once it arrives.
+let wanted = null;
 
-// Show the ranked fixes of a buffer, from memory when they are known for that buffer.
-export function showSuggestions(buffer) {
-  if (state.suggestions && sameBuffer(state.suggestions.buffer, buffer)) {
+// The search of an instruction ranks the buffer that its accesses suggest, while a typed
+// buffer has a search of its own.
+export function searchRequest(record) {
+  if (state.bufferFromUser) {
+    return { start: state.buffer.start, size: state.buffer.size };
+  }
+  return { pc: record.pc };
+}
+
+function searchKey(request) {
+  return request.pc ? `pc ${request.pc}` : `buffer ${request.start}+${request.size}`;
+}
+
+// Show the ranked fixes of a search, from memory when the page knows them.
+export function showSuggestions(request) {
+  const key = searchKey(request);
+  wanted = key;
+  if (state.suggestions && state.suggestionKey === key) {
     renderSuggestions();
-  } else if (sameBuffer(searching, buffer)) {
+  } else if (searching === key) {
     showSearching();
   } else {
-    runSuggestions(buffer).catch(showError);
+    runSuggestions(request, key).catch(showError);
   }
 }
 
@@ -26,6 +43,7 @@ export function showSuggestions(buffer) {
 export function abortSuggestions() {
   latest.suggest.abort();
   searching = null;
+  wanted = null;
 }
 
 export function applySuggestion(item) {
@@ -40,38 +58,39 @@ export function applySuggestion(item) {
 
 function showSearching() {
   $("suggestions").hidden = false;
-  $("suggestions-note").textContent = "Searching paddings and swizzles on the recorded addresses...";
+  $("suggestions-note").textContent = "Searching paddings, swizzles, and column layouts on the recorded addresses...";
+  $("suggestion-facts").replaceChildren();
   $("suggestion-list").replaceChildren();
 }
 
-async function runSuggestions(buffer) {
+async function runSuggestions(request, key) {
   const traceId = state.traceId;
   state.suggestions = null;
+  state.suggestionKey = null;
   state.suggestionError = null;
-  searching = buffer;
+  searching = key;
   showSearching();
   let answer;
   try {
-    answer = await latest.suggest.run((signal) =>
-      getJSON("/api/suggest", { id: traceId, start: buffer.start, size: buffer.size }, signal),
-    );
+    answer = await latest.suggest.run((signal) => getJSON("/api/suggest", { id: traceId, ...request }, signal));
   } catch (error) {
-    if (!isAbort(error) && sameBuffer(state.buffer, buffer)) {
+    if (!isAbort(error) && wanted === key) {
       $("suggestions-note").textContent = error.message;
       state.suggestionError = error.message;
       renderDiagnosis();
     }
     return;
   } finally {
-    if (searching === buffer) {
+    if (searching === key) {
       searching = null;
     }
   }
-  if (traceId !== state.traceId || !sameBuffer(state.buffer, buffer)) {
+  if (traceId !== state.traceId || wanted !== key) {
     return;
   }
-  // The list stays known for the buffer, and it appears once a shared instruction is selected.
+  // The list stays known for the search, and it appears once a shared instruction is selected.
   state.suggestions = answer;
+  state.suggestionKey = key;
   if (state.selected?.space === "shared") {
     renderSuggestions();
   }
@@ -83,15 +102,18 @@ function renderSuggestions() {
   const list = $("suggestion-list");
   list.replaceChildren();
   renderDiagnosis();
-  const caution = state.selected?.data_dependent
-    ? " These conflicts follow the values that the kernel reads, therefore a fix ranked on this recording may help less on other inputs."
-    : "";
+  const facts = $("suggestion-facts");
+  facts.replaceChildren();
+  for (const line of format.searchFacts(suggestions)) {
+    const item = document.createElement("li");
+    item.textContent = line;
+    facts.append(item);
+  }
   if (suggestions.found === 0) {
-    $("suggestions-note").textContent = `No padding or swizzle lowers the excess wavefronts of this buffer.${caution}`;
+    $("suggestions-note").textContent = format.sentence(suggestions.note);
     return;
   }
-  $("suggestions-note").textContent =
-    `${suggestions.found} changes lower the excess. The best ones come first.${caution}`;
+  $("suggestions-note").textContent = `${format.count(suggestions.found)} changes lower the excess. The best ones come first.`;
   for (const item of suggestions.changes) {
     const entry = document.createElement("li");
     const button = document.createElement("button");

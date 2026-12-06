@@ -6,6 +6,7 @@ import pathlib
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 
 from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, version_text
@@ -30,6 +31,14 @@ PREDICTIONS = (
 
 class ValidationError(RuntimeError):
     """A step of the GPU check failed."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckRows:
+    """The launch number of each trace file of a GPU check, with the rows of each launch."""
+
+    launches: dict[pathlib.Path, int]
+    rows: dict[int, list[dict]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,14 +144,17 @@ def validate_against_nsight(
     tools: Toolchain | None = None,
     random_count: int = 0,
     seed: int = 0,
+    progress: Callable[[str], None] | None = None,
 ) -> pathlib.Path:
     """Run the GPU check and return the path of its summary.
 
     With `random_count`, the run adds that many random lane patterns of `seed`
     for the plain loads and stores and as many for ldmatrix and cp.async, after
     the fixed cases. These test the model on patterns that played no part in
-    fitting it.
+    fitting it. `progress` hears the name of each stage as it starts: recording,
+    nsight, and comparing.
     """
+    progress = progress or _quiet
     tools = tools or find_toolchain()
     driver = Driver()
     arch = arch or driver.arch()
@@ -151,6 +163,7 @@ def validate_against_nsight(
     driver.close()
     check_versions(tools, supported)
     out_dir.mkdir(parents=True, exist_ok=True)
+    progress("recording")
     build = build_recorder(out_dir / "build", arch, tools, cache=cache_folder())
     cubin = out_dir / f"bench-{arch}.cubin"
     cubin.write_bytes(calibration.compile_kernels(arch, tools, out_dir / "bench.cu"))
@@ -179,7 +192,9 @@ def validate_against_nsight(
         ]
         return _write_validation_files(out_dir, lines, [], [])
     report = out_dir / "ncu" / "bench.ncu-rep"
+    progress("nsight")
     _profile_with_ncu(tools, command, report)
+    progress("comparing")
     kernels = counter_comparison.read_report(report)
     counter_comparison.dump_source_counters(kernels, out_dir / "ncu-metrics.json")
     launches, problems = pair_launches(traces, kernels, random_count, seed)
@@ -211,12 +226,15 @@ def validate_program(
     kernel: str = "",
     arch: str | None = None,
     tools: Toolchain | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> pathlib.Path:
     """Record a program, profile it with Nsight Compute, and compare the two launch by launch.
 
     Both tools see every CTA of each launch of the kernels whose names hold `kernel`,
     so a small run of the program keeps the check fast. Returns the path of the summary.
+    `progress` hears the name of each stage as it starts, as for the bench.
     """
+    progress = progress or _quiet
     tools = tools or find_toolchain()
     if tools.ncu is None:
         raise ValidationError(
@@ -229,6 +247,7 @@ def validate_program(
     driver.close()
     check_versions(tools, supported)
     out_dir.mkdir(parents=True, exist_ok=True)
+    progress("recording")
     build = build_recorder(out_dir / "build", arch, tools, cache=cache_folder())
     record_dir = out_dir / "record"
     if capture.record_command(command, build, record_dir, ctas=(0, 1 << 30), kernel=kernel) != 0:
@@ -241,7 +260,9 @@ def validate_program(
     traces = [Trace.load(path) for path in paths]
     names = [str(trace.metadata.get("kernel", "")) for trace in traces]
     report = out_dir / "ncu" / "program.ncu-rep"
+    progress("nsight")
     _profile_with_ncu(tools, command, report, kernel)
+    progress("comparing")
     kernels = counter_comparison.read_report(report)
     counter_comparison.dump_source_counters(kernels, out_dir / "ncu-metrics.json")
     launches, problems = _match_launch(traces, kernels, names, names)
@@ -268,6 +289,10 @@ def validate_program(
     return _write_validation_files(out_dir, lines, rows, [])
 
 
+def _quiet(stage: str) -> None:
+    """Hear the stages of a check without a word, for a caller that asks for none."""
+
+
 def summary_path(trace_path: pathlib.Path) -> pathlib.Path | None:
     """Return the validation.json of the GPU check that wrote a trace, or None for no check.
 
@@ -280,25 +305,19 @@ def summary_path(trace_path: pathlib.Path) -> pathlib.Path | None:
     return summary if summary.is_file() else None
 
 
-def measured_counts(
-    trace_path: pathlib.Path, kernel: str
-) -> dict[tuple[int, str], tuple[float | None, str]] | None:
-    """Return the Nsight Compute counts of a checked trace by offset and quantity, with its SASS.
+def read_check_rows(summary: pathlib.Path) -> CheckRows | None:
+    """Return the launches and rows of the GPU check of a summary, or None without a list of rows.
 
-    The check numbers its launches in the order of its trace files, and each row
-    names its kernel, which must be the kernel of the trace. A trace of no check,
-    or of a summary without a list of rows, gives None.
+    The check numbers its launches in the order of its trace files in record/.
     """
-    summary = summary_path(trace_path)
-    if summary is None:
-        return None
-    siblings = sorted(
-        (path for path in trace_path.parent.glob("trace-*.npz") if TRACE_NAME.fullmatch(path.stem)),
+    traces = sorted(
+        (
+            path
+            for path in (summary.parent / "record").glob("trace-*.npz")
+            if TRACE_NAME.fullmatch(path.stem)
+        ),
         key=lambda path: int(path.stem.split("-")[1]),
     )
-    if trace_path not in siblings:
-        return None
-    launch = siblings.index(trace_path)
     try:
         data = json.loads(summary.read_text())
     except (OSError, ValueError, RecursionError):
@@ -308,10 +327,30 @@ def measured_counts(
     rows = data.get("rows") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         return None
-    found: dict[tuple[int, str], tuple[float | None, str]] = {}
+    by_launch: dict[int, list[dict]] = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("launch") != launch:
-            continue
+        if isinstance(row, dict) and isinstance(row.get("launch"), int):
+            by_launch.setdefault(row["launch"], []).append(row)
+    return CheckRows({path: launch for launch, path in enumerate(traces)}, by_launch)
+
+
+def measured_counts(
+    trace_path: pathlib.Path, kernel: str, check: CheckRows | None = None
+) -> dict[tuple[int, str], tuple[float | None, str]] | None:
+    """Return the Nsight Compute counts of a checked trace by offset and quantity, with its SASS.
+
+    Each row names its kernel, which must be the kernel of the trace. A trace of no
+    check, or of a summary without a list of rows, gives None. `check` gives the rows
+    that read_check_rows read before, which spares reading the summary for each trace.
+    """
+    summary = summary_path(trace_path)
+    if summary is None:
+        return None
+    check = check or read_check_rows(summary)
+    if check is None or trace_path not in check.launches:
+        return None
+    found: dict[tuple[int, str], tuple[float | None, str]] = {}
+    for row in check.rows.get(check.launches[trace_path], []):
         offset, quantity, nsight = row.get("offset"), row.get("quantity"), row.get("nsight")
         # Nsight Compute names a C++ kernel with its signature, the recorder without it.
         name = row.get("kernel")

@@ -6,6 +6,8 @@ from lanescope.nsight import calibration
 
 # The recorder keeps from 1 to 2**26 records per launch and ignores any other capacity.
 MAX_CAPACITY = 1 << 26
+# The transposes of the bench move tiles of 32 by 32 floats.
+TRANSPOSE_TILE = 32
 
 
 # argparse names the parser function in its message for a ValueError and drops the
@@ -41,6 +43,14 @@ def positive_count(text: str) -> int:
     return _bounded_integer(text, 1, math.inf, "expected a count of one or more")
 
 
+def transpose_size(text: str) -> int:
+    """Parse a positive multiple of the transpose tile."""
+    value = _bounded_integer(text, 1, math.inf, "expected a positive multiple of 32")
+    if value % TRANSPOSE_TILE:
+        raise argparse.ArgumentTypeError("expected a positive multiple of 32")
+    return value
+
+
 def matmul_size(text: str) -> int:
     """Parse a positive multiple of the matmul tile."""
     value = _bounded_integer(text, 1, math.inf, "expected a positive multiple of 64")
@@ -57,8 +67,11 @@ def capacity(text: str) -> int:
 
 
 def buffer(text: str) -> layouts.Buffer:
-    """Parse START:SIZE into a shared buffer."""
-    start, length = _integer_pair(text, ":")
+    """Parse START:SIZE, or START+SIZE as suggest prints it, into a shared buffer."""
+    if "+" in text and ":" not in text:
+        start, length = _integer_pair(text, "+")
+    else:
+        start, length = _integer_pair(text, ":")
     try:
         return layouts.Buffer(start, length)
     except ValueError as error:

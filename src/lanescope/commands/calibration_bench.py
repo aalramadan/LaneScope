@@ -2,7 +2,12 @@ import argparse
 import pathlib
 
 from lanescope.commands import argument_types
+from lanescope.cuda.driver import Driver
 from lanescope.nsight import calibration
+
+# bench build writes the kernels here, and bench run and bench time read them from here.
+DEFAULT_CUBIN = pathlib.Path("bench.cubin")
+CUBIN_HELP = f"kernels for this GPU from bench build, {DEFAULT_CUBIN} by default"
 
 
 def add_parsers(commands: argparse._SubParsersAction) -> None:
@@ -12,26 +17,25 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     listing = steps.add_parser("list", help="print every case in launch order")
     listing.set_defaults(run=_list_cases)
     compiling = steps.add_parser("build", help="compile the kernels with NVRTC, without a GPU")
-    compiling.add_argument("--arch", required=True, help="such as sm_89")
+    compiling.add_argument("--arch", help="such as sm_89, the local GPU by default")
     compiling.add_argument(
-        "--out", type=pathlib.Path, required=True, help="cubin file, with its .cu source beside it"
+        "--out",
+        type=pathlib.Path,
+        default=DEFAULT_CUBIN,
+        help=f"cubin file, with its .cu source beside it, {DEFAULT_CUBIN} by default",
     )
     compiling.set_defaults(run=_compile_kernels)
     running = steps.add_parser("run", help="run every case once on the local GPU")
-    running.add_argument(
-        "--cubin", type=pathlib.Path, required=True, help="kernels for this GPU from bench build"
-    )
+    running.add_argument("--cubin", type=pathlib.Path, default=DEFAULT_CUBIN, help=CUBIN_HELP)
     add_random_options(running)
     running.set_defaults(run=_run_cases)
     timing = steps.add_parser(
         "time", help="time the transposes and the matmuls with their plain and changed layouts"
     )
-    timing.add_argument(
-        "--cubin", type=pathlib.Path, required=True, help="kernels for this GPU from bench build"
-    )
+    timing.add_argument("--cubin", type=pathlib.Path, default=DEFAULT_CUBIN, help=CUBIN_HELP)
     timing.add_argument(
         "--size",
-        type=argument_types.positive_count,
+        type=argument_types.transpose_size,
         default=8192,
         help="rows and columns of the matrix, a multiple of 32",
     )
@@ -71,19 +75,34 @@ def _compile_kernels(args: argparse.Namespace) -> int:
     source = args.out.with_suffix(".cu")
     if source == args.out:
         raise ValueError(f"{source} names the source, so name the cubin such as bench.cubin")
-    args.out.write_bytes(calibration.compile_kernels(args.arch, source_path=source))
+    arch = args.arch
+    if arch is None:
+        driver = Driver()
+        arch = driver.arch()
+        driver.close()
+    args.out.write_bytes(calibration.compile_kernels(arch, source_path=source))
     print(f"wrote {args.out}")
     print(f"wrote {source}")
     return 0
 
 
 def _run_cases(args: argparse.Namespace) -> int:
-    calibration.run_calibration(args.cubin, args.random, args.seed)
+    calibration.run_calibration(_built_cubin(args.cubin), args.random, args.seed)
     return 0
 
 
+def _built_cubin(path: pathlib.Path) -> pathlib.Path:
+    """Return the cubin that bench build wrote, or raise ValueError that names that step."""
+    if not path.is_file():
+        build = "" if path == DEFAULT_CUBIN else f" --out {path}"
+        raise ValueError(
+            f"{path} does not exist. lanescope bench build{build} writes it for the local GPU."
+        )
+    return path
+
+
 def _time_layouts(args: argparse.Namespace) -> int:
-    times = calibration.time_transposes(args.cubin, args.size, args.repeats)
+    times = calibration.time_transposes(_built_cubin(args.cubin), args.size, args.repeats)
     print(f"{args.size} x {args.size} float matrix, {args.repeats} launches per kernel")
     print(f"{'kernel':20} {'ms':>8} {'GB/s':>8} {'speedup':>8}")
     for time in times:

@@ -1,12 +1,21 @@
 import argparse
+import json
 import pathlib
+import sys
 
 from lanescope.commands import argument_types, calibration_bench
 from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, version_text
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.nsight import installer
-from lanescope.nsight.validate import validate_against_nsight, validate_program
+from lanescope.nsight.validate import SUMMARY, validate_against_nsight, validate_program
+
+# What validate says on stderr as each stage of the check starts.
+STAGES = {
+    "recording": "recording every access of the run under Compute Sanitizer (stage 1 of 3)",
+    "nsight": "measuring the same run with Nsight Compute (stage 2 of 3)",
+    "comparing": "comparing the counts of LaneScope with those of Nsight Compute (stage 3 of 3)",
+}
 
 
 def add_parsers(commands: argparse._SubParsersAction) -> None:
@@ -58,14 +67,28 @@ def _validate(args: argparse.Namespace) -> int:
     if command and args.random:
         raise ValueError("random lane patterns apply only to the bench, not to a program")
     if command:
-        summary = validate_program(args.out, command, args.kernel, args.arch)
+        summary = validate_program(args.out, command, args.kernel, args.arch, progress=_say_stage)
     else:
         summary = validate_against_nsight(
-            args.out, args.arch, random_count=args.random, seed=args.seed
+            args.out, args.arch, random_count=args.random, seed=args.seed, progress=_say_stage
         )
     print(summary.read_text())
+    print(_verdict(summary.parent / SUMMARY))
     print(f"wrote {summary}")
     return 0
+
+
+def _say_stage(stage: str) -> None:
+    print(f"lanescope: {STAGES[stage]}", file=sys.stderr, flush=True)
+
+
+def _verdict(rows_file: pathlib.Path) -> str:
+    """Return the one line that sums up a check from the rows it wrote."""
+    rows = json.loads(rows_file.read_text())["rows"]
+    if not rows:
+        return "LaneScope compared no instruction counts with Nsight Compute. The report says why."
+    matched = sum(bool(row["matches"]) for row in rows)
+    return f"LaneScope matches Nsight Compute in {matched:,} of {len(rows):,} instruction counts."
 
 
 def _gpu_info(args: argparse.Namespace) -> int:

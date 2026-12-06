@@ -68,25 +68,35 @@ class View:
 
 
 def render_summary_text(
-    data: dict, unit: str = "wavefronts", limit: int = 10, order: str = "extra"
+    data: dict,
+    unit: str = "wavefronts",
+    limit: int = 10,
+    order: str = "extra",
+    full_names: bool = False,
 ) -> str:
     """Return a summary as text: the totals, the worst kernels, the worst lines, and a next step.
 
     With kernel times, the table of kernels gives the time of each and its part of the
     kernel time of its run, and `order` "time" ranks the kernels by their time.
+    `full_names` names each kernel with its template arguments in full.
     """
-    return render_text(summary_view(data, unit, limit, order))
+    return render_text(summary_view(data, unit, limit, order, full_names))
 
 
 def render_summary_markdown(
-    data: dict, unit: str = "wavefronts", limit: int = 10, order: str = "extra"
+    data: dict,
+    unit: str = "wavefronts",
+    limit: int = 10,
+    order: str = "extra",
+    full_names: bool = False,
 ) -> str:
     """Return a summary as GitHub Markdown with the numbers of its text."""
-    return render_markdown(summary_view(data, unit, limit, order))
+    return render_markdown(summary_view(data, unit, limit, order, full_names))
 
 
-def summary_view(data: dict, unit: str, limit: int, order: str) -> View:
+def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool = False) -> View:
     """Return what the text and the Markdown of a summary show."""
+    name = "full_name" if full_names else "name"
     memory, noun, cause = UNITS[unit]
     kernels = data["kernels"]
     instances = sum(len(kernel["instances"]) for kernel in kernels)
@@ -128,12 +138,12 @@ def summary_view(data: dict, unit: str, limit: int, order: str) -> View:
                 f"{cause} add {total['excessive']:,} of them ({share}).",
             )
         )
-    view.tables.append(_kernel_table(data, unit, limit, by_time, run_totals))
+    view.tables.append(_kernel_table(data, unit, limit, by_time, run_totals, name))
     lines = [line for line in data["lines"] if line["unit"] == unit]
     if not lines:
         view.closing += [(f"No line adds extra {noun}.",), *timing]
         return view
-    view.tables.append(_line_table(data, lines, unit, limit))
+    view.tables.append(_line_table(data, lines, unit, limit, name))
     worst = lines[0]
     step = "lanes" if worst["data_dependent"] or unit == "sectors" else "suggest"
     action = "shows its threads" if step == "lanes" else "ranks its fixes"
@@ -151,7 +161,7 @@ def summary_view(data: dict, unit: str, limit: int, order: str) -> View:
 
 
 def _kernel_table(
-    data: dict, unit: str, limit: int, by_time: bool, run_totals: dict[str, int]
+    data: dict, unit: str, limit: int, by_time: bool, run_totals: dict[str, int], name: str
 ) -> Table:
     memory, noun, _ = UNITS[unit]
     if by_time:
@@ -182,7 +192,7 @@ def _kernel_table(
                 "-" if time_ns is None else percent(time_ns, run_totals.get(kernel["run"], 0)),
             ]
         mark = f"({several:,} instances)" if several > 1 else ""
-        table.rows.append([*row, Code(kernel["name"], mark)])
+        table.rows.append([*row, Code(kernel[name], mark)])
     if len(ranked) > limit:
         table.under.append((f"and {_plural(len(ranked) - limit, 'more kernel')}",))
     if not by_time:
@@ -207,7 +217,7 @@ def _left_out_kernels(kernels: list[dict], unit: str, memory: str) -> list[Sente
     return [sentence]
 
 
-def _line_table(data: dict, lines: list[dict], unit: str, limit: int) -> Table:
+def _line_table(data: dict, lines: list[dict], unit: str, limit: int, name: str) -> Table:
     noun = UNITS[unit][1]
     table = Table(
         f"Lines by extra {noun}",
@@ -230,12 +240,12 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int) -> Table:
                 percent(line["excessive"], line["kernel_achieved"]),
                 f"{line['launches']:,}",
                 Code(_place(line), MARK if line["data_dependent"] else ""),
-                Code(line["name"]),
+                Code(line[name]),
             ]
         )
     found = data["line_counts"][unit]
     if found > limit:
-        table.under.append((f"and {_plural(found - limit, 'more line')}",))
+        table.under.append(_more_lines(found - limit, limit, len(lines)))
     if any(line["data_dependent"] for line in lines[:limit]):
         table.footnotes.append(
             (
@@ -244,6 +254,19 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int) -> Table:
             )
         )
     return table
+
+
+def _more_lines(more: int, limit: int, kept: int) -> Sentence:
+    """Return the line under the table of lines that counts the lines it leaves out.
+
+    The line names the --limit that lists them, up to the `kept` lines of the summary.
+    """
+    listed = "them" if limit + more <= kept else f"{kept - limit:,} of them"
+    return (
+        f"and {_plural(more, 'more line')} (",
+        Code(f"--limit {min(limit + more, kept)}"),
+        f" lists {listed})",
+    )
 
 
 def _timing_step(data: dict) -> list[Sentence]:

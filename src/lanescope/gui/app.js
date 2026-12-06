@@ -61,7 +61,7 @@ function bindEvents() {
   for (const input of document.querySelectorAll('input[name="kind"]')) {
     input.addEventListener("change", onKindChanged);
   }
-  for (const id of ["pad-row", "pad-bytes", "swizzle-bits", "swizzle-base", "swizzle-shift"]) {
+  for (const id of ["pad-row", "pad-bytes", "swizzle-bits", "swizzle-base", "swizzle-shift", "columns-row", "columns-element"]) {
     $(id).addEventListener("input", onControlsChanged);
   }
   for (const id of ["buffer-start", "buffer-size"]) {

@@ -72,12 +72,12 @@ function fixLine(advice) {
     return line;
   }
   if (!suggestions || !sameBuffer(suggestions.buffer, state.buffer)) {
-    what.textContent = state.suggestionError || "Looking for a padding or a swizzle that removes the conflicts...";
+    what.textContent = state.suggestionError || "Looking for a layout of the buffer that removes the conflicts...";
     return line;
   }
   const [item] = suggestions.changes;
   if (!item) {
-    what.textContent = "No padding or swizzle of this buffer lowers its extra passes.";
+    what.textContent = "No padding, swizzle, or column layout of this buffer lowers its extra passes.";
     return line;
   }
   what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item)}.`;

@@ -1154,6 +1154,19 @@ input[type="range"] {
   font-size: 11.5px;
 }
 
+.suggestion-facts {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}
+
+.suggestion-facts:empty {
+  display: none;
+}
+
+.suggestion-facts li + li {
+  margin-top: 4px;
+}
+
 .suggestion-list {
   margin: 0;
   padding: 0;

@@ -195,7 +195,10 @@ def test_a_listing_cut_at_its_limit_says_so_in_the_picker(browser, tmp_path, ser
         page = context.new_page()
         page.goto(f"http://localhost:{server.server_address[1]}/")
         last = page.locator("#trace-select option").last
-        expect(last).to_have_text("Only the first 2 trace files are listed")
+        expect(last).to_have_text(
+            f"Only the first 2 trace files of {tmp_path.name} are listed. "
+            "The summary opens the others."
+        )
         assert last.get_attribute("disabled") is not None
         context.close()
 
@@ -781,3 +784,54 @@ def test_the_card_names_the_header_line_of_an_inlined_instruction(
         expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
         expect(origin).to_be_hidden()
         context.close()
+
+
+def test_a_ranked_column_layout_runs_its_whatif_and_shows_its_code(page):
+    page.locator("#trace-select").select_option("0/columns.npz")
+    fixes = page.locator("#suggestion-list button")
+    expect(fixes.first).to_contain_text("store the 32 rows of 128 bytes by columns of 4-byte")
+    expect(page.locator("#diagnosis .fix-line")).to_contain_text(
+        "Fix by storing the 32 rows of 128 bytes by columns of 4-byte elements."
+    )
+    fixes.first.click()
+    expect(page.locator("#result .hero .figure")).to_have_text("0")
+    expect(page.locator('input[name="kind"][value="columns"]')).to_be_checked()
+    assert page.locator("#columns-row").input_value() == "128"
+    assert page.locator("#columns-element").input_value() == "4"
+    code = page.locator("#code-forms")
+    expect(code).to_contain_text("i % 32 * 32 + i / 32")
+    expect(code).to_contain_text("__shared__ T tile[32][32];")
+    expect(page.locator("#diagnosis .primary-button")).to_have_text("Hide the fix")
+
+
+def test_the_fix_form_offers_a_column_layout_with_its_row_and_element(page):
+    page.locator('input[name="kind"][value="columns"]').check(force=True)
+    expect(page.locator("#columns-controls")).to_be_visible()
+    expect(page.locator("#columns-note")).to_contain_text("Stores the 32 rows of 128 B")
+    expected = predicted_excess(layouts.ColumnMajor(128, 4, 32))
+    expect(page.locator("#result .hero .figure")).to_have_text(expected)
+    page.locator("#columns-row").select_option("256")
+    expected = predicted_excess(layouts.ColumnMajor(256, 4, 16))
+    expect(page.locator("#result .hero .figure")).to_have_text(expected)
+    expect(page.locator("#code-forms")).to_contain_text("__shared__ T tile[64][16];")
+
+
+def test_the_ranked_fixes_name_the_buffer_that_the_search_passed_over(page):
+    page.locator("#trace-select").select_option("0/cleared.npz")
+    expect(page.locator("#lanes-title")).to_have_text(re.compile(r"^0x120"))
+    expect(page.locator("#suggestion-list button").first).to_be_visible()
+    assert page.locator("#buffer-size").input_value() == "4096"
+    facts = page.locator("#suggestion-facts li")
+    expect(facts.first).to_have_text(
+        "The larger buffer at 0x0 of 4,496 B, which the instruction at 0x120 and those that "
+        "overlap it reach, removes 3,072 excess wavefronts, against 3,968 in this one."
+    )
+    expect(facts).to_have_count(1)
+
+
+def test_a_search_without_a_fix_says_how_many_changes_it_tried(page):
+    page.locator("#trace-select").select_option("0/bytes.npz")
+    note = page.locator("#suggestions-note")
+    expect(note).to_have_text(
+        re.compile(r"^None of the [\d,]+ paddings, swizzles, and column layouts tried lowers")
+    )

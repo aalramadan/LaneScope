@@ -1,6 +1,7 @@
 import collections
 import contextlib
 import dataclasses
+import errno
 import http.server
 import json
 import pathlib
@@ -40,6 +41,8 @@ SUGGESTIONS = 8
 # The shared memory of current GPUs holds at most 228 KB per CTA, so a buffer that
 # ends above 1 MiB is a typing error, and its search would run for hours.
 MAX_BUFFER_END = 1 << 20
+# Compute capabilities 9.0 and 10.0 give a block up to 227 KB of shared memory, the most of any GPU.
+MAX_BLOCK_SHARED = 227 * 1024
 WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
 STOP_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
@@ -72,6 +75,22 @@ class Listed:
 
 
 @dataclasses.dataclass(frozen=True)
+class LoadedTrace:
+    """A trace in memory with its overview and the fix searches that the page asked for."""
+
+    trace: Trace
+    overview: dict
+    searches: dict[tuple[Buffer | None, int | None], dict] = dataclasses.field(default_factory=dict)
+
+    def suggest(self, buffer: Buffer | None, pc: int | None) -> dict:
+        """Return the ranked fixes of a buffer or of the buffer that an instruction suggests."""
+        key = (buffer, pc)
+        if key not in self.searches:
+            self.searches[key] = trace_reports.suggest(self.trace, buffer, pc, SUGGESTIONS)
+        return self.searches[key]
+
+
+@dataclasses.dataclass(frozen=True)
 class SummaryFile:
     """One trace file of a summary, with its run and the stamp that its facts belong to."""
 
@@ -95,7 +114,9 @@ class Library:
     ) -> None:
         self.roots = [path.resolve() for path in paths]
         self._listed: dict[str, Listed] = {}
-        self._cache: collections.OrderedDict[tuple, tuple[Trace, dict]] = collections.OrderedDict()
+        self._cache: collections.OrderedDict[tuple, LoadedTrace] = collections.OrderedDict()
+        self._file_facts: dict[pathlib.Path, tuple[tuple[int, int], dict]] = {}
+        self._checks: dict[pathlib.Path, tuple[tuple, validate.CheckRows | None]] = {}
         self._lock = threading.Lock()
         self._background = background
         self._processes = processes
@@ -104,40 +125,79 @@ class Library:
         self._closed = threading.Event()
 
     def listing(self) -> dict:
-        """Return every trace file under the roots, at most MAX_LISTED of them."""
+        """Return the trace files under the roots, at most MAX_LISTED shared fairly among them.
+
+        Each root gets an equal part of the cap, and the part that a small root leaves goes
+        to the others. `cut` names each folder whose list stops early, with the files listed.
+        The facts of each file stay in memory until its size or its change time moves.
+        """
+        bases = [_base(root) for root in self.roots]
+        labels = _root_labels(bases)
+        candidates = [_trace_files(root) for root in self.roots]
+        shares = _fair_shares([len(paths) for paths in candidates], MAX_LISTED)
         found: dict[str, tuple[Listed, dict]] = {}
-        truncated = False
-        for index, root in enumerate(self.roots):
-            if root.is_file():
-                candidates = [root] if root.suffix == ".npz" else []
-                base = root.parent
-            else:
-                candidates = _trace_files(root) if root.is_dir() else []
-                base = root
-            for path in candidates:
-                if len(found) == MAX_LISTED:
-                    truncated = True
-                    break
-                facts = _file_facts(path)
+        cut = []
+        seen: set[pathlib.Path] = set()
+        for index, (base, label, paths, share) in enumerate(
+            zip(bases, labels, candidates, shares, strict=True)
+        ):
+            if share < len(paths):
+                cut.append({"folder": label, "listed": share})
+            for path in paths[:share]:
+                seen.add(path)
+                facts = self._listed_facts(path)
                 if facts is None:
                     continue
                 relative = path.relative_to(base).as_posix()
-                item = Listed(f"{index}/{relative}", path, path.name, _folder(base, path))
+                item = Listed(f"{index}/{relative}", path, path.name, _folder(label, base, path))
                 found[item.id] = (item, facts)
         with self._lock:
             self._listed = {key: item for key, (item, _) in found.items()}
+            for path in [path for path in self._file_facts if path not in seen]:
+                del self._file_facts[path]
         kernels = [facts["kernel"] for _, facts in found.values() if facts["kernel"]]
         names = kernel_names.readable(kernels)
-        for _, facts in found.values():
+        traces = []
+        for item, facts in found.values():
             kernel = facts["kernel"]
-            facts["kernel_name"] = kernel_names.short_name(names[kernel]) if kernel else None
-        return {
-            "traces": [
-                {"id": item.id, "name": item.name, "folder": item.folder} | facts
-                for item, facts in found.values()
-            ],
-            "truncated": truncated,
-        }
+            short = kernel_names.short_name(names[kernel]) if kernel else None
+            traces.append(
+                {"id": item.id, "name": item.name, "folder": item.folder}
+                | facts
+                | {"kernel_name": short}
+            )
+        return {"traces": traces, "truncated": bool(cut), "cut": cut}
+
+    def _check_rows(self, summary_file: pathlib.Path | None) -> validate.CheckRows | None:
+        """Return the rows of a GPU check, read again only when its summary or its traces change."""
+        if summary_file is None:
+            return None
+        key = (_stamp(summary_file), _stamp(summary_file.parent / "record"))
+        with self._lock:
+            known = self._checks.get(summary_file)
+        if known is not None and known[0] == key:
+            return known[1]
+        rows = validate.read_check_rows(summary_file)
+        with self._lock:
+            self._checks[summary_file] = (key, rows)
+        return rows
+
+    def _listed_facts(self, path: pathlib.Path) -> dict | None:
+        """Return the facts of a listed file, read again only when the file changed."""
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            known = self._file_facts.get(path)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        facts = _file_facts(path)
+        if facts is not None:
+            with self._lock:
+                self._file_facts[path] = (stamp, facts)
+        return facts
 
     def summary(self) -> dict:
         """Return the summary of every trace under the roots, or its progress while it runs."""
@@ -177,11 +237,9 @@ class Library:
 
     def _summed_files(self) -> list[SummaryFile]:
         found: list[SummaryFile] = []
-        bases = [root.parent if root.is_file() else root for root in self.roots]
-        names = [base.name for base in bases]
-        for index, (root, base) in enumerate(zip(self.roots, bases, strict=True)):
-            # Two folders of the same name, such as a/out and b/out, keep apart by their paths.
-            name = str(base) if names.count(base.name) > 1 else base.name
+        bases = [_base(root) for root in self.roots]
+        labels = _root_labels(bases)
+        for index, (root, base, name) in enumerate(zip(self.roots, bases, labels, strict=True)):
             for path in summary.trace_files(root, summary.MAX_TRACES - len(found)):
                 try:
                     stat = path.stat()
@@ -231,7 +289,7 @@ class Library:
         if relative.startswith("/") or any(part.startswith(".") for part in parts):
             return None
         root = self.roots[int(index)]
-        base = root.parent if root.is_file() else root
+        base = _base(root)
         path = base.joinpath(*parts)
         if root.is_file() and path != root:
             return None
@@ -240,16 +298,13 @@ class Library:
             return None
         if path.suffix != ".npz" or not path.is_file() or set(parts) & summary.SKIPPED_FOLDERS:
             return None
-        return Listed(trace_id, path, path.name, _folder(base, path))
+        label = _root_labels([_base(other) for other in self.roots])[int(index)]
+        return Listed(trace_id, path, path.name, _folder(label, base, path))
 
-    def load(self, trace_id: str) -> tuple[Trace, dict]:
-        """Return a listed trace with its overview, from memory while the file is unchanged."""
+    def load(self, trace_id: str) -> LoadedTrace:
+        """Return a trace of the roots with its overview, from memory while its file is the same."""
         with self._lock:
             item = self._listed.get(trace_id)
-        if item is None:
-            self.listing()
-            with self._lock:
-                item = self._listed.get(trace_id)
         if item is None:
             item = self._resolve(trace_id)
         if item is None:
@@ -266,8 +321,9 @@ class Library:
         except FileNotFoundError:
             self.listing()
             raise NotFound(f"the trace {trace_id} no longer exists") from None
-        counts = validate.measured_counts(item.path, str(trace.metadata.get("kernel", "")))
-        entry = (trace, _with_measurements(trace_reports.overview(trace), counts))
+        kernel = str(trace.metadata.get("kernel", ""))
+        counts = validate.measured_counts(item.path, kernel, self._check_rows(checked))
+        entry = LoadedTrace(trace, _with_measurements(trace_reports.overview(trace), counts))
         with self._lock:
             self._cache[key] = entry
             while len(self._cache) > MAX_CACHED:
@@ -416,8 +472,7 @@ def answer_get(library: Library, path: str, query: dict[str, str]) -> dict:
     route = TRACE_ROUTES.get(path)
     if route is None:
         raise NotFound(f"no route {path}")
-    trace, overview = library.load(_required_parameter(query, "id"))
-    return route(trace, overview, query)
+    return route(library.load(_required_parameter(query, "id")), query)
 
 
 def answer_post(library: Library, path: str, body: object) -> dict:
@@ -426,43 +481,54 @@ def answer_post(library: Library, path: str, body: object) -> dict:
         raise NotFound(f"no route {path}")
     if not isinstance(body, dict):
         raise ValueError("the request body must be a JSON object")
-    trace, overview = library.load(_field(body, "id", str))
+    loaded = library.load(_field(body, "id", str))
     bounds = _field(body, "buffer", dict)
     buffer = _buffer(_field(bounds, "start", int), _field(bounds, "size", int))
-    return _whatif(trace, overview, buffer, body)
+    return _whatif(loaded.trace, loaded.overview, buffer, body)
 
 
-def _trace_route(trace: Trace, overview: dict, query: dict[str, str]) -> dict:
-    return overview
+def _trace_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
+    return loaded.overview
 
 
-def _patterns_route(trace: Trace, overview: dict, query: dict[str, str]) -> dict:
+def _patterns_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
     return trace_reports.patterns(
-        trace, _integer(query, "pc"), _space(_required_parameter(query, "space"))
+        loaded.trace, _integer(query, "pc"), _space(_required_parameter(query, "space"))
     )
 
 
-def _access_route(trace: Trace, overview: dict, query: dict[str, str]) -> dict:
-    return trace_reports.access(trace, _integer(query, "row"))
+def _access_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
+    return trace_reports.access(loaded.trace, _integer(query, "row"))
 
 
-def _buffer_route(trace: Trace, overview: dict, query: dict[str, str]) -> dict:
+def _buffer_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
+    """Return the facts of a typed buffer, or of the buffer that the search of an instruction uses.
+
+    A search that fails, such as on a buffer that cuts through an access, leaves the range
+    of the instruction grown through the instructions that overlap it.
+    """
     if "size" in query:
         return _buffer_facts(
-            trace, _buffer(_required_parameter(query, "start"), _required_parameter(query, "size"))
+            loaded.trace,
+            _buffer(_required_parameter(query, "start"), _required_parameter(query, "size")),
         )
-    return _buffer_facts(trace, infer_buffer(trace, _integer(query, "pc")))
+    pc = _integer(query, "pc")
+    try:
+        searched = loaded.suggest(None, pc)["buffer"]
+    except ValueError:
+        return _buffer_facts(loaded.trace, infer_buffer(loaded.trace, pc))
+    return _buffer_facts(loaded.trace, Buffer(searched["start"], searched["size"]))
 
 
-def _suggest_route(trace: Trace, overview: dict, query: dict[str, str]) -> dict:
+def _suggest_route(loaded: LoadedTrace, query: dict[str, str]) -> dict:
     buffer = None
     if "size" in query:
         buffer = _buffer(_required_parameter(query, "start"), _required_parameter(query, "size"))
     pc = _integer(query, "pc") if "pc" in query else None
-    return trace_reports.suggest(trace, buffer, pc, SUGGESTIONS)
+    return loaded.suggest(buffer, pc)
 
 
-TRACE_ROUTES: dict[str, Callable[[Trace, dict, dict[str, str]], dict]] = {
+TRACE_ROUTES: dict[str, Callable[[LoadedTrace, dict[str, str]], dict]] = {
     "/api/trace": _trace_route,
     "/api/patterns": _patterns_route,
     "/api/access": _access_route,
@@ -483,10 +549,29 @@ def serve(
     missing = [str(path) for path in paths if not path.exists()]
     if missing:
         raise ValueError(f"no such file or folder: {', '.join(missing)}")
-    server = GuiServer((host, port), Library(paths, processes=processes), allowed_hosts)
-    print(f"LaneScope GUI on {server.url} (stop with Ctrl+C)", flush=True)
+    try:
+        server = GuiServer((host, port), Library(paths, processes=processes), allowed_hosts)
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        raise ValueError(
+            f"port {port} is in use, perhaps by another lanescope gui. Start this one with "
+            "another --port, such as --port 0 for any free port."
+        ) from None
+    if not any(_trace_files(root) for root in server.library.roots):
+        print(
+            f"lanescope: found no trace files in {', '.join(str(path) for path in paths)}. "
+            "lanescope record --out FOLDER -- ./my_app records a program, and "
+            "lanescope gui --demo shows the demo kernels.",
+            file=sys.stderr,
+            flush=True,
+        )
+    print(f"LaneScope GUI on {server.url} (stop with Ctrl+C)")
     if open_browser:
+        print("Opening this address in the browser.", flush=True)
         webbrowser.open(server.url)
+    else:
+        print("Open this address in a browser, or start lanescope gui with --open.", flush=True)
     # A stop by the process manager or a closed terminal ends the server as Ctrl+C
     # does, which lets the caller remove its temporary folders. A signal that the
     # caller ignores, such as SIGHUP under nohup, stays ignored.
@@ -513,6 +598,13 @@ def _interrupt(signum: int, frame: object) -> None:
 
 def _whatif(trace: Trace, overview: dict, buffer: Buffer, body: dict) -> dict:
     change = trace_reports.change_from_params(body.get("change"))
+    change.check(buffer)
+    end = buffer.end + change.extra_bytes(buffer)
+    if end > MAX_BLOCK_SHARED:
+        raise ValueError(
+            f"the changed buffer would end at byte {end:,}, beyond the {MAX_BLOCK_SHARED:,} bytes "
+            "of shared memory that a block can have on any GPU"
+        )
     data = trace_reports.whatif(trace, buffer, change)
     element = _element_bytes(_widths(trace, buffer))
     data["element_bytes"] = element
@@ -641,8 +733,40 @@ def _field(body: dict, name: str, kind: type[Field]) -> Field:
 
 
 def _trace_files(root: pathlib.Path) -> list[pathlib.Path]:
-    """Return the .npz files under a folder that the picker may list, one past its limit."""
+    """Return the .npz files of a root that the picker may list, one past its limit."""
+    if root.is_file() or not root.exists():
+        return [root] if root.suffix == ".npz" and root.is_file() else []
     return summary.trace_files(root, MAX_LISTED + 1)
+
+
+def _fair_shares(available: Sequence[int], cap: int) -> list[int]:
+    """Return how many files each root lists: equal parts of the cap, the rest to larger roots."""
+    shares = [0] * len(available)
+    left = cap
+    order = sorted(range(len(available)), key=lambda index: available[index])
+    for position, index in enumerate(order):
+        shares[index] = min(available[index], left // (len(order) - position))
+        left -= shares[index]
+    return shares
+
+
+def _base(root: pathlib.Path) -> pathlib.Path:
+    """Return the folder that the ids of a root start from: the root, or the folder of a file."""
+    return root.parent if root.is_file() else root
+
+
+def _root_labels(bases: Sequence[pathlib.Path]) -> list[str]:
+    """Return the shortest end of each folder path that tells it apart, such as a/out and b/out."""
+    labels = []
+    for base in bases:
+        others = {other for other in bases if other != base}
+        depth = 1
+        while depth < len(base.parts) and any(
+            other.parts[-depth:] == base.parts[-depth:] for other in others
+        ):
+            depth += 1
+        labels.append("/".join(base.parts[-depth:]))
+    return labels
 
 
 def _run_label(base: pathlib.Path, name: str, run: pathlib.Path) -> str:
@@ -650,9 +774,9 @@ def _run_label(base: pathlib.Path, name: str, run: pathlib.Path) -> str:
     return name if run == base else f"{name}/{run.relative_to(base).as_posix()}"
 
 
-def _folder(base: pathlib.Path, path: pathlib.Path) -> str:
+def _folder(label: str, base: pathlib.Path, path: pathlib.Path) -> str:
     parent = path.parent.relative_to(base).as_posix()
-    return base.name if parent == "." else f"{base.name}/{parent}"
+    return label if parent == "." else f"{label}/{parent}"
 
 
 def _file_facts(path: pathlib.Path) -> dict | None:

@@ -129,6 +129,7 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
     found = {
         "buffer": {"start": 0, "size": 8192},
         "data_dependent": False,
+        "ranks_dependent": False,
         "found": 1,
         "changes": [padding],
     }
@@ -148,6 +149,20 @@ def test_a_conflict_that_follows_the_input_values_says_that_fixes_may_help_less(
     ]
     page = html_report.render_trace_report(Trace.from_accesses(scatter, {"arch": "sm_89"}))
     assert "may help less on other inputs" in page
+
+
+def test_a_ranking_that_leaves_out_the_conflicts_that_follow_the_input_values_gives_no_caution():
+    keys = np.random.default_rng(7).integers(0, 1024, (16, 8, WARP_SIZE))
+    scatter = [
+        Access(0x150, Space.SHARED, Kind.STORE, 4, tuple(4 * int(k) for k in keys[cta, w]), cta, w)
+        for cta in range(16)
+        for w in range(8)
+    ]
+    transpose = demos.transpose_trace()
+    accesses = [*(transpose.access(row) for row in range(len(transpose))), *scatter]
+    page = html_report.render_trace_report(Trace.from_accesses(accesses, transpose.metadata))
+    assert "pad each 128-byte row by 4 bytes" in page
+    assert "may help less on other inputs" not in page
 
 
 def test_a_conflict_that_follows_the_input_values_without_a_fix_says_why():

@@ -29,7 +29,7 @@ export async function loadTraces() {
     $("empty-state").hidden = false;
     return;
   }
-  renderTraceSelect(listing.truncated);
+  renderTraceSelect(listing.cut);
   $("summary-button").hidden = state.traces.length < 2;
   const wanted = readHash();
   let failed = false;
@@ -148,6 +148,7 @@ export async function openTrace(id, wanted = {}) {
     bufferFromUser: false,
     result: null,
     suggestions: null,
+    suggestionKey: null,
     suggestionError: null,
   });
   showInPicker(id, overview);

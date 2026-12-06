@@ -4,6 +4,7 @@ import os
 import pathlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -12,9 +13,10 @@ import urllib.request
 import numpy as np
 import pytest
 
+import lanescope
 from lanescope import demos, mcp_server, summary
 from lanescope.cli import main
-from lanescope.commands import nsight_check, record_program
+from lanescope.commands import calibration_bench, nsight_check, record_program
 from lanescope.cuda import toolchain
 from lanescope.gui import server as gui
 from lanescope.nsight import calibration
@@ -57,11 +59,6 @@ def test_explain_json_gives_counters_for_tools(trace_path, capsys):
 def test_lanes_shows_the_bank_grid_of_the_worst_access(trace_path, capsys):
     assert main(["lanes", str(trace_path), "--pc", "0x120"]) == 0
     assert "32 wavefronts against an ideal of 1" in capsys.readouterr().out
-
-
-def test_lanes_rejects_an_unknown_pc(trace_path, capsys):
-    assert main(["lanes", str(trace_path), "--pc", "0x999"]) == 2
-    assert "no access at pc 0x999" in capsys.readouterr().err
 
 
 def test_lanes_rejects_a_row_of_another_pc(trace_path, capsys):
@@ -511,7 +508,9 @@ def test_bench_time_rejects_a_matmul_size_that_is_not_a_multiple_of_64(tmp_path,
 
 
 def test_bench_time_rejects_a_matrix_size_that_is_not_a_multiple_of_32(tmp_path, capsys):
-    assert main(["bench", "time", "--cubin", str(tmp_path / "bench.cubin"), "--size", "100"]) == 2
+    with pytest.raises(SystemExit) as stop:
+        main(["bench", "time", "--cubin", str(tmp_path / "bench.cubin"), "--size", "100"])
+    assert stop.value.code == 2
     assert "multiple of 32" in capsys.readouterr().err
 
 
@@ -964,3 +963,203 @@ def test_a_trace_command_names_the_next_step_for_a_missing_path_or_an_empty_fold
         f"lanescope: {tmp_path / 'empty'} holds no trace files. lanescope record --out "
         f"{tmp_path / 'empty'} -- ./my_app records a program into it."
     ) in capsys.readouterr().err
+
+
+def test_version_flag_prints_the_version(capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["--version"])
+    assert stop.value.code == 0
+    assert capsys.readouterr().out == f"lanescope {lanescope.__version__}\n"
+
+
+def test_lanescope_without_a_command_prints_the_help(capsys):
+    assert main([]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("usage: lanescope")
+    assert "explain" in out and "summary" in out
+
+
+def test_lanes_explains_the_letters_and_lines_of_its_grid_under_it(trace_path, capsys):
+    assert main(["lanes", str(trace_path), "--pc", "0x120"]) == 0
+    out = capsys.readouterr().out
+    grid, legend = out.split("\nkey:\n")
+    assert "words   " in grid
+    for term in ("A, B, ...", "words", "phase", "worst bank"):
+        assert f"\n  {term}" in f"\n{legend}"
+
+
+def two_patterns_trace(path):
+    clean = Access(0x10, Space.SHARED, Kind.LOAD, 4, tuple(4 * lane for lane in range(WARP_SIZE)))
+    column = Access(0x10, Space.SHARED, Kind.LOAD, 4, tuple(128 * lane for lane in range(32)))
+    Trace.from_accesses([clean, clean, column], {"kernel": "two"}).save(path)
+    return path
+
+
+def test_lanes_rows_lists_the_rows_of_an_instruction_worst_first(tmp_path, capsys):
+    path = two_patterns_trace(tmp_path / "two.npz")
+    assert main(["lanes", str(path), "--pc", "0x10", "--rows"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "pc 0x10, shared load: 3 rows in 2 patterns, worst first"
+    rows = [line.split() for line in lines[2:4]]
+    assert [(row[0], row[-2], row[-1]) for row in rows] == [("2", "31", "1"), ("0", "0", "2")]
+    assert lines[-1] == f"lanescope lanes {path} --pc 0x10 --row ROW shows one of them."
+
+
+def test_lanes_names_the_instructions_of_the_trace_for_an_unknown_pc(trace_path, capsys):
+    assert main(["lanes", str(trace_path), "--pc", "0x999"]) == 2
+    err = capsys.readouterr().err
+    assert "the trace has no memory access at pc 0x999." in err
+    assert "Its memory instructions are at 0x120, " in err
+
+
+def test_lanes_names_the_rows_of_the_pc_for_a_row_of_another_pc(tmp_path, capsys):
+    path = two_patterns_trace(tmp_path / "two.npz")
+    other = Access(0x20, Space.SHARED, Kind.LOAD, 4, tuple(4 * lane for lane in range(32)))
+    trace = Trace.load(path)
+    accesses = [other, *(trace.access(row) for row in range(len(trace)))]
+    Trace.from_accesses(accesses).save(path)
+    assert main(["lanes", str(path), "--pc", "0x10", "--row", "0"]) == 2
+    err = capsys.readouterr().err
+    assert "row 0 is no access of pc 0x10. Its 3 rows include 1, 2, and 3." in err
+    assert "--pc 0x10 --rows lists them by their excess." in err
+
+
+def test_suggest_names_the_shared_instructions_for_an_unknown_pc(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--pc", "0x999"]) == 2
+    err = capsys.readouterr().err
+    assert "the trace has no shared access at pc 0x999. Its shared instructions are at" in err
+    assert "0x120" in err
+
+
+@pytest.mark.parametrize("command", [["whatif", "--pad", "128:4"], ["suggest"]])
+def test_buffer_option_takes_the_form_that_suggest_prints(trace_path, capsys, command):
+    name, *rest = command
+    assert main([name, str(trace_path), "--buffer", "0x0+4096", *rest, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["instructions" if name == "whatif" else "buffer"]
+
+
+def test_explain_warns_about_the_accesses_that_a_full_record_buffer_left_out(tmp_path, capsys):
+    path = tmp_path / "full.npz"
+    trace = demos.transpose_trace()
+    Trace.from_accesses(
+        [trace.access(row) for row in range(len(trace))], trace.metadata | {"dropped": 250880}
+    ).save(path)
+    assert main(["explain", str(path)]) == 0
+    err = capsys.readouterr().err
+    assert "left out 250,880 accesses" in err
+    assert "--capacity" in err
+
+
+def test_summary_full_names_shows_the_template_arguments_of_each_kernel(tmp_path, capsys):
+    names = [
+        "void cutlass::Kernel<cutlass_tensorop_f16_s16816fprop_optimized_f16_64x64_32x10_nhwc>"
+        "(Params)",
+        "void cutlass::Kernel2<cutlass_tensorop_f16_s16816fprop_analytic_f16_128x64_64x3_nhwc>"
+        "(Params)",
+    ]
+    for index, name in enumerate(names):
+        trace = demos.transpose_trace()
+        trace = Trace.from_accesses(
+            [trace.access(row) for row in range(len(trace))], {"kernel": name}
+        )
+        trace.save(tmp_path / f"trace-{index}.npz")
+    assert main(["summary", str(tmp_path)]) == 0
+    assert "fprop_optimized" not in capsys.readouterr().out
+    assert main(["summary", str(tmp_path), "--full-names"]) == 0
+    out = capsys.readouterr().out
+    assert "cutlass_tensorop_f16_s16816fprop_optimized_f16_64x64_32x10_nhwc" in out
+    assert "cutlass_tensorop_f16_s16816fprop_analytic_f16_128x64_64x3_nhwc" in out
+
+
+def test_summary_names_the_limit_that_lists_the_lines_it_leaves_out(recording, capsys):
+    assert main(["summary", str(recording), "--limit", "1"]) == 0
+    out = capsys.readouterr().out
+    found = re.search(r"and (\d+) more lines? \(--limit (\d+) lists them\)", out)
+    assert found is not None
+    assert int(found.group(2)) == 1 + int(found.group(1))
+
+
+def test_validate_says_each_stage_and_ends_with_its_verdict_and_report(
+    tmp_path, monkeypatch, capsys
+):
+    def fake_check(out, arch, random_count, seed, progress):
+        for stage in ("recording", "nsight", "comparing"):
+            progress(stage)
+        rows = [{"matches": True}, {"matches": True}, {"matches": False}]
+        (out / "validation.json").write_text(json.dumps({"rows": rows}))
+        report = out / "validation.md"
+        report.write_text("# LaneScope validation\n\n| table |\n")
+        return report
+
+    monkeypatch.setattr(nsight_check, "validate_against_nsight", fake_check)
+    assert main(["validate", "--out", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [
+        f"lanescope: {stage}" for stage in nsight_check.STAGES.values()
+    ]
+    lines = captured.out.splitlines()
+    assert lines[-2:] == [
+        "LaneScope matches Nsight Compute in 2 of 3 instruction counts.",
+        f"wrote {tmp_path / 'validation.md'}",
+    ]
+    assert "| table |" in lines
+
+
+def test_bench_build_takes_the_local_gpu_and_writes_the_cubin_that_run_and_time_find(
+    tmp_path, monkeypatch, capsys
+):
+    class LocalGpu:
+        def arch(self):
+            return "sm_120"
+
+        def close(self):
+            pass
+
+    built = []
+    monkeypatch.setattr(calibration_bench, "Driver", LocalGpu)
+    monkeypatch.setattr(
+        calibration_bench.calibration,
+        "compile_kernels",
+        lambda arch, source_path: built.append(arch) or b"\x7fELF",
+    )
+    monkeypatch.chdir(tmp_path)
+    assert main(["bench", "build"]) == 0
+    assert built == ["sm_120"]
+    assert (tmp_path / "bench.cubin").read_bytes() == b"\x7fELF"
+    ran = []
+    monkeypatch.setattr(
+        calibration_bench.calibration, "run_calibration", lambda cubin, *rest: ran.append(cubin)
+    )
+    assert main(["bench", "run"]) == 0
+    assert ran == [calibration_bench.DEFAULT_CUBIN]
+
+
+def test_bench_run_without_a_cubin_names_the_step_that_builds_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["bench", "time"]) == 2
+    assert "lanescope bench build writes it" in capsys.readouterr().err
+
+
+def test_gui_on_a_port_in_use_names_the_port_option(tmp_path, capsys):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        assert main(["gui", str(tmp_path), "--port", str(port)]) == 2
+    err = capsys.readouterr().err
+    assert f"port {port} is in use" in err
+    assert "--port" in err.split("in use")[1]
+
+
+def test_gui_says_how_to_open_its_page_and_warns_about_a_folder_without_traces(
+    tmp_path, monkeypatch, capsys
+):
+    def stop(self, poll_interval=0.5):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gui.GuiServer, "serve_forever", stop)
+    assert main(["gui", str(tmp_path), "--port", "0"]) == 0
+    captured = capsys.readouterr()
+    assert "Open this address in a browser, or start lanescope gui with --open" in captured.out
+    assert f"found no trace files in {tmp_path}" in captured.err

@@ -1,5 +1,6 @@
 import functools
 import pathlib
+import sys
 from collections.abc import Callable
 
 from lanescope import __version__, recording_comparison, trace_reports
@@ -84,11 +85,16 @@ def suggest(
     forms for elements of element_bytes bytes, by default the width that most accesses use.
     Give buffer_start and buffer_size for a known buffer. Otherwise the buffer is the range
     that the instruction at pc touches, the worst shared instruction by default, or that
-    range grown through the instructions that overlap it, whichever a change helps more.
-    The ranking counts the instructions with fixed lane patterns. dependent_instructions
-    lists those whose conflicts follow the input values with their excess before and after
-    the first change, and split_pcs those with lanes inside and outside the buffer. With no
-    change found, note says how many changes were tried.
+    range grown through the instructions that overlap it, whichever a change helps more:
+    inferred names the pc and whether the range grew, and passed_over gives the other range
+    with the excess wavefronts that its best change removes, against removed in the chosen
+    buffer. The ranking counts the instructions with fixed lane patterns.
+    dependent_instructions lists those whose conflicts follow the input values with their
+    excess before and after the first change. ranks_dependent is true when every
+    instruction of the buffer follows the input values and the ranking counts them, which
+    makes a fix help less on other inputs. split_pcs names the instructions with lanes
+    inside and outside the buffer. tried counts the changes that fit the buffer, and with
+    no change found, note says that none of them lowers the excess.
     """
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
@@ -116,6 +122,9 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     gives the kernel time of the run. unreadable_times names each kernel-times.json that
     could not be read, whose run keeps its counts without times.
     """
+    # A negative limit would slice lines off the end of each unit.
+    if limit < 0:
+        raise ValueError("limit must be zero or more")
     root = pathlib.Path(recording_path)
     if not root.exists():
         raise ValueError(f"no such file or folder: {recording_path}")
@@ -182,5 +191,13 @@ def _reported(tool: Callable) -> Callable:
 
 
 def serve() -> None:
-    """Serve the tools over stdio."""
-    build_mcp_server().run("stdio")
+    """Serve the tools over stdio, after one line on stderr that says how a client adds them."""
+    server = build_mcp_server()
+    # Standard output carries the messages of the protocol, therefore the line goes to stderr.
+    print(
+        "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
+        "as the command lanescope with the argument mcp.",
+        file=sys.stderr,
+        flush=True,
+    )
+    server.run("stdio")

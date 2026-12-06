@@ -3,12 +3,26 @@ import json
 import pathlib
 import sys
 
+import numpy as np
+
 from lanescope import summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types
-from lanescope.model.counters import count_instructions, worst_first
-from lanescope.trace import Trace
+from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
+from lanescope.trace import Space, Trace
 
 TRACE_HELP = "trace file, or recording folder for the trace with its worst line"
+
+# What the letters and the lines of the bank grid of lanes mean.
+BANK_GRID_KEY = """key:
+  A, B, ...   the word that a lane touches in a bank: A is the first distinct word of
+              that bank in the phase, B the second, and . a bank that the lane leaves alone
+  words       how many distinct words each bank serves, 1 to 9, then A for 10 up to W for 32
+  phase       lanes that shared memory serves apart from the others, such as each half
+              of a warp of 8-byte accesses
+  worst bank  the bank with the most distinct words. A bank serves one word per pass,
+              therefore this bank takes the most passes of the phase"""
+# The most instructions or rows that a message names.
+NAMED = 10
 
 TABLE_HEADER = (
     f"{'pc':8}{'line':>5}  {'space':7}{'kind':6}{'width':>5}{'requests':>10}  {'unit':11}"
@@ -54,6 +68,11 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         action="store_true",
         help="list each instance of a kernel template as a kernel of its own",
     )
+    summing.add_argument(
+        "--full-names",
+        action="store_true",
+        help="name each kernel with its template arguments in full, such as for library kernels",
+    )
     add_output_options(summing)
     summing.set_defaults(run=_summary)
 
@@ -64,7 +83,13 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         type=argument_types.prefixed_integer,
         help="PC of the instruction, such as 0x120, the worst one by default",
     )
-    lanes.add_argument("--row", type=int, help="trace row to show instead of the worst access")
+    shown = lanes.add_mutually_exclusive_group()
+    shown.add_argument("--row", type=int, help="trace row to show instead of the worst access")
+    shown.add_argument(
+        "--rows",
+        action="store_true",
+        help="list the rows of the instruction by their access pattern, worst first",
+    )
     lanes.set_defaults(run=_lanes)
 
 
@@ -123,6 +148,7 @@ def print_explanation(args: argparse.Namespace) -> int:
     path, _ = pick_trace(args.trace, "explain")
     trace = Trace.load(path)
     data = trace_reports.explain(trace)
+    _warn_about_dropped_records(trace)
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
@@ -150,6 +176,49 @@ def print_explanation(args: argparse.Namespace) -> int:
     return 0
 
 
+def _warn_about_dropped_records(trace: Trace) -> None:
+    """Say on stderr that a full record buffer left accesses out of the trace, as summary does."""
+    dropped = int(trace.metadata.get("dropped", 0))
+    if dropped:
+        print(
+            f"lanescope: the record buffer filled up and left out {dropped:,} accesses, therefore "
+            "the counts of the last instructions are low. Record again with a larger --capacity "
+            "or with fewer CTAs, such as --ctas 0:8.",
+            file=sys.stderr,
+        )
+
+
+def require_pc(trace: Trace, pc: int, space: Space | None = None) -> list[InstructionCounters]:
+    """Return the counters of an instruction, or raise ValueError that names the valid PCs.
+
+    With `space`, only the accesses of that memory count.
+    """
+    counters = [
+        counter
+        for counter in worst_first(count_instructions(trace))
+        if space is None or counter.space == space
+    ]
+    found = [counter for counter in counters if counter.pc == pc]
+    if found:
+        return found
+    what = "memory" if space is None else space.name.lower()
+    pcs = list(dict.fromkeys(f"{counter.pc:#x}" for counter in counters))
+    if not pcs:
+        raise ValueError(f"the trace has no {what} access")
+    named = _named(pcs[:NAMED])
+    rest = f", and {len(pcs) - NAMED} more that lanescope explain lists" if len(pcs) > NAMED else ""
+    raise ValueError(
+        f"the trace has no {what} access at pc {pc:#x}. Its {what} instructions are at "
+        f"{named}{rest}, worst first."
+    )
+
+
+def _named(items: list[str]) -> str:
+    if len(items) < 3:
+        return " and ".join(items)
+    return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+
 def _summary(args: argparse.Namespace) -> int:
     found: dict[pathlib.Path, pathlib.Path] = {}
     given = 0
@@ -170,9 +239,11 @@ def _summary(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     elif args.markdown:
-        print(summary_text.render_summary_markdown(data, unit, args.limit, args.sort))
+        print(
+            summary_text.render_summary_markdown(data, unit, args.limit, args.sort, args.full_names)
+        )
     else:
-        print(summary_text.render_summary_text(data, unit, args.limit, args.sort))
+        print(summary_text.render_summary_text(data, unit, args.limit, args.sort, args.full_names))
     if given > len(paths):
         repeated = given - len(paths)
         were = (
@@ -223,5 +294,43 @@ def _lanes(args: argparse.Namespace) -> int:
             f"lanescope: lanes shows pc {pc:#x}, the worst instruction of the trace.",
             file=sys.stderr,
         )
-    print(trace_reports.lanes(trace, pc, args.row))
+    # A generic instruction may access two spaces, and lanes shows the worse one.
+    space = max(require_pc(trace, pc), key=lambda counter: counter.excessive).space
+    if args.rows:
+        _print_rows(path, trace, pc, space)
+        return 0
+    if args.row is not None:
+        rows = np.flatnonzero(trace.pc == pc)
+        if args.row not in rows:
+            examples = _named([str(row) for row in rows[:3].tolist()])
+            raise ValueError(
+                f"row {args.row} is no access of pc {pc:#x}. Its {len(rows):,} rows include "
+                f"{examples}. lanescope lanes {summary_text.quoted(path)} --pc {pc:#x} "
+                "--rows lists them by their excess."
+            )
+    view = trace_reports.lanes(trace, pc, args.row)
+    print(view)
+    if space == Space.SHARED:
+        print()
+        print(BANK_GRID_KEY)
     return 0
+
+
+def _print_rows(path: pathlib.Path, trace: Trace, pc: int, space: Space) -> None:
+    """Print the access patterns of an instruction, worst first, with a row of each."""
+    data = trace_reports.patterns(trace, pc, space)
+    kind = trace.access(data["patterns"][0]["row"]).kind.name.lower()
+    patterns = f"{data['count']:,} pattern{'' if data['count'] == 1 else 's'}"
+    print(f"pc {pc:#x}, {data['space']} {kind}: {data['rows']:,} rows in {patterns}, worst first")
+    print(
+        f"{'row':>8}{'CTA':>8}{'warp':>6}{'achieved':>10}{'ideal':>7}{'excessive':>10}"
+        f"{'rows alike':>12}"
+    )
+    for item in data["patterns"]:
+        print(
+            f"{item['row']:8d}{item['cta']:8d}{item['warp']:6d}{item['achieved']:10d}"
+            f"{item['ideal']:7d}{item['excessive']:10d}{item['repeats']:12,d}"
+        )
+    if data["count"] > len(data["patterns"]):
+        print(f"and {data['count'] - len(data['patterns']):,} more patterns with less excess")
+    print(f"lanescope lanes {summary_text.quoted(path)} --pc {pc:#x} --row ROW shows one of them.")

@@ -254,12 +254,12 @@ def test_library_reloads_a_trace_file_that_changed(tmp_path):
     identifier = next(
         item["id"] for item in library.listing()["traces"] if item["name"] == "wide.npz"
     )
-    first, _ = library.load(identifier)
+    first = library.load(identifier).trace
     narrow = Access(0x40, Space.SHARED, Kind.LOAD, 4, tuple(4 * lane for lane in range(32)))
     Trace.from_accesses([narrow, narrow]).save(folder / "runs" / "wide.npz")
-    second, overview = library.load(identifier)
-    assert (len(first), len(second)) == (1, 2)
-    assert overview["rows"] == 2
+    second = library.load(identifier)
+    assert (len(first), len(second.trace)) == (1, 2)
+    assert second.overview["rows"] == 2
 
 
 def test_library_lists_a_single_trace_file(folder):
@@ -302,7 +302,7 @@ def test_trace_of_a_gpu_check_carries_the_nsight_compute_counts(tmp_path):
     library = gui.Library([tmp_path])
     (item,) = library.listing()["traces"]
     assert item["kernel"] == "transpose"
-    _, overview = library.load(item["id"])
+    overview = library.load(item["id"]).overview
     by_pc = {record["pc"]: record for record in overview["instructions"]}
     assert by_pc["0x120"]["measured"] == {"achieved": 1024.0, "sass": "LDS", "agrees": True}
     assert by_pc["0xa0"]["measured"]["agrees"] is False
@@ -371,11 +371,11 @@ def test_overview_follows_a_check_summary_written_after_the_first_load(tmp_path)
     demos.transpose_trace(tiles_per_side=1).save(record / "trace-0.npz")
     library = gui.Library([tmp_path])
     (item,) = library.listing()["traces"]
-    assert "measured" not in library.load(item["id"])[1]
+    assert "measured" not in library.load(item["id"]).overview
     row = {"launch": 0, "offset": 0x120, "quantity": "shared_wavefronts", "nsight": 1024.0}
     row |= {"kernel": "transpose", "sass": "LDS"}
     (tmp_path / "validation.json").write_text(json.dumps({"rows": [row]}))
-    assert library.load(item["id"])[1]["measured"] == {"matched": 1, "total": 1}
+    assert library.load(item["id"]).overview["measured"] == {"matched": 1, "total": 1}
 
 
 def test_a_listed_trace_that_vanished_answers_404(tmp_path, serve):
@@ -505,8 +505,7 @@ def test_a_trace_beyond_the_listing_opens_by_its_id(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "MAX_LISTED", 1)
     library = gui.Library([tmp_path])
     assert [item["name"] for item in library.listing()["traces"]] == ["a.npz"]
-    trace, overview = library.load("0/c.npz")
-    assert overview["kernel"] == "transpose"
+    assert library.load("0/c.npz").overview["kernel"] == "transpose"
 
 
 @pytest.mark.parametrize(
@@ -569,3 +568,126 @@ def test_an_id_through_a_linked_folder_outside_the_page_opens_nothing(tmp_path):
     assert library.listing()["traces"] == []
     with pytest.raises(gui.NotFound):
         library.load("0/link/secret.npz")
+
+
+def test_the_listing_shares_its_cap_fairly_among_the_folders(tmp_path, monkeypatch):
+    sizes = {"small": 1, "first": 5, "second": 5}
+    for name, count in sizes.items():
+        (tmp_path / name).mkdir()
+        for index in range(count):
+            demos.transpose_trace(tiles_per_side=1).save(tmp_path / name / f"trace-{index}.npz")
+    monkeypatch.setattr(gui, "MAX_LISTED", 7)
+    listing = gui.Library([tmp_path / name for name in sizes]).listing()
+    folders = [item["folder"] for item in listing["traces"]]
+    assert [folders.count(name) for name in sizes] == [1, 3, 3]
+    assert listing["truncated"]
+    assert listing["cut"] == [{"folder": "first", "listed": 3}, {"folder": "second", "listed": 3}]
+
+
+def test_two_folders_of_the_same_name_get_labels_that_tell_them_apart(tmp_path):
+    for parent in ("a", "b"):
+        (tmp_path / parent / "out").mkdir(parents=True)
+        demos.transpose_trace().save(tmp_path / parent / "out" / "trace-0.npz")
+    library = gui.Library([tmp_path / "a" / "out", tmp_path / "b" / "out"], background=False)
+    assert [item["folder"] for item in library.listing()["traces"]] == ["a/out", "b/out"]
+    assert library.summary()["runs"] == ["a/out", "b/out"]
+
+
+def test_the_listing_reads_the_kernel_of_an_unchanged_file_once(tmp_path, monkeypatch):
+    demos.transpose_trace(tiles_per_side=1).save(tmp_path / "a.npz")
+    demos.transpose_trace(tiles_per_side=1).save(tmp_path / "b.npz")
+    read = []
+    monkeypatch.setattr(gui, "read_metadata", lambda path: read.append(path.name) or {})
+    library = gui.Library([tmp_path])
+    library.listing()
+    library.listing()
+    assert sorted(read) == ["a.npz", "b.npz"]
+    Trace.from_accesses([]).save(tmp_path / "b.npz")
+    library.listing()
+    assert sorted(read) == ["a.npz", "b.npz", "b.npz"]
+
+
+def test_a_trace_beyond_the_listing_opens_without_a_new_listing(tmp_path, monkeypatch):
+    for name in ("a", "b"):
+        demos.transpose_trace(tiles_per_side=1).save(tmp_path / f"{name}.npz")
+    library = gui.Library([tmp_path])
+    monkeypatch.setattr(gui.Library, "listing", lambda self: pytest.fail("listed again"))
+    assert library.load("0/b.npz").overview["kernel"] == "transpose"
+
+
+def test_the_buffer_of_an_instruction_is_the_one_its_search_ranks(tmp_path, cleared_transpose):
+    cleared_transpose.save(tmp_path / "cleared.npz")
+    library = gui.Library([tmp_path])
+    buffer = gui.answer_get(library, "/api/buffer", {"id": "0/cleared.npz", "pc": "0x120"})
+    assert (buffer["start"], buffer["size"]) == (0, 4096)
+    found = gui.answer_get(library, "/api/suggest", {"id": "0/cleared.npz", "pc": "0x120"})
+    assert found["buffer"] == {"start": 0, "size": 4096}
+    assert [(item["start"], item["size"]) for item in found["passed_over"]] == [(0, 4496)]
+
+
+def test_the_search_of_an_instruction_runs_once_per_trace(tmp_path, monkeypatch):
+    demos.transpose_trace().save(tmp_path / "transpose.npz")
+    searches = []
+    suggest = gui.trace_reports.suggest
+    monkeypatch.setattr(
+        gui.trace_reports, "suggest", lambda *args: searches.append(args[1:]) or suggest(*args)
+    )
+    library = gui.Library([tmp_path])
+    query = {"id": "0/transpose.npz", "pc": "0x120"}
+    gui.answer_get(library, "/api/buffer", query)
+    gui.answer_get(library, "/api/suggest", query)
+    assert len(searches) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "end"),
+    [
+        ({"kind": "padding", "row_bytes": 128, "pad_bytes": 10**12}, "32,000,000,004,096"),
+        ({"kind": "padding", "row_bytes": 128, "pad_bytes": 7140}, "232,576"),
+    ],
+)
+def test_whatif_route_refuses_a_buffer_that_outgrows_the_shared_memory_of_a_block(
+    server, change, end
+):
+    body = {"id": trace_id(server, "transpose.npz"), "buffer": {"start": 0, "size": 4096}}
+    response, data = request(server, "/api/whatif", "POST", body | {"change": change})
+    assert response.status == 400
+    error = json.loads(data)["error"]
+    assert f"would end at byte {end}, beyond the 232,448 bytes" in error
+
+
+def test_whatif_route_takes_a_column_layout_and_gives_its_code(server):
+    body = {
+        "id": trace_id(server, "transpose.npz"),
+        "buffer": {"start": 0, "size": 4096},
+        "change": {"kind": "columns", "row_bytes": 128, "element_bytes": 4, "rows": 32},
+    }
+    response, data = request(server, "/api/whatif", "POST", body)
+    assert response.status == 200, data
+    answer = json.loads(data)
+    labels = [form["label"] for form in answer["forms"]]
+    assert labels[1:] == ["Index i of 4-byte elements", "Declaration"]
+    assert answer["params"]["kind"] == "columns"
+
+
+def test_the_traces_of_one_gpu_check_read_its_summary_once(tmp_path, monkeypatch):
+    record = tmp_path / "record"
+    record.mkdir()
+    for index in range(2):
+        demos.transpose_trace(tiles_per_side=1).save(record / f"trace-{index}.npz")
+    rows = [
+        {"launch": launch, "offset": 0x120, "quantity": "shared_wavefronts", "nsight": 1024.0}
+        | {"kernel": "transpose", "sass": "LDS"}
+        for launch in range(2)
+    ]
+    (tmp_path / "validation.json").write_text(json.dumps({"rows": rows}))
+    reads = []
+    read = gui.validate.read_check_rows
+    monkeypatch.setattr(
+        gui.validate, "read_check_rows", lambda path: reads.append(path) or read(path)
+    )
+    library = gui.Library([tmp_path])
+    for index in range(2):
+        overview = library.load(f"0/record/trace-{index}.npz").overview
+        assert overview["measured"] == {"matched": 1, "total": 1}
+    assert len(reads) == 1

@@ -256,3 +256,42 @@ def test_suggest_tool_gives_the_code_for_a_chosen_element_size(tmp_path):
     data = mcp_server.suggest(str(path), limit=1, element_bytes=2)
     labels = [form["label"] for form in data["changes"][0]["forms"]]
     assert "Index i of 2-byte elements" in labels
+
+
+@pytest.mark.parametrize("limit", [-1, -3])
+def test_summary_tool_rejects_a_negative_limit(tmp_path, limit):
+    demos.transpose_trace().save(tmp_path / "trace-0.npz")
+    _, result = call("summary", {"recording_path": str(tmp_path), "limit": limit})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert result.is_error
+    assert "limit must be zero or more" in content.text
+
+
+def test_the_server_says_on_stderr_that_it_speaks_mcp_and_how_a_client_adds_it(monkeypatch, capsys):
+    class Idle:
+        def run(self, transport):
+            assert transport == "stdio"
+
+    monkeypatch.setattr(mcp_server, "build_mcp_server", Idle)
+    mcp_server.serve()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
+        "as the command lanescope with the argument mcp.\n"
+    )
+
+
+def test_the_tool_descriptions_name_every_key_of_the_fix_search():
+    description = mcp_server.suggest.__doc__ or ""
+    for key in (
+        "note",
+        "tried",
+        "passed_over",
+        "split_pcs",
+        "dependent_instructions",
+        "ranks_dependent",
+        "forms",
+    ):
+        assert key in description

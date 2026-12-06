@@ -4,6 +4,7 @@ import signal
 import sys
 from collections.abc import Sequence
 
+from lanescope import __version__
 from lanescope.commands import (
     calibration_bench,
     compare_recordings,
@@ -30,8 +31,12 @@ ERRORS = (
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line and return its exit status."""
-    args = _parser().parse_args(argv)
+    """Run the command line and return its exit status, or print the help without a command."""
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "run"):
+        parser.print_help()
+        return 0
     try:
         status = args.run(args)
         sys.stdout.flush()
@@ -50,7 +55,8 @@ def _parser() -> argparse.ArgumentParser:
         prog="lanescope",
         description="Explain the shared and global memory counters of a CUDA kernel trace.",
     )
-    commands = parser.add_subparsers(required=True, metavar="command")
+    parser.add_argument("--version", action="version", version=f"lanescope {__version__}")
+    commands = parser.add_subparsers(metavar="command")
     # The order of these calls is the order of the commands in --help.
     trace_views.add_parsers(commands)
     layout_changes.add_parsers(commands)

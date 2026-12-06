@@ -2,7 +2,8 @@ import { $, stat } from "./dom.js";
 import * as format from "./format.js";
 import { state } from "./state.js";
 
-export function renderTraceSelect(truncated) {
+// Each folder in `cut` lists only its first files, and the picker says this under them.
+export function renderTraceSelect(cut) {
   const select = $("trace-select");
   // The picker names no trace while the summary is on screen.
   const placeholder = document.createElement("option");
@@ -24,10 +25,11 @@ export function renderTraceSelect(truncated) {
     option.textContent = kernel ? `${trace.name} (${kernel})` : trace.name;
     groups.get(trace.folder).append(option);
   }
-  if (truncated) {
+  for (const { folder, listed } of cut) {
     const more = document.createElement("option");
     more.disabled = true;
-    more.textContent = `Only the first ${state.traces.length} trace files are listed`;
+    const files = listed === 1 ? `trace file of ${folder} is` : `${format.count(listed)} trace files of ${folder} are`;
+    more.textContent = `Only the first ${files} listed. The summary opens the others.`;
     select.append(more);
   }
   select.disabled = false;

@@ -15,7 +15,7 @@ const openTemplates = new Set();
 
 const DATA_DEPENDENT_TITLE =
   "The banks of this line follow the values that the kernel reads, such as the bins of a histogram. " +
-  "No padding or swizzle removes these conflicts.";
+  "No layout of the buffer removes these conflicts.";
 
 export function renderProgress(answer) {
   $("summary-content").hidden = true;

@@ -167,7 +167,7 @@
           <h2 id="fix-title">Try a fix</h2>
         </header>
         <div class="panel-body">
-          <p id="fix-note" class="note">Select a shared memory instruction to try a padding or a swizzle on its buffer.</p>
+          <p id="fix-note" class="note">Select a shared memory instruction to try a padding, a swizzle, or a column layout on its buffer.</p>
           <form id="fix-form" class="fix-form" hidden>
             <fieldset class="buffer">
               <legend>Buffer</legend>
@@ -181,6 +181,7 @@
               <label><input type="radio" name="kind" value="none" checked /><span>None</span></label>
               <label><input type="radio" name="kind" value="padding" /><span>Padding</span></label>
               <label><input type="radio" name="kind" value="swizzle" /><span>Swizzle</span></label>
+              <label><input type="radio" name="kind" value="columns" /><span>Columns</span></label>
             </div>
 
             <fieldset id="padding-controls" class="controls" hidden>
@@ -214,6 +215,19 @@
                 <span class="key source"></span>bits read <span class="key target"></span>bits flipped
               </p>
             </fieldset>
+
+            <fieldset id="columns-controls" class="controls" hidden>
+              <legend class="visually-hidden">Column layout</legend>
+              <label class="control">
+                <span>Row</span>
+                <select id="columns-row"></select>
+              </label>
+              <label class="control">
+                <span>Element</span>
+                <select id="columns-element"></select>
+              </label>
+              <p id="columns-note" class="note"></p>
+            </fieldset>
           </form>
 
           <section id="result" class="result" aria-live="polite" hidden></section>
@@ -224,6 +238,7 @@
           <section id="suggestions" class="suggestions" hidden>
             <h3>Ranked fixes</h3>
             <p id="suggestions-note" class="note"></p>
+            <ul id="suggestion-facts" class="note suggestion-facts"></ul>
             <ol id="suggestion-list" class="suggestion-list"></ol>
           </section>
         </div>

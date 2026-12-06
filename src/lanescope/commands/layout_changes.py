@@ -3,9 +3,9 @@ import json
 import pathlib
 
 from lanescope import summary, text_view, trace_reports
-from lanescope.commands import argument_types
+from lanescope.commands import argument_types, trace_views
 from lanescope.fixes import codegen, layouts
-from lanescope.trace import Trace
+from lanescope.trace import Space, Trace
 
 
 def add_parsers(commands: argparse._SubParsersAction) -> None:
@@ -15,7 +15,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     )
     change.add_argument("trace", type=pathlib.Path)
     change.add_argument(
-        "--buffer", type=argument_types.buffer, required=True, help="START:SIZE in bytes"
+        "--buffer",
+        type=argument_types.buffer,
+        required=True,
+        help="START:SIZE or START+SIZE in bytes, such as 0x0+4096",
     )
     kinds = change.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--pad", type=argument_types.padding, help="ROW_BYTES:PAD_BYTES")
@@ -44,7 +47,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         help="instruction whose buffer to search, the worst by default",
     )
     search.add_argument(
-        "--buffer", type=argument_types.buffer, help="START:SIZE in bytes, inferred by default"
+        "--buffer",
+        type=argument_types.buffer,
+        help="START:SIZE or START+SIZE in bytes, inferred by default",
     )
     search.add_argument(
         "--limit", type=argument_types.nonnegative_count, default=5, help="most changes to list"
@@ -111,6 +116,8 @@ def _suggest(args: argparse.Namespace) -> int:
         pc = int(picked["pc"], 16)
     else:
         trace = Trace.load(args.trace)
+        if pc is not None:
+            trace_views.require_pc(trace, pc, Space.SHARED)
     data = trace_reports.suggest(trace, args.buffer, pc, args.limit, args.element)
     if picked is not None:
         data = {"picked": picked} | data

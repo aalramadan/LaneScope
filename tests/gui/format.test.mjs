@@ -22,6 +22,20 @@ test("deltas treat a lower count as better and name the percent", () => {
   assert.equal(format.delta(0, 4).percent, "new");
 });
 
+test("a decrease that leaves part of the count never rounds to the whole", () => {
+  assert.equal(format.delta(992, 1).percent, "−99%");
+  assert.equal(format.delta(3968, 19).percent, "−99%");
+  assert.equal(format.delta(4000, 3999).percent, "−<1%");
+  assert.equal(format.delta(1000, 1002).percent, "+<1%");
+});
+
+test("a share says all only for the whole", () => {
+  assert.equal(format.share(1), "all");
+  assert.equal(format.share(0.996), "99%");
+  assert.equal(format.share(0.5), "50%");
+  assert.equal(format.share(0.004), "less than 1%");
+});
+
 test("integers parse from decimal and hexadecimal text only", () => {
   assert.equal(format.parseInteger("0x120"), 288);
   assert.equal(format.parseInteger(" 4096 "), 4096);
@@ -150,4 +164,49 @@ test("a duration keeps three significant digits in the largest unit it fills", (
   for (const [nanoseconds, text] of cases) {
     assert.equal(format.duration(nanoseconds), text);
   }
+});
+
+const SEARCH = {
+  found: 3,
+  removed: 3968,
+  note: null,
+  inferred: { pc: "0x120" },
+  passed_over: [],
+  split_pcs: [],
+  dependent_instructions: [],
+  ranks_dependent: false,
+  data_dependent: false,
+};
+
+test("a search names the buffer it passed over in one line", () => {
+  const answer = { ...SEARCH, passed_over: [{ start: 1040, size: 996, grown: false, removed: 432 }] };
+  assert.deepEqual(format.searchFacts(answer), [
+    "The smaller buffer at 0x410 of 996 B, which the instruction at 0x120 alone reaches, removes 432 excess wavefronts, against 3,968 in this one.",
+  ]);
+});
+
+test("a search names the instructions that its buffer splits", () => {
+  assert.deepEqual(format.searchFacts({ ...SEARCH, split_pcs: ["0x60", "0x70"] }), [
+    "The instructions at 0x60 and 0x70 have lanes inside and outside the buffer. A change moves only the lanes inside, a layout that no index expression gives.",
+  ]);
+});
+
+test("a search names the instructions that follow the input values and stay out of its ranking", () => {
+  const dependent = [
+    { pc: "0x150", excessive_before: 900, excessive_after: 880 },
+    { pc: "0x160", excessive_before: 100, excessive_after: 100 },
+  ];
+  const answer = { ...SEARCH, dependent_instructions: dependent, data_dependent: true };
+  assert.deepEqual(format.searchFacts(answer), [
+    "The ranking leaves out the instructions at 0x150 and 0x160, whose conflicts follow the input values: 1,000 excess wavefronts, 980 under the first change.",
+  ]);
+  const ranked = { ...answer, ranks_dependent: true };
+  assert.deepEqual(format.searchFacts(ranked), [format.DATA_DEPENDENT_FIX]);
+  assert.deepEqual(format.searchFacts({ ...ranked, found: 0 }), [format.DATA_DEPENDENT]);
+});
+
+test("a column layout reads as the object of a fix", () => {
+  const params = { kind: "columns", row_bytes: 128, element_bytes: 4, rows: 32 };
+  assert.equal(format.fixName(params), "storing the 32 rows of 128 bytes by columns of 4-byte elements");
+  assert.equal(format.sentence("none of the 40 changes tried lowers it"), "None of the 40 changes tried lowers it.");
 });

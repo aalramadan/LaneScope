@@ -139,7 +139,8 @@ def test_a_trace_that_fails_to_open_cancels_nothing_of_the_one_on_screen(page, m
 
 def test_a_slow_search_never_fills_the_panel_of_another_instruction(page, monkeypatch, slow):
     monkeypatch.setattr(trace_reports, "suggest", slow(trace_reports.suggest, 1.0))
-    page.locator("#buffer-size").fill("2048")
+    # The server keeps each search of a trace, therefore the page asks for a new buffer.
+    page.locator("#buffer-size").fill("1024")
     page.locator("#buffer-size").press("Enter")
     expect(page.locator("#suggestions-note")).to_contain_text("Searching")
     page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()

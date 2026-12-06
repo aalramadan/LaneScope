@@ -4,9 +4,11 @@ import { $ } from "./dom.js";
 import { renderFixPanel, writeBufferFields } from "./fix-form.js";
 import * as format from "./format.js";
 import { fixControlsMatchSelection, isCurrentSelection, latest, selectionToken, state } from "./state.js";
-import { showSuggestions } from "./suggestions.js";
+import { searchRequest, showSuggestions } from "./suggestions.js";
 import { scheduleWhatif, showFixError } from "./whatif.js";
 
+// The buffer of an instruction is the one that its fix search ranks, unless a typed buffer
+// holds the access on screen.
 export async function prepareBuffer(record, token) {
   state.suggestionError = null;
   const covered = state.buffer && state.bufferFromUser && bufferHolds(state.buffer, state.access);
@@ -32,7 +34,7 @@ export async function prepareBuffer(record, token) {
     state.bufferFromUser = false;
   }
   renderFixPanel();
-  showSuggestions(state.buffer);
+  showSuggestions(searchRequest(record));
   if (state.change.kind !== "none") {
     scheduleWhatif(0);
   }
@@ -84,7 +86,7 @@ export async function onBufferEdited() {
   state.buffer = buffer;
   state.bufferFromUser = true;
   renderFixPanel();
-  showSuggestions(buffer);
+  showSuggestions(searchRequest(state.selected));
   if (state.change.kind !== "none") {
     scheduleWhatif(0);
   }

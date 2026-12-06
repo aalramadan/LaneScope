@@ -44,10 +44,39 @@ def serve():
 
 
 @pytest.fixture(scope="session")
-def gui_folder(tmp_path_factory):
+def cleared_transpose():
+    """Return the transpose after one loop that clears its tile and 100 floats after it.
+
+    The fix search keeps the tile apart from the array, since the grown range removes less.
+    """
+    cleared = [
+        Access(
+            0x60,
+            Space.SHARED,
+            Kind.STORE,
+            4,
+            tuple(
+                4 * (32 * step + lane) if 32 * step + lane < 1124 else None for lane in range(32)
+            ),
+        )
+        for step in range(36)
+    ]
+    transpose = demos.transpose_trace()
+    accesses = [*cleared, *(transpose.access(row) for row in range(len(transpose)))]
+    return Trace.from_accesses(accesses, transpose.metadata)
+
+
+@pytest.fixture(scope="session")
+def gui_folder(tmp_path_factory, cleared_transpose):
     """Return a folder of traces for the page: the transpose, wide and byte loads, and more."""
     folder = tmp_path_factory.mktemp("browser")
     demos.transpose_trace().save(folder / "transpose.npz")
+    cleared_transpose.save(folder / "cleared.npz")
+    columns = [
+        Access(0x30, Space.SHARED, Kind.LOAD, 4, tuple(128 * lane + column for lane in range(32)))
+        for column in range(0, 128, 4)
+    ]
+    Trace.from_accesses(columns, {"kernel": "column_sums"}).save(folder / "columns.npz")
     wide = Access(0x40, Space.SHARED, Kind.LOAD, 16, tuple(64 * lane for lane in range(32)))
     Trace.from_accesses([wide], {"kernel": "wide"}).save(folder / "wide.npz")
     byte = Access(0x40, Space.SHARED, Kind.LOAD, 1, tuple(0x40 + lane for lane in range(32)))

@@ -20,6 +20,7 @@ export const state = {
   touched: false,
   result: null,
   suggestions: null,
+  suggestionKey: null,
   suggestionError: null,
 };
 

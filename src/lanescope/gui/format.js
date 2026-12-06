@@ -66,14 +66,25 @@ export function laneRanges(lanes) {
   return parts.join(", ");
 }
 
-// The change between two counts, where a lower count is better.
+// The change between two counts, where a lower count is better. Only a count that falls
+// to zero shows −100%, and a change below one percent shows as <1%.
 export function delta(before, after) {
   const change = after - before;
   const direction = change < 0 ? "better" : change > 0 ? "worse" : "same";
   const sign = change < 0 ? "−" : change > 0 ? "+" : "";
-  const percent =
-    before === 0 ? (change === 0 ? "0%" : "new") : `${sign}${Math.round((Math.abs(change) / before) * 100)}%`;
+  const percent = before === 0 ? (change === 0 ? "0%" : "new") : `${sign}${changePercent(before, after)}`;
   return { direction, text: `${sign}${NUMBER.format(Math.abs(change))}`, percent };
+}
+
+function changePercent(before, after) {
+  const value = (100 * Math.abs(after - before)) / before;
+  if (after === 0 || value === 0) {
+    return `${value}%`;
+  }
+  if (value < 1) {
+    return "<1%";
+  }
+  return after < before ? `${Math.min(99, Math.floor(value))}%` : `${Math.round(value)}%`;
 }
 
 // Integers as the page shows them, decimal or hexadecimal with 0x.
@@ -134,11 +145,12 @@ export function multiple(ratio) {
   return ratio >= 10 ? `${Math.round(ratio)}×` : `${ratio.toFixed(1).replace(/\.0$/, "")}×`;
 }
 
+// A part of the extra passes, "all" only for the whole and at most 99% for any less.
 export function share(fraction) {
-  if (fraction >= 0.995) {
+  if (fraction >= 1) {
     return "all";
   }
-  return fraction < 0.01 ? "less than 1%" : `${Math.round(fraction * 100)}%`;
+  return fraction < 0.01 ? "less than 1%" : `${Math.min(99, Math.round(fraction * 100))}%`;
 }
 
 // A part of a whole with one decimal, such as 96.9%, for the tables of counts.
@@ -238,7 +250,69 @@ export function fixName(params) {
   if (params.kind === "padding") {
     return `padding each ${count(params.row_bytes)}-byte row by ${plural(params.pad_bytes, "byte")}`;
   }
+  if (params.kind === "columns") {
+    return `storing the ${plural(params.rows, "row")} of ${count(params.row_bytes)} bytes by columns of ${params.element_bytes}-byte elements`;
+  }
   return `swizzling the byte offsets with Swizzle<${params.bits},${params.base},${params.shift}>`;
+}
+
+// What the page says when the ranking of a buffer counts only the instructions whose
+// conflicts follow the values that the kernel reads.
+export const DATA_DEPENDENT_FIX =
+  "These conflicts follow the values that the kernel reads, therefore a fix ranked on this recording may help less on other inputs.";
+
+// A note of the search as a sentence, such as the one on a search that found nothing.
+export function sentence(text) {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+}
+
+// Instructions by their PCs, such as "the instruction at 0x120" or "the instructions at 0x120 and 0x140".
+export function instructionNames(pcs) {
+  if (pcs.length === 1) {
+    return `the instruction at ${pcs[0]}`;
+  }
+  const listed = pcs.length === 2 ? pcs.join(" and ") : `${pcs.slice(0, -1).join(", ")}, and ${pcs.at(-1)}`;
+  return `the instructions at ${listed}`;
+}
+
+// The lines that go with the ranked fixes of a search: the buffer it passed over, the
+// instructions that a buffer splits, and those whose conflicts follow the input values.
+export function searchFacts(answer) {
+  const lines = [];
+  for (const other of answer.passed_over) {
+    const instruction = instructionNames([answer.inferred.pc]);
+    const reach = other.grown
+      ? `larger buffer at ${hex(other.start)} of ${bytes(other.size)}, which ${instruction} and those that overlap it reach`
+      : `smaller buffer at ${hex(other.start)} of ${bytes(other.size)}, which ${instruction} alone reaches`;
+    lines.push(
+      `The ${reach}, removes ${plural(other.removed, "excess wavefront")}, against ${count(answer.removed)} in this one.`,
+    );
+  }
+  if (answer.split_pcs.length) {
+    const verb = answer.split_pcs.length === 1 ? "has" : "have";
+    lines.push(
+      sentence(
+        `${instructionNames(answer.split_pcs)} ${verb} lanes inside and outside the buffer. A change moves only the lanes inside, a layout that no index expression gives`,
+      ),
+    );
+  }
+  const dependent = answer.dependent_instructions;
+  if (dependent.length && !answer.ranks_dependent) {
+    const before = dependent.reduce((total, item) => total + item.excessive_before, 0);
+    const after = dependent.reduce((total, item) => total + item.excessive_after, 0);
+    const under = answer.found ? `, ${count(after)} under the first change` : "";
+    const pcs = dependent.map((item) => item.pc);
+    lines.push(
+      `The ranking leaves out ${instructionNames(pcs)}, whose conflicts follow the input values: ${plural(before, "excess wavefront")}${under}.`,
+    );
+  }
+  if (answer.ranks_dependent && answer.found) {
+    lines.push(DATA_DEPENDENT_FIX);
+  }
+  if (answer.data_dependent && !answer.found) {
+    lines.push(DATA_DEPENDENT);
+  }
+  return lines;
 }
 
 // What the top-ranked change does, such as "removes all 3,968 extra passes on this buffer".

@@ -7,6 +7,8 @@ import { cancelWhatif, fixControlsMatchSelection, latest, selectionToken, state 
 import { scheduleWhatif } from "./whatif.js";
 
 const WHATIF_DELAY = 80;
+// A column layout keeps whole elements of up to 16 bytes, the widest access.
+const ELEMENT_SIZES = [1, 2, 4, 8, 16];
 
 // Buffer fields typed into since their last change event. An answer that arrives
 // meanwhile, such as the check of the other field, leaves them as the user typed them.
@@ -35,21 +37,14 @@ export function renderFixPanel(message = null) {
   const { buffer } = state;
   writeBufferFields(buffer);
   $("buffer-note").textContent = `${format.bytes(buffer.size)} of ${buffer.element_bytes}-byte elements, accesses up to ${buffer.widest} B`;
-  const rowSelect = $("pad-row");
-  const previous = Number(rowSelect.value);
-  rowSelect.replaceChildren();
-  for (const size of buffer.row_sizes) {
-    const option = document.createElement("option");
-    option.value = size;
-    option.textContent = format.bytes(size);
-    rowSelect.append(option);
+  for (const id of ["pad-row", "columns-row"]) {
+    fillRowSizes($(id), buffer.row_sizes);
   }
-  const preferred = buffer.row_sizes.includes(previous)
-    ? previous
-    : buffer.row_sizes.includes(128)
-      ? 128
-      : buffer.row_sizes[Math.min(buffer.row_sizes.length - 1, 4)];
-  rowSelect.value = String(preferred);
+  const elementSelect = $("columns-element");
+  const element = Number(elementSelect.value);
+  const elements = ELEMENT_SIZES.filter((size) => size >= buffer.widest);
+  fillOptions(elementSelect, elements);
+  elementSelect.value = String(elements.includes(element) ? element : buffer.widest);
   const padStep = Math.max(4, buffer.widest);
   const pad = $("pad-bytes");
   pad.step = String(padStep);
@@ -62,6 +57,40 @@ export function renderFixPanel(message = null) {
   }
   $("result").hidden = state.change.kind === "none";
   $("code").hidden = state.change.kind === "none";
+}
+
+function fillRowSizes(select, sizes) {
+  const previous = Number(select.value);
+  fillOptions(select, sizes);
+  const preferred = sizes.includes(previous)
+    ? previous
+    : sizes.includes(128)
+      ? 128
+      : sizes[Math.min(sizes.length - 1, 4)];
+  select.value = String(preferred);
+}
+
+function fillOptions(select, sizes) {
+  select.replaceChildren();
+  for (const size of sizes) {
+    select.append(sizeOption(size));
+  }
+}
+
+function sizeOption(size) {
+  const option = document.createElement("option");
+  option.value = size;
+  option.textContent = format.bytes(size);
+  return option;
+}
+
+// A ranked change may name a size that the list leaves out, such as a row of 2 bytes, and the
+// list then gains it, which keeps the change that the page sends equal to the one clicked.
+function chooseSize(select, size) {
+  if (![...select.options].some((option) => Number(option.value) === size)) {
+    select.append(sizeOption(size));
+  }
+  select.value = String(size);
 }
 
 function globalNote(access) {
@@ -95,6 +124,15 @@ export function readControls() {
       shift: Number($("swizzle-shift").value),
     };
   }
+  if (kind === "columns") {
+    const rowBytes = Number($("columns-row").value);
+    return {
+      kind,
+      row_bytes: rowBytes,
+      element_bytes: Number($("columns-element").value),
+      rows: state.buffer ? Math.floor(state.buffer.size / rowBytes) : 0,
+    };
+  }
   return { kind: "none" };
 }
 
@@ -116,6 +154,10 @@ export function writeControls(change) {
     $("swizzle-shift").min = String(change.bits);
     $("swizzle-shift").value = String(change.shift);
   }
+  if (change.kind === "columns") {
+    chooseSize($("columns-row"), change.row_bytes);
+    chooseSize($("columns-element"), change.element_bytes);
+  }
   syncControlLabels();
 }
 
@@ -123,6 +165,11 @@ function syncControlLabels() {
   const kind = document.querySelector('input[name="kind"]:checked').value;
   $("padding-controls").hidden = kind !== "padding";
   $("swizzle-controls").hidden = kind !== "swizzle";
+  $("columns-controls").hidden = kind !== "columns";
+  if (kind === "columns") {
+    const { rows, row_bytes, element_bytes } = readControls();
+    $("columns-note").textContent = `Stores the ${format.plural(rows, "row")} of ${format.bytes(row_bytes)} column by column in ${element_bytes}-byte elements, as tile[c][r] in place of tile[r][c].`;
+  }
   $("pad-bytes-value").textContent = format.bytes(Number($("pad-bytes").value));
   const bits = Number($("swizzle-bits").value);
   const shift = $("swizzle-shift");

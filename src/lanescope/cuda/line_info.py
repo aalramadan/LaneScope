@@ -3,6 +3,7 @@ import pathlib
 import re
 import struct
 import subprocess
+import tempfile
 from collections.abc import Collection, Sequence
 
 SECTION = re.compile(r"^\.text\.(?P<name>\S+):\s*$")
@@ -24,6 +25,8 @@ ELF_SECTION = struct.Struct("<IIQQQQIIQQ")
 ELF_SYMBOL = struct.Struct("<IBBHQQ")
 SYMBOL_TABLE = 2
 FUNCTION_SYMBOL = 2
+# From ELF ABI version 8 on, a cubin keeps its SM number in the second byte of its flags.
+SM_IN_SECOND_BYTE = 8
 
 FunctionLines = dict[int, tuple[str, int]]
 
@@ -97,14 +100,7 @@ def function_symbols(cubin: bytes) -> dict[str, int]:
     A cubin that is no readable 64-bit ELF file gives no functions.
     """
     try:
-        (table_offset,) = struct.unpack_from("<Q", cubin, 0x28)
-        entry_size, count = struct.unpack_from("<HH", cubin, 0x3A)
-        if cubin[:5] != ELF64_MAGIC or entry_size != ELF_SECTION.size:
-            return {}
-        sections = [
-            ELF_SECTION.unpack_from(cubin, table_offset + index * entry_size)
-            for index in range(count)
-        ]
+        sections = _elf_sections(cubin)
         found = {}
         for _, kind, _, _, offset, size, link, _, _, symbol_size in sections:
             if kind != SYMBOL_TABLE or symbol_size != ELF_SYMBOL.size:
@@ -120,6 +116,46 @@ def function_symbols(cubin: bytes) -> dict[str, int]:
         return {}
 
 
+def function_code(cubin: bytes) -> dict[str, bytes]:
+    """Return the machine code of each function of an ELF cubin, by name, from its .text section.
+
+    A cubin that is no readable 64-bit ELF file gives no functions.
+    """
+    try:
+        sections = _elf_sections(cubin)
+        (names_index,) = struct.unpack_from("<H", cubin, 0x3E)
+        names = sections[names_index][4]
+        found = {}
+        for name, _, _, _, offset, size, *_ in sections:
+            start = names + name
+            title = cubin[start : cubin.index(b"\0", start)].decode()
+            if title.startswith(".text."):
+                found[title.removeprefix(".text.")] = cubin[offset : offset + size]
+        return found
+    except (struct.error, IndexError, ValueError, OverflowError):
+        return {}
+
+
+def _elf_sections(cubin: bytes) -> list[tuple]:
+    """Return the section headers of a 64-bit ELF file, or raise ValueError for another file."""
+    (table_offset,) = struct.unpack_from("<Q", cubin, 0x28)
+    entry_size, count = struct.unpack_from("<HH", cubin, 0x3A)
+    if cubin[:5] != ELF64_MAGIC or entry_size != ELF_SECTION.size:
+        raise ValueError("no 64-bit ELF file")
+    return [
+        ELF_SECTION.unpack_from(cubin, table_offset + index * entry_size) for index in range(count)
+    ]
+
+
+def _sm_number(cubin: bytes) -> int:
+    """Return the SM number that a cubin is built for, such as 120, or 0 for none."""
+    try:
+        (flags,) = struct.unpack_from("<I", cubin, 0x30)
+    except struct.error:
+        return 0
+    return (flags >> 8) & 0xFF if cubin[8] >= SM_IN_SECOND_BYTE else flags & 0xFF
+
+
 def module_listing(
     disassemblers: Sequence[pathlib.Path], cubin: pathlib.Path, kernels: Collection[str] = ()
 ) -> str:
@@ -127,10 +163,13 @@ def module_listing(
 
     With the names of kernels, the listing holds these kernels alone, and nvdisasm reads a
     large module in a fraction of the time. A name that the cubin lacks brings back the
-    whole listing. A newer nvdisasm drops older GPUs, so the next copy gets its turn when
-    one fails. Raises ValueError when none reads the cubin.
+    whole listing. A newer nvdisasm drops older GPUs, therefore the next copy gets its turn
+    when one fails. A cubin that no nvdisasm reads whole, such as one of an ELF layout that
+    it rejects, gets the code of each function without line information. Raises ValueError
+    when none reads that either.
     """
-    symbols = function_symbols(cubin.read_bytes()) if kernels else {}
+    data = cubin.read_bytes()
+    symbols = function_symbols(data) if kernels else {}
     only = []
     if kernels and all(name in symbols for name in kernels):
         only = ["--cuda-function-index", ",".join(str(symbols[name]) for name in sorted(kernels))]
@@ -149,7 +188,56 @@ def module_listing(
         if result.returncode == 0:
             return result.stdout
         errors.append(result.stderr.strip() or f"{nvdisasm} failed")
+    listing = _code_listing(disassemblers, data, kernels)
+    if listing is not None:
+        return listing
     raise ValueError(f"nvdisasm cannot read {cubin}: {'; '.join(errors) or 'no nvdisasm'}")
+
+
+def _code_listing(
+    disassemblers: Sequence[pathlib.Path], cubin: bytes, kernels: Collection[str]
+) -> str | None:
+    """Return a listing of the machine code of the functions of a cubin, or None.
+
+    nvdisasm reads the code of each function as raw instructions of the SM of the cubin,
+    without the ELF sections around it, and the listing names each function as a whole
+    listing does. The kernels alone are listed when the cubin holds all of them.
+    """
+    code = function_code(cubin)
+    sm = _sm_number(cubin)
+    if kernels and all(name in code for name in kernels):
+        code = {name: code[name] for name in kernels}
+    if not code or not sm:
+        return None
+    with tempfile.TemporaryDirectory() as folder:
+        paths = {}
+        for index, (name, instructions) in enumerate(code.items()):
+            paths[name] = pathlib.Path(folder) / f"function-{index}.bin"
+            paths[name].write_bytes(instructions)
+        for nvdisasm in disassemblers:
+            listing = _raw_listings(nvdisasm, sm, paths)
+            if listing is not None:
+                return listing
+    return None
+
+
+def _raw_listings(nvdisasm: pathlib.Path, sm: int, paths: dict[str, pathlib.Path]) -> str | None:
+    """Return the listing of the raw code of each function from one nvdisasm, or None."""
+    parts = []
+    for name, path in paths.items():
+        try:
+            result = subprocess.run(
+                [str(nvdisasm), "--binary", f"SM{sm}", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        parts.append(f".text.{name}:\n{result.stdout}")
+    return "".join(parts)
 
 
 def metadata(lines: FunctionLines, inlined: FunctionLines | None = None) -> dict:

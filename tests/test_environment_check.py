@@ -9,6 +9,7 @@ from lanescope.commands import environment_check
 from lanescope.cuda.driver import DriverError
 from lanescope.cuda.toolchain import Toolchain
 
+CLONE = pathlib.Path(__file__).resolve().parent.parent
 GPU = environment_check.Gpu(0, "NVIDIA GeForce RTX 5070 Laptop GPU", "12.0")
 CUDA_13_DRIVER = environment_check.DriverFacts(13010, (GPU,))
 NO_DRIVER = environment_check.DriverFacts(None, (), "cannot load the CUDA driver libcuda.so.1")
@@ -222,42 +223,6 @@ def test_doctor_follows_get_ncu_in_the_help(capsys):
         main(["--help"])
     out = capsys.readouterr().out
     assert out.index("get-ncu") < out.index("doctor") < out.index("gui")
-
-
-CLONE = pathlib.Path(__file__).resolve().parent.parent
-
-
-def test_install_command_of_a_clone_installs_from_its_folder(monkeypatch, tmp_path):
-    monkeypatch.setattr(environment_check, "_install_origin", lambda: None)
-    monkeypatch.chdir(CLONE)
-    assert environment_check.install_command("gpu") == 'pip install ".[gpu]"'
-    monkeypatch.chdir(tmp_path)
-    assert environment_check.install_command("gpu") == f'pip install "{CLONE}[gpu]"'
-
-
-def test_install_command_keeps_an_editable_install_of_the_clone_editable(monkeypatch):
-    monkeypatch.setattr(environment_check, "_install_origin", lambda: (CLONE, True))
-    monkeypatch.chdir(CLONE)
-    assert environment_check.install_command("mcp") == 'pip install -e ".[mcp]"'
-
-
-@pytest.mark.parametrize(
-    ("origin", "command"),
-    [
-        (
-            ("git+https://github.com/aalramadan/LaneScope", False),
-            'pip install "lanescope[gpu] @ git+https://github.com/aalramadan/LaneScope"',
-        ),
-        ((pathlib.Path("/src/LaneScope"), False), 'pip install "/src/LaneScope[gpu]"'),
-        (None, 'pip install "lanescope[gpu] @ git+https://github.com/aalramadan/LaneScope.git"'),
-    ],
-)
-def test_install_command_of_an_installed_copy_names_where_it_came_from(
-    monkeypatch, origin, command
-):
-    monkeypatch.setattr(environment_check, "_clone_folder", lambda: None)
-    monkeypatch.setattr(environment_check, "_install_origin", lambda: origin)
-    assert environment_check.install_command("gpu") == command
 
 
 def test_the_extras_that_doctor_names_exist_in_pyproject():

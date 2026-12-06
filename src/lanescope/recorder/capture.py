@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from lanescope.cuda import line_info
+from lanescope.cuda import install_extras, line_info
 from lanescope.recorder.build import RecorderBuild
 from lanescope.trace import WARP_SIZE, WIDTHS, Trace
 
@@ -76,11 +76,16 @@ LAUNCH_FACTS = (
 BUFFER_BYTES = 72
 # Without the SASS of each kernel, a trace cannot tell ldmatrix, cp.async, or the kind of an
 # atomic from a plain access.
-NO_DISASSEMBLER = (
-    "nvdisasm was not found, so the traces carry no source lines or SASS opcodes, and "
-    "ldmatrix, cp.async, and compare-and-swap count as plain loads, stores, and atomics. "
-    "Run pip install 'lanescope[gpu]' to add it."
+WITHOUT_DISASSEMBLER = (
+    "nvdisasm was not found, therefore the traces carry no source lines or SASS opcodes, and "
+    "ldmatrix, cp.async, and compare-and-swap count as plain loads, stores, and atomics."
 )
+NO_DISASSEMBLER = f"{WITHOUT_DISASSEMBLER} lanescope doctor names the command that adds it."
+
+
+def missing_disassembler_note() -> str:
+    """Return the note on a recording without nvdisasm, with the pip command for the driver."""
+    return f"{WITHOUT_DISASSEMBLER} Run {install_extras.gpu_install_command()} to add it."
 
 
 def environment(
@@ -403,7 +408,13 @@ def import_recording(
     # A module that nvdisasm cannot read leaves the traces that would take its lines without them.
     for module in dict.fromkeys(module for _, module, _ in done if module is not None):
         if isinstance(failed := modules[module], ValueError):
-            warnings.warn(f"{failed}. Its traces carry no source lines.", stacklevel=2)
+            warnings.warn(
+                f"{failed}. Its traces carry no source lines, and their shared memory counts take "
+                "the plain rules of loads and stores, marked ~ in a summary. An nvdisasm of the "
+                "CUDA version that built the module may read it: with the bin folder of that CUDA "
+                f"toolkit on PATH, lanescope import {out_dir} reads the module again.",
+                stacklevel=2,
+            )
     return [path for path, _, _ in done if path is not None]
 
 

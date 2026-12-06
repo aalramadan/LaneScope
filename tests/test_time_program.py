@@ -6,7 +6,7 @@ import pytest
 from lanescope import kernel_times, summary_text
 from lanescope.cli import main
 from lanescope.commands import time_program
-from lanescope.cuda import toolchain
+from lanescope.cuda import install_extras, toolchain
 from lanescope.summary_text import duration, duration_range
 
 # A stand-in for a timed program that writes the file of the kernel timer itself. Its
@@ -181,6 +181,19 @@ def test_time_warns_when_a_process_ended_without_its_exit_handlers(
     )
 
 
+def test_time_counts_one_launch_without_a_time_in_the_singular(tmp_path, no_timer_build, capsys):
+    script = tmp_path / "skipped.py"
+    script.write_text(
+        "import json, os\n"
+        "times = {'k': {'launches': 1, 'nanoseconds': 5, 'shortest': 5, 'longest': 5}}\n"
+        "written = {'exited': True, 'skipped': 1, 'kernels': times}\n"
+        "open(os.environ['LANESCOPE_KERNEL_TIMES'] + '.11', 'w').write(json.dumps(written))\n"
+    )
+    folder = tmp_path / "run"
+    assert main(["time", str(folder), "--rounds", "1", "--", sys.executable, str(script)]) == 0
+    assert f"CUPTI gave no time for 1 launch in {folder}," in capsys.readouterr().err
+
+
 def test_time_with_a_program_takes_exactly_one_folder(tmp_path, no_timer_build, capsys):
     assert main(["time", str(tmp_path / "a"), str(tmp_path / "b"), "--", "./app"]) == 2
     assert "a program after -- takes exactly one folder" in capsys.readouterr().err
@@ -216,10 +229,11 @@ def test_time_without_cupti_names_the_missing_tools(tmp_path, monkeypatch, capsy
     empty = toolchain.Toolchain(*[None] * 9, disassemblers=())
     monkeypatch.setattr(time_program, "cache_folder", lambda: None)
     monkeypatch.setattr("lanescope.recorder.build.find_toolchain", lambda: empty)
+    monkeypatch.setattr(install_extras, "driver_version", lambda: 12090)
     assert main(["time", str(folder)]) == 2
     err = capsys.readouterr().err
     assert "missing CUDA tools: cupti_include, cupti_lib, cuda_include, crt_include" in err
-    assert "pip install 'lanescope[gpu]'" in err
+    assert install_extras.install_command("gpu") in err
 
 
 @pytest.mark.parametrize("command", [[], ["--", "./app"]])

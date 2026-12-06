@@ -9,7 +9,8 @@ from collections.abc import Callable
 
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
-from lanescope.commands import environment_check
+from lanescope.commands import trace_views
+from lanescope.cuda import install_extras
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
@@ -36,24 +37,37 @@ QUOTED_LINES = 5
 def explain(trace_path: str) -> dict:
     """Return the shared wavefronts and global sectors of every instruction, worst first.
 
-    An instruction with guessed_zero_fill has counts that rest on an inferred address of a
-    cp.async lane that fills zeros, which the recording hides. One with without_opcode_rules
-    is a shared access of a kernel whose instruction listing could not be read, counted as a
-    plain load or store even where it is an ldmatrix, a cp.async, or a shared atomic.
-    launch gives the recorded launch: the threads and the shared memory of a block,
-    shared_bytes being a lower bound when lower_bound is true, the blocks per SM with the
-    limit of each of shared memory, threads, and the device, limited_by naming those that
-    set them, and a sentence to show. It is null for a trace without device facts, such
-    as one recorded by an earlier version. After lanescope time of the recording, the
-    shared memory is the one measured at launch, with lower_bound false.
+    An instruction with data_dependent true has bank conflicts that follow the values the
+    kernel reads, such as the bins of a histogram, and excess_range gives the fewest and the
+    most extra wavefronts of one of its warps; suggest ranks layout changes on such
+    instructions with the warps whose conflicts each lowers. An instruction with
+    guessed_zero_fill has counts that rest on an inferred address of a cp.async lane that
+    fills zeros, which the recording hides. One with without_opcode_rules is a shared access
+    of a kernel whose instruction listing could not be read, counted as a plain load or store
+    even where it is an ldmatrix, a cp.async, or a shared atomic. launch gives the recorded
+    launch: the threads and the shared memory of a block, shared_bytes being a lower bound
+    when lower_bound is true, the blocks per SM in blocks with the limit of each of shared
+    memory, threads, the device, and registers (by_registers, null without a register
+    count, which makes the blocks an upper bound), limited_by naming the limits that set
+    them, and a sentence to show. It is null for a trace without device facts, such as one
+    recorded by an earlier version. After lanescope time of the recording, the shared memory
+    is the one measured at launch, with lower_bound false.
     """
     trace, resources = _load(trace_path)
     return trace_reports.explain(trace, resources)
 
 
 def lanes(trace_path: str, pc: str) -> str:
-    """Return the lane-by-bank or lane-by-sector view of the worst access of an instruction."""
-    return trace_reports.lanes(Trace.load(trace_path), int(pc, 0))
+    """Return the lane-by-bank or lane-by-sector view of the worst access of an instruction.
+
+    For an instruction whose conflicts follow the values the kernel reads, a last line says
+    that a layout change may remove a part of them and that lanescope suggest ranks each
+    change on the recorded values.
+    """
+    trace = Trace.load(trace_path)
+    view = trace_reports.lanes(trace, int(pc, 0))
+    note = trace_views.data_dependent_lanes_note(trace, int(pc, 0))
+    return f"{view}\n\n{note}" if note else view
 
 
 def whatif(
@@ -76,11 +90,12 @@ def whatif(
     of elements. Give exactly one of the three. split_pcs names the instructions with lanes
     inside and outside the buffer, of which the change moves only the lanes inside. launch
     says what the extra bytes do to the launch of the kernel: the outcome (same launch,
-    fits, fewer blocks, or over the limit), the shared memory of a block before and after,
-    whether it is a lower bound, the blocks per SM before and after with the limit of each
-    of shared memory, threads, and the device, the shared memory limit it stays under before
-    and after (default, opt-in, or beyond the opt-in), and a sentence to show. It is null
-    for a trace without device facts.
+    fits, fewer blocks, or over the limit), the shared memory of a block before and after in
+    bytes_before and bytes_after, whether it is a lower bound, the blocks per SM in
+    blocks_before and blocks_after with the limit of each of shared memory, threads, the
+    device, and registers (by_registers, null without a register count), the shared memory
+    limit it stays under in limit_before and limit_after (default, opt-in, or beyond the
+    opt-in), and a sentence to show. It is null for a trace without device facts.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -129,20 +144,23 @@ def suggest(
     with the excess wavefronts that its best change removes, against removed in the chosen
     buffer. The ranking counts the instructions with fixed lane patterns.
     dependent_instructions lists those whose conflicts follow the input values with their
-    excess before and after the first change. ranks_dependent is true when every instruction
-    of the buffer follows the input values and the ranking counts them, which makes a fix
-    help less on other inputs. split_pcs names the instructions with lanes inside and
-    outside the buffer. tried counts the changes that fit the buffer, and with no change
-    found, note says that none of them lowers the excess. Each change gives in launch what
-    its extra bytes do to the launch of the kernel: the outcome (same launch, fits, fewer
-    blocks, or over the limit), the shared memory of a block before and after, whether it is
-    a lower bound, the blocks per SM before and after with the limit of each of shared
-    memory, threads, and the device, the shared memory limit it stays under before and after
-    (default, opt-in, or beyond the opt-in), and a sentence to show. Among changes of equal
-    counts, one that keeps the launch ranks first. The top-level launch gives the recorded
-    launch as explain does. Both are null for a trace without device facts. same_launch
-    lists only the changes that keep the blocks per SM and stay inside the limit, and
-    launch_left_out counts the others.
+    excess before and after the first change, the least excess that one change leaves them
+    in fewest_excessive with that change, fewest_warps_lowered of their
+    fewest_warps_with_excess warps whose excess it lowers, and layout_helps, true when it
+    lowers a tenth of their excess in more warps than luck does. dependent_fewest gives the
+    same for all of them together. ranks_dependent is true when the search starts from an
+    instruction that follows the input values: the ranking then counts every instruction on
+    its recorded values and keeps only changes that help in more warps than luck does, which
+    may help less on other inputs. Each change then gives warps_lowered of its
+    warps_with_excess warps whose excess it lowers, each null otherwise. split_pcs names the
+    instructions with lanes inside and outside the buffer. tried counts the changes that fit
+    the buffer, and with no change found, note says that none of them lowers the excess.
+    Each change gives in launch what its extra bytes do to the launch of the kernel, as
+    whatif does. Among changes of equal counts, one that keeps the launch ranks first. The
+    top-level launch gives the recorded launch as explain does, with limited_by naming the
+    limits of shared memory, threads, the device, or registers that set its blocks per SM.
+    Both are null for a trace without device facts. same_launch lists only the changes that
+    keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
     """
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
@@ -166,18 +184,24 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     such as cub::DeviceMergeSortBlockSortKernel, and lists its kernel instances in
     instances. A source line adds up over the instances of its template. The answer keeps
     the worst lines of each unit up to the limit. Each line names the trace and the PC that
-    the other tools take, and says whether its conflicts follow the input values over all
-    launches, which no layout removes. A line inlined from another file, such as a header,
+    the other tools take, and data_dependent says whether its conflicts follow the input
+    values over all launches, with excess_range the fewest and the most extra units of one
+    warp. A layout change may remove a part of such conflicts, and suggest ranks each
+    change on the recorded values. A line inlined from another file, such as a header,
     keys on its origin there, with the call line in file, line, and source. After
     lanescope time, each kernel gives time_ns, its median time over the rounds, and times
     gives the kernel time of the run. unreadable_times names each kernel-times.json that
     could not be read, whose run keeps its counts without times. A line flags with
     guessed_zero_fill and without_opcode_rules the estimated counts that explain describes.
     partial_recordings lists each run whose recording left part of the program out: the
-    kernel filter with the launches it left out in filtered, the ctas range when it is not
-    the default, the launch_limit with the later launches it left out in beyond_limit, and
-    the launches left out by memory_limit, allocation_failed, without_patches,
-    graph_not_recorded, and unfinished. dropped counts the accesses that a full record
+    kernel filter with the launches it left out in filtered; the ctas range as FIRST, COUNT
+    when it left thread blocks out, with beyond_ctas the launches that have blocks outside it
+    and largest_grid the most blocks of one of them, since lanescope record keeps the first
+    64 blocks of each launch by default while kernel times cover every block; the
+    launch_limit with the later launches it left out in beyond_limit; and the launches left
+    out by memory_limit, allocation_failed, without_patches, graph_not_recorded, and
+    unfinished. launch_blocks gives for each run pairs of thread blocks and launches, 0
+    blocks for a trace without its grid. dropped counts the accesses that a full record
     buffer left out. time_modules above 1 marks a kernel name that several modules share,
     whose time adds up all of them.
     """
@@ -213,9 +237,12 @@ def compare(before_path: str, after_path: str) -> dict:
     the rounds of each side, or null for a side that lanescope time has not timed.
     unreadable_times names each kernel-times.json that could not be read.
     partial_recordings and dropped give for each side what its recording left out, as
-    summary does. same_recording is true when the two sides name one recording, commands
-    gives the command of each side when the two differ, and options each record option,
-    such as ctas, that differs. Counts then compare different work.
+    summary does, such as the thread blocks beyond the ctas range in beyond_ctas.
+    same_recording is true when the two sides name one recording, and counts then match.
+    commands gives the stored command of each side, or null for a side without one; two
+    commands that differ, such as two builds of one program, are the normal use. options
+    names each record option, such as ctas, that differs, whose counts then compare
+    different work.
     """
     before, after = pathlib.Path(before_path), pathlib.Path(after_path)
     data = recording_comparison.compare_summaries(
@@ -314,7 +341,7 @@ def _load(trace_path: str) -> tuple[Trace, list[dict]]:
 def build_mcp_server(allow_run: bool = False):
     """Return an MCP server with the LaneScope tools, and with record and time on request."""
     if MCPServer is None:
-        raise ImportError(f"the MCP server needs {environment_check.install_command('mcp')}")
+        raise ImportError(f"the MCP server needs {install_extras.install_command('mcp')}")
     mcp = MCPServer(
         "lanescope",
         version=__version__,

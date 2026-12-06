@@ -555,7 +555,7 @@ def test_the_listing_names_each_kernel_by_its_short_name(tmp_path):
 def test_a_server_reads_many_traces_in_several_processes(tmp_path, monkeypatch):
     for index in range(3):
         demos.transpose_trace(tiles_per_side=1).save(tmp_path / f"trace-{index}.npz")
-    monkeypatch.setattr(gui.summary, "PARALLEL_TRACES", 1)
+    monkeypatch.setattr(gui.summary, "BYTES_PER_WORKER", 1)
     answer = finished_summary(gui.Library([tmp_path], processes=True))
     (kernel,) = answer["kernels"]
     assert kernel["launches"] == 3
@@ -732,6 +732,19 @@ def test_the_instructions_on_one_buffer_share_its_ranking(tmp_path, monkeypatch)
     for pc in ("0x120", "0xb0"):
         gui.answer_get(library, "/api/suggest", {"id": "0/transpose.npz", "pc": pc})
     assert ranked == [layouts.Buffer(0, 4096)]
+
+
+def test_the_summary_notes_say_that_counts_cover_the_first_blocks_of_larger_launches(tmp_path):
+    trace = demos.transpose_trace()
+    trace.metadata["grid"] = [3_125, 1, 1]
+    trace.save(tmp_path / "trace-0.npz")
+    manifest = {"format": 1, "kernel": "", "ctas": [0, 64], "launch_limit": 0}
+    (tmp_path / "recording.json").write_text(json.dumps(manifest))
+    answer = gui.Library([tmp_path], background=False).summary()
+    assert answer["partial_notes"] == [
+        "Partial recording: the first 64 thread blocks of each launch (1 launch has 3,125). "
+        "Record again with --ctas to choose other blocks."
+    ]
 
 
 def test_the_summary_says_what_a_partial_recording_left_out(tmp_path):

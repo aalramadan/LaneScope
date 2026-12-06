@@ -23,6 +23,27 @@ int main(int argc, char** argv) {
     return lanescope::NamesFunction(bytes.data(), bytes.size(), argv[2]) ? 0 : 1;
 }
 """
+# The recorder matches --kernel against each kernel name through this function of cubin.h.
+NAME_HOLDS = r"""
+#include "cubin.h"
+
+#include <fstream>
+#include <sstream>
+
+int main(int argc, char** argv) {
+    std::ifstream file(argv[1]);
+    std::stringstream name;
+    name << file.rdbuf();
+    return lanescope::NameHolds(name.str(), argv[2]) ? 0 : 1;
+}
+"""
+# The mangled name of long_template_kernel<float, 0, 7919, ...> with 250 values, 2,402
+# characters, which the stress program of the recorder launches.
+LONG_TEMPLATE = (
+    "_Z20long_template_kernelIfJ"
+    + "".join(f"Li{7919 * index}E" for index in range(250))
+    + "EEvPT_4PackIJXT0_EEE"
+)
 KERNELS = """
 namespace at { namespace native {
 template <int N> __global__ void vectorized_elementwise_kernel(float* out) { out[threadIdx.x] = N; }
@@ -84,3 +105,21 @@ def test_a_kernel_matches_by_any_part_of_its_cpp_name(names_function):
     assert cubin is not None
     assert names_function(cubin, "at::native::vectorized_elementwise_kernel<4>(float*)")
     assert not names_function(cubin, "vectorized_elementwise_kernel<8>")
+
+
+@needs_compiler
+@pytest.mark.xfail(
+    strict=True,
+    reason="__cxa_demangle of GCC 16 gives up on mangled names longer than 1,024 characters",
+)
+def test_a_kernel_with_a_name_of_thousands_of_characters_matches_by_its_cpp_name(tmp_path):
+    source = tmp_path / "name_holds.cpp"
+    source.write_text(NAME_HOLDS)
+    program = tmp_path / "name_holds"
+    command = ["g++", "-std=c++17", f"-I{build.RECORDER_DIR}", str(source), "-o", str(program)]
+    subprocess.run(command, check=True)
+    name = tmp_path / "name.txt"
+    name.write_text(LONG_TEMPLATE)
+    assert len(LONG_TEMPLATE) == 2_402
+    holds = subprocess.run([str(program), str(name), "long_template_kernel<float"], check=False)
+    assert holds.returncode == 0

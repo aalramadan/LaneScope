@@ -16,6 +16,7 @@ from lanescope.cuda.driver import Driver
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
+from lanescope.text_view import plural
 from lanescope.trace import read_metadata
 
 # A recording with more traces than this prints their count in place of their paths.
@@ -27,6 +28,9 @@ PROGRESS_SECONDS = 5.0
 OWN_ENTRY = re.compile(r"build|run\.json|\.?recording\.json(\.part)?|process-\d+")
 EARLIER_TRACE = re.compile(r"trace-\d+\.npz")
 UNREADABLE_MODULE = "nvdisasm cannot read"
+# The recorder reads the C++ form of a kernel name through __cxa_demangle, which gives up
+# on longer mangled names, as GCC 16 does.
+DEMANGLED_LENGTH = 1_024
 
 
 def add_parsers(commands: argparse._SubParsersAction) -> None:
@@ -47,7 +51,13 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         default=(0, 64),
         help="FIRST:COUNT of the CTAs to record",
     )
-    run.add_argument("--kernel", default="", help="record only kernels whose name holds this text")
+    run.add_argument(
+        "--kernel",
+        default="",
+        help="record only kernels whose name holds this text, in its C++ or its mangled form. "
+        f"A mangled name longer than {DEMANGLED_LENGTH:,} characters matches only by a part "
+        "of its mangled form, such as the kernel name without its template arguments",
+    )
     run.add_argument(
         "--capacity",
         type=argument_types.capacity,
@@ -102,8 +112,8 @@ def _record(args: argparse.Namespace) -> int:
     )
     if replaced:
         print(
-            f"lanescope: this recording replaces the {replaced:,} trace"
-            f"{'' if replaced == 1 else 's'} of the earlier one in {args.out}.",
+            f"lanescope: this recording replaces the {plural(replaced, 'trace')} of the earlier "
+            f"one in {args.out}.",
             file=sys.stderr,
             flush=True,
         )
@@ -149,7 +159,7 @@ def _record(args: argparse.Namespace) -> int:
     unended = sum(not process["ended"] for process in manifest["processes"]) if manifest else 0
     if unended:
         print(
-            f"lanescope: {unended} process{'' if unended == 1 else 'es'} of the program ended "
+            f"lanescope: {plural(unended, 'process')} of the program ended "
             "through _exit or a signal, without the exit handler of the recorder. Their launches "
             "after their last synchronization have no launch files.",
             file=sys.stderr,
@@ -183,8 +193,7 @@ def _progress_lines(folder: pathlib.Path, asked: bool) -> Iterator[None]:
         while not stop.wait(PROGRESS_SECONDS):
             saved = len(capture.launch_files(folder))
             text = (
-                f"lanescope: {saved:,} launch{'' if saved == 1 else 'es'} saved after "
-                f"{time.monotonic() - start:.0f} s"
+                f"lanescope: {plural(saved, 'launch')} saved after {time.monotonic() - start:.0f} s"
             )
             print(f"\r{text}\033[K" if terminal else text, end="" if terminal else "\n",
                   file=sys.stderr, flush=True)  # fmt: skip
@@ -216,6 +225,21 @@ def _left_folder(folder: pathlib.Path, made: bool) -> str:
     return f" The folder {folder} stays, since {why}."
 
 
+def _long_names_hint(kernels: list[str], names: dict[str, str]) -> str:
+    """Return the sentence on kernel names too long for the C++ form that --kernel reads, or ""."""
+    long_name = next(
+        (name for name in kernels if name.startswith("_Z") and len(name) > DEMANGLED_LENGTH), None
+    )
+    if long_name is None:
+        return ""
+    example = kernel_names.template_name(names[long_name]).split("::")[-1]
+    return (
+        f". The recorder reads the C++ form of a mangled name only up to {DEMANGLED_LENGTH:,} "
+        "characters, and a longer name matches --kernel only by a part of its mangled form, "
+        f"such as --kernel {shlex.quote(example)}"
+    )
+
+
 def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
     """Return why a recording holds no launch files, from the manifest of its processes."""
     if not manifest or not manifest.get("seen"):
@@ -227,6 +251,7 @@ def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
             f"No kernel name holds {kernel!r}. The program made {manifest['seen']:,} launches "
             f"of kernels such as {listed}. --kernel matches any part of the C++ name of a "
             "kernel with the same capitals, such as gemm in void gemm<128>(float*)"
+            f"{_long_names_hint(manifest['kernels'], names)}"
         )
     if manifest.get("outside_ctas") == manifest["seen"] - manifest.get("filtered", 0):
         first = (manifest.get("ctas") or [0])[0]
@@ -242,7 +267,7 @@ def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool, bool
     failed on a module."""
     disassemblers = find_toolchain().disassemblers
     if not disassemblers:
-        print(f"lanescope: {capture.NO_DISASSEMBLER}", file=sys.stderr)
+        print(f"lanescope: {capture.missing_disassembler_note()}", file=sys.stderr)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         paths = capture.import_recording(folder, disassemblers)
@@ -258,10 +283,7 @@ def _import_messages(found: list[str]) -> list[str]:
     messages = [message for message in found if not message.startswith(UNREADABLE_MODULE)]
     if len(unread) > 1:
         more = len(unread) - 1
-        unread = [
-            f"{unread[0]} nvdisasm cannot read {more:,} more module{'' if more == 1 else 's'} "
-            "either."
-        ]
+        unread = [f"{unread[0]} nvdisasm cannot read {plural(more, 'more module')} either."]
     return unread + messages
 
 
@@ -291,15 +313,16 @@ def _report_traces(
         for path in paths:
             print(f"wrote {path}")
     else:
-        print(f"wrote {len(paths)} traces to {folder}")
+        print(f"wrote {plural(len(paths), 'trace')} to {folder}")
     if left_out[0]:
         first = "the first launch" if left_out[1] == 1 else f"the first {left_out[1]}"
         print(
-            f"left out {left_out[0]:,} later launches, since --launches {left_out[1]} records "
+            f"left out {plural(left_out[0], 'later launch')}, since --launches {left_out[1]} "
+            "records "
             f"{first} of each kernel"
         )
     metadata = [read_metadata(path) for path in paths]
-    launches = f"{len(paths)} launches" if len(paths) != 1 else "1 launch"
+    launches = plural(len(paths), "launch")
     unlisted = sum(
         unread_modules and item.get("listing") is False and not item.get("lines")
         for item in metadata
@@ -332,7 +355,7 @@ def _report_traces(
         )
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
-            f"{sum(lost):,} accesses, therefore their counts are low. {advice}",
+            f"{plural(sum(lost), 'access')}, therefore their counts are low. {advice}",
             file=sys.stderr,
         )
     timing = (

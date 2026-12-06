@@ -10,6 +10,18 @@ def version_text(version: int) -> str:
     return f"{version // 1000}.{version % 1000 // 10}"
 
 
+def driver_version(library: str = "libcuda.so.1") -> int | None:
+    """Return the CUDA version that the driver supports, such as 13010, or None without one."""
+    try:
+        found = ctypes.CDLL(library)
+    except OSError:
+        return None
+    version = ctypes.c_int()
+    if found.cuDriverGetVersion(ctypes.byref(version)) != 0:
+        return None
+    return version.value
+
+
 def _pointers(arguments: Sequence[ctypes._SimpleCData | ctypes.Array]) -> ctypes.Array:
     return (ctypes.c_void_p * len(arguments))(
         *[ctypes.cast(ctypes.byref(argument), ctypes.c_void_p) for argument in arguments]

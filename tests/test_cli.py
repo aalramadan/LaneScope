@@ -309,6 +309,28 @@ def write_process_manifest(out_dir, **counts):
     (folder / "process.json").write_text(json.dumps(manifest))
 
 
+def test_record_says_that_a_long_kernel_name_matches_only_by_its_mangled_form(
+    tmp_path, monkeypatch, capsys
+):
+    long_name = "_Z20long_template_kernelIfJ" + "Li7919E" * 200 + "EEvPT_"
+    fake_recorder(monkeypatch, status=0, launches=0)
+    write_process_manifest(tmp_path, seen=3, filtered=3, kernels=[long_name])
+    assert run_record(tmp_path, "--kernel", "long_template_kernel<float") == 2
+    err = capsys.readouterr().err
+    assert (
+        "The recorder reads the C++ form of a mangled name only up to 1,024 characters, and "
+        "a longer name matches --kernel only by a part of its mangled form, such as "
+        "--kernel long_template_kernel."
+    ) in err
+
+
+def test_the_help_of_record_states_the_length_up_to_which_kernel_reads_cpp_names(capsys):
+    with pytest.raises(SystemExit):
+        main(["record", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "longer than 1,024 characters matches only by a part of its mangled form" in help_text
+
+
 def test_record_counts_the_processes_that_ended_without_the_exit_handler(
     tmp_path, monkeypatch, capsys
 ):
@@ -355,6 +377,18 @@ def test_record_says_how_many_launches_its_launch_limit_left_out(tmp_path, monke
     assert settings["launches"] == 2
     out = capsys.readouterr().out
     assert "left out 8 later launches, since --launches 2 records the first 2 of each kernel" in out
+
+
+def test_record_says_in_the_singular_that_its_launch_limit_left_out_one_launch(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    write_process_manifest(tmp_path, seen=2, saved=1, beyond_limit=1)
+    assert run_record(tmp_path, "--launches", "1") == 0
+    out = capsys.readouterr().out
+    assert (
+        "left out 1 later launch, since --launches 1 records the first launch of each kernel" in out
+    )
 
 
 def test_record_says_at_the_start_what_it_records_and_that_the_program_runs_slower(
@@ -885,7 +919,7 @@ def test_summary_skips_files_without_a_trace_and_says_so(recording, capsys):
 def test_summary_reads_a_large_recording_in_several_processes(recording, monkeypatch, capsys):
     assert main(["summary", str(recording), "--json"]) == 0
     serial = json.loads(capsys.readouterr().out)
-    monkeypatch.setattr(summary, "PARALLEL_TRACES", 1)
+    monkeypatch.setattr(summary, "BYTES_PER_WORKER", 1)
     assert main(["summary", str(recording), "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == serial
 
@@ -898,7 +932,25 @@ def test_explain_gives_each_excess_as_a_part_of_the_kernel_and_marks_input_value
     assert "of kernel" in out.splitlines()[2]
     atomic = next(line for line in out.splitlines() if line.startswith("0x0170"))
     assert atomic.endswith("% *")
-    assert "No layout of the buffer removes them." in out
+    assert "No layout of the buffer removes them." not in out
+    assert (
+        "* The conflicts of this instruction follow the values that the kernel reads, such as "
+        "the bins of a histogram. A layout change may remove a part of them, and lanescope "
+        "suggest ranks each change on the recorded values with the warps whose conflicts it "
+        "lowers." in out
+    )
+
+
+def test_lanes_of_an_instruction_that_follows_its_values_points_to_suggest(tmp_path, capsys):
+    path = tmp_path / "histogram.npz"
+    demos.histogram_trace().save(path)
+    assert main(["lanes", str(path), "--pc", hex(demos.PC_ADD_BIN)]) == 0
+    out = capsys.readouterr().out
+    assert "lanescope suggest ranks each change on the recorded values" in out
+    transpose = tmp_path / "transpose.npz"
+    demos.transpose_trace().save(transpose)
+    assert main(["lanes", str(transpose), "--pc", "0x120"]) == 0
+    assert "lanescope suggest" not in capsys.readouterr().out
 
 
 def test_suggest_finds_no_change_that_lowers_a_histogram_in_more_warps_than_luck(tmp_path, capsys):
@@ -1269,6 +1321,18 @@ def test_explain_warns_about_the_accesses_that_a_full_record_buffer_left_out(tmp
     err = capsys.readouterr().err
     assert "left out 250,880 accesses" in err
     assert "--capacity" in err
+
+
+def test_explain_counts_one_access_that_a_full_record_buffer_left_out_in_the_singular(
+    tmp_path, capsys
+):
+    path = tmp_path / "full.npz"
+    trace = demos.transpose_trace()
+    Trace.from_accesses(
+        [trace.access(row) for row in range(len(trace))], trace.metadata | {"dropped": 1}
+    ).save(path)
+    assert main(["explain", str(path)]) == 0
+    assert "left out 1 access, therefore" in capsys.readouterr().err
 
 
 def test_summary_full_names_shows_the_template_arguments_of_each_kernel(tmp_path, capsys):

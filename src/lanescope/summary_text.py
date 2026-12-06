@@ -11,6 +11,7 @@ from lanescope.text_view import (
     GUESSED_ZERO_FILL,
     PLAIN_RULES_MARK,
     WITHOUT_OPCODE_RULES,
+    plural,
     printable,
 )
 
@@ -21,9 +22,10 @@ UNITS = {
 }
 MARK = "*"
 DROPPED_REMEDY = (
-    " Their counts are low. Record again with a larger --capacity or with fewer CTAs, such as "
-    "--ctas 0:8."
+    " Their counts are low. Record again with a larger --capacity or with fewer thread blocks, "
+    "such as --ctas 0:8."
 )
+BLOCKS_TIMED = " The kernel times cover all thread blocks, and the counts only those recorded."
 # Marks the time of a kernel name that lanescope time found in several modules.
 MODULES_MARK = "^"
 MODULES_NOTE = (
@@ -117,12 +119,12 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
     kernels = data["kernels"]
     instances = sum(len(kernel["instances"]) for kernel in kernels)
     templates = len({(kernel["run"], kernel["template"]) for kernel in kernels})
-    grouped = f" in {_plural(templates, 'template')}" if templates < instances else ""
+    grouped = f" in {plural(templates, 'template')}" if templates < instances else ""
     view = View(
         [
             (
                 *(_listed([Code(run) for run in data["runs"]]) or ("no run",)),
-                f": {_plural(data['traces'], 'launch')} of {_plural(instances, 'kernel')}{grouped}",
+                f": {plural(data['traces'], 'launch')} of {plural(instances, 'kernel')}{grouped}",
             )
         ]
     )
@@ -135,7 +137,7 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
                 "Kernel time",
                 *of_run,
                 f": {duration(timed['total_ns'])}, the median of "
-                f"{_plural(timed['rounds'], 'round')} without the recorder.",
+                f"{plural(timed['rounds'], 'round')} without the recorder.",
             )
         )
     by_time = order == "time" and bool(run_totals)
@@ -213,7 +215,7 @@ def _kernel_table(
         mark = f"({several:,} instances)" if several > 1 else ""
         table.rows.append([*row, Code(kernel[name], mark)])
     if len(ranked) > limit:
-        table.under.append((f"and {_plural(len(ranked) - limit, 'more kernel')}",))
+        table.under.append((f"and {plural(len(ranked) - limit, 'more kernel')}",))
     if not by_time:
         table.footnotes += _left_out_kernels(data["kernels"], unit, memory)
     if run_totals and any(modules_mark(kernel) for kernel in ranked[:limit]):
@@ -234,7 +236,7 @@ def _left_out_kernels(kernels: list[dict], unit: str, memory: str) -> list[Sente
     other = next(name for name in UNITS if name != unit)
     count = sum(len(kernel["instances"]) for kernel in missing)
     sentence: Sentence = (
-        f"The table leaves out {_plural(count, 'kernel')} without {memory.lower()} accesses.",
+        f"The table leaves out {plural(count, 'kernel')} without {memory.lower()} accesses.",
     )
     if any(kernel["totals"][other]["achieved"] for kernel in missing):
         command = "lanescope summary --global" if other == "sectors" else "lanescope summary"
@@ -273,16 +275,19 @@ def _line_table(data: dict, lines: list[dict], unit: str, limit: int, name: str)
     if found > limit:
         table.under.append(_more_lines(found - limit, limit, len(lines)))
     if any(line["data_dependent"] for line in lines[:limit]):
-        table.footnotes.append(
-            (
-                f"{MARK} The conflicts of this line follow the values that the kernel reads, such "
-                "as the bins of a histogram. A layout change may remove a part of them, and ",
-                Code("lanescope suggest"),
-                " counts each change on the recorded values.",
-            )
-        )
+        table.footnotes.append(data_dependent_note("line"))
     table.footnotes += [(note,) for note in estimate_notes(lines[:limit])]
     return table
+
+
+def data_dependent_note(place: str) -> Sentence:
+    """Return the footnote of a line or an instruction whose conflicts follow the input values."""
+    return (
+        f"{MARK} The conflicts of this {place} follow the values that the kernel reads, such as "
+        "the bins of a histogram. A layout change may remove a part of them, and ",
+        Code("lanescope suggest"),
+        " ranks each change on the recorded values with the warps whose conflicts it lowers.",
+    )
 
 
 def line_marks(row: dict) -> str:
@@ -317,7 +322,7 @@ def _more_lines(more: int, limit: int, kept: int) -> Sentence:
     """
     listed = "them" if limit + more <= kept else f"{kept - limit:,} of them"
     return (
-        f"and {_plural(more, 'more line')} (",
+        f"and {plural(more, 'more line')} (",
         Code(f"--limit {min(limit + more, kept)}"),
         f" lists {listed})",
     )
@@ -356,18 +361,20 @@ def _timing_step(data: dict) -> list[Sentence]:
 def partial_recording_lines(data: dict) -> list[Sentence]:
     """Return one line for each run of a summary that its recording holds only in part.
 
-    The line names what the recording left out: kernels, CTAs, launches, and the accesses
-    that a full record buffer dropped, with the remedy for the last. A whole recording
-    gives no line.
+    The line names what the recording left out: kernels, thread blocks, launches, and the
+    accesses that a full record buffer dropped, with the remedy for the last. Blocks left
+    out of a timed run add that its kernel times cover every block. A whole recording gives
+    no line.
     """
     scopes = data.get("partial_recordings", [])
+    timed = {found["run"] for found in data.get("times", [])}
     dropped = data["dropped"]
     lost: list[Sentence] = []
     if dropped["traces"]:
         lost.append(
             (
-                f"a full record buffer left out {dropped['records']:,} accesses of "
-                f"{_plural(dropped['traces'], 'launch')}",
+                f"a full record buffer left out {plural(dropped['records'], 'access')} of "
+                f"{plural(dropped['traces'], 'launch')}",
             )
         )
     remedy = (DROPPED_REMEDY,) if lost else ()
@@ -378,24 +385,34 @@ def partial_recording_lines(data: dict) -> list[Sentence]:
                 Code(scope["run"]),
                 ": ",
                 *_clause_list(_scope_clauses(scope)),
+                *_blocks_notes(scope, timed),
             )
             for scope in scopes
         ]
         return lines + [("Partial counts: ", *_clause_list(lost), *remedy)] if lost else lines
     clauses = [clause for scope in scopes for clause in _scope_clauses(scope)] + lost
-    return [("Partial recording: ", *_clause_list(clauses), *remedy)] if clauses else []
+    notes = tuple(part for scope in scopes for part in _blocks_notes(scope, timed))
+    return [("Partial recording: ", *_clause_list(clauses), *remedy, *notes)] if clauses else []
+
+
+def _blocks_notes(scope: dict, timed: set[str]) -> Sentence:
+    """Return what a recording that left thread blocks out adds: the times and the remedy."""
+    if not scope.get("beyond_ctas"):
+        return ()
+    covered = (BLOCKS_TIMED,) if scope["run"] in timed else ()
+    return (*covered, " Record again with ", Code("--ctas"), " to choose other blocks.")
 
 
 def partial_recording_notes(data: dict) -> list[str]:
     """Return the lines of partial_recording_lines as plain text, as the page shows them."""
-    return [_plain_sentence(line) for line in partial_recording_lines(data)]
+    return [plain_sentence(line) for line in partial_recording_lines(data)]
 
 
 def _scope_clauses(scope: dict) -> list[Sentence]:
     """Return what one partial recording left out, one clause each."""
     clauses: list[Sentence] = []
     if scope["kernel"]:
-        other = f" ({_plural(scope['filtered'], 'launch')} of others left out)"
+        other = f" ({plural(scope['filtered'], 'launch')} of others left out)"
         clauses.append(
             (
                 "only the kernels whose name holds ",
@@ -406,16 +423,19 @@ def _scope_clauses(scope: dict) -> list[Sentence]:
     if scope["ctas"]:
         first, count = scope["ctas"]
         ctas = (
-            f"{_first(count, 'CTA')} of each launch"
+            f"{_first(count, 'thread block')} of each launch"
             if first == 0
-            else f"CTAs {first:,} to {first + count - 1:,} of each launch"
+            else f"thread blocks {first:,} to {first + count - 1:,} of each launch"
         )
+        if beyond := scope.get("beyond_ctas"):
+            more = "has" if beyond == 1 else "have up to"
+            ctas += f" ({plural(beyond, 'launch')} {more} {scope['largest_grid']:,})"
         clauses.append((ctas,))
     if scope["beyond_limit"]:
         clauses.append(
             (
                 f"{_first(scope['launch_limit'], 'launch')} of each kernel "
-                f"({scope['beyond_limit']:,} later ones left out)",
+                f"({plural(scope['beyond_limit'], 'later one')} left out)",
             )
         )
     counted = (
@@ -426,14 +446,14 @@ def _scope_clauses(scope: dict) -> list[Sentence]:
         ("unfinished", "unfinished when the program ended"),
     )
     clauses += [
-        (f"{_plural(scope[name], 'launch')} {words}",) for name, words in counted if scope[name]
+        (f"{plural(scope[name], 'launch')} {words}",) for name, words in counted if scope[name]
     ]
     return clauses
 
 
 def _first(count: int, noun: str) -> str:
     """Return the first `count` of a noun, such as the first launch or the first 8 CTAs."""
-    return f"the first {noun}" if count == 1 else f"the first {_plural(count, noun)}"
+    return f"the first {noun}" if count == 1 else f"the first {plural(count, noun)}"
 
 
 def _clause_list(clauses: list[Sentence]) -> Sentence:
@@ -450,7 +470,7 @@ def _clause_list(clauses: list[Sentence]) -> Sentence:
 def notes(data: dict) -> list[str]:
     """Return the warnings of a summary: launches without lines, bad files, and partial times."""
     found = []
-    traces = _plural(data["traces"], "launch")
+    traces = plural(data["traces"], "launch")
     if data["without_lines"]:
         found.append(
             f"No source lines in {data['without_lines']} of {traces}. Build the program with "
@@ -482,7 +502,7 @@ def _timed_beyond_recorded(data: dict) -> list[str]:
         return []
     first = kernels[0]
     which = (
-        f"{_plural(len(kernels), 'kernel')}, such as {printable(first['name'])}"
+        f"{plural(len(kernels), 'kernel')}, such as {printable(first['name'])}"
         if len(kernels) > 1
         else printable(first["name"])
     )
@@ -495,7 +515,7 @@ def _timed_beyond_recorded(data: dict) -> list[str]:
 
 def unreadable_files_note(data: dict) -> str:
     """Return the note on the files of a summary without a trace, with the reasons of the first."""
-    return f"skipped {_plural(data['unreadable'], 'file')} without a trace{_reasons(data)}"
+    return f"skipped {plural(data['unreadable'], 'file')} without a trace{_reasons(data)}"
 
 
 def no_readable_trace(data: dict) -> str:
@@ -529,18 +549,18 @@ def quoted(path: object) -> str:
 
 def render_text(view: View) -> str:
     """Return a view as text, with its tables in columns of fixed width."""
-    out = [_plain_sentence(sentence) for sentence in view.opening]
+    out = [plain_sentence(sentence) for sentence in view.opening]
     for table in view.tables:
         out += ["", table.title, _text_row([column.title for column in table.columns], table)]
         out += [_text_row([_plain_part(cell) for cell in row], table) for row in table.rows]
         indent = " " * (abs(table.columns[0].width) + 2)
-        out += [indent + _plain_sentence(sentence) for sentence in table.under]
+        out += [indent + plain_sentence(sentence) for sentence in table.under]
         if table.total is not None:
             out.append(_text_row([_plain_part(cell) for cell in table.total], table))
         if table.footnotes:
-            out += ["", *(_plain_sentence(sentence) for sentence in table.footnotes)]
+            out += ["", *(plain_sentence(sentence) for sentence in table.footnotes)]
     if view.closing:
-        out += ["", *(_plain_sentence(sentence) for sentence in view.closing)]
+        out += ["", *(plain_sentence(sentence) for sentence in view.closing)]
     return "\n".join(out)
 
 
@@ -574,7 +594,8 @@ def _plain_part(part: Part) -> str:
     return f"{text} {part.mark}" if part.mark else text
 
 
-def _plain_sentence(sentence: Sentence) -> str:
+def plain_sentence(sentence: Sentence) -> str:
+    """Return a sentence as plain text, as the text of a summary shows it."""
     return "".join(_plain_part(part) for part in sentence)
 
 
@@ -664,8 +685,3 @@ def _time_unit(nanoseconds: float) -> tuple[float, str, int]:
     )
     value = rounded / scale
     return scale, name, max(0, 2 - math.floor(math.log10(value))) if value else 0
-
-
-def _plural(value: int, noun: str) -> str:
-    ending = "es" if noun.endswith("ch") else "s"
-    return f"{value:,} {noun}{'' if value == 1 else ending}"

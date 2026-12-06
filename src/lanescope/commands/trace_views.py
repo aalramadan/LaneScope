@@ -8,6 +8,7 @@ import numpy as np
 from lanescope import kernel_times, summary, summary_text, text_view, trace_reports
 from lanescope.commands import argument_types
 from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
+from lanescope.model.data_dependence import data_dependent
 from lanescope.trace import Space, Trace
 
 TRACE_HELP = "trace file, or recording folder for the trace with its worst line"
@@ -23,6 +24,8 @@ BANK_GRID_KEY = """key:
               therefore this bank takes the most passes of the phase"""
 # The most instructions or rows that a message names.
 NAMED = 10
+# A summary of more traces than this shows its progress on a terminal.
+PROGRESS_TRACES = 8
 
 TABLE_HEADER = (
     f"{'pc':8}{'line':>5}  {'space':7}{'kind':6}{'width':>5}{'requests':>10}  {'unit':11}"
@@ -175,7 +178,9 @@ def print_explanation(args: argparse.Namespace) -> int:
             print(f"{'':15}{text_view.printable(origin)}")
     notes = summary_text.estimate_notes(data["instructions"])
     if any(record["data_dependent"] for record in data["instructions"]):
-        notes.insert(0, f"{summary_text.MARK} {text_view.DATA_DEPENDENT}")
+        notes.insert(
+            0, summary_text.plain_sentence(summary_text.data_dependent_note("instruction"))
+        )
     if notes:
         print()
         print("\n".join(notes))
@@ -187,7 +192,8 @@ def _warn_about_dropped_records(trace: Trace) -> None:
     dropped = int(trace.metadata.get("dropped", 0))
     if dropped:
         print(
-            f"lanescope: the record buffer filled up and left out {dropped:,} accesses, therefore "
+            "lanescope: the record buffer filled up and left out "
+            f"{text_view.plural(dropped, 'access')}, therefore "
             "the counts of the last instructions are low. Record again with a larger --capacity "
             "or with fewer CTAs, such as --ctas 0:8.",
             file=sys.stderr,
@@ -211,18 +217,12 @@ def require_pc(trace: Trace, pc: int, space: Space | None = None) -> list[Instru
     pcs = list(dict.fromkeys(f"{counter.pc:#x}" for counter in counters))
     if not pcs:
         raise ValueError(f"the trace has no {what} access")
-    named = _named(pcs[:NAMED])
+    named = text_view.listed(pcs[:NAMED])
     rest = f", and {len(pcs) - NAMED} more that lanescope explain lists" if len(pcs) > NAMED else ""
     raise ValueError(
         f"the trace has no {what} access at pc {pc:#x}. Its {what} instructions are at "
         f"{named}{rest}, worst first."
     )
-
-
-def _named(items: list[str]) -> str:
-    if len(items) < 3:
-        return " and ".join(items)
-    return f"{', '.join(items[:-1])}, and {items[-1]}"
 
 
 def _summary(args: argparse.Namespace) -> int:
@@ -275,7 +275,7 @@ def _summary(args: argparse.Namespace) -> int:
 def _read_facts(paths: list[pathlib.Path]) -> list[summary.TraceFacts | None]:
     """Return the facts of each trace, with the progress on a terminal for a large recording."""
     found = []
-    shown = sys.stderr.isatty() and len(paths) > summary.PARALLEL_TRACES
+    shown = sys.stderr.isatty() and len(paths) > PROGRESS_TRACES
     for index, facts in enumerate(summary.read_many(paths, processes=True), 1):
         found.append(facts)
         if shown:
@@ -308,7 +308,7 @@ def _lanes(args: argparse.Namespace) -> int:
     if args.row is not None:
         rows = np.flatnonzero(trace.pc == pc)
         if args.row not in rows:
-            examples = _named([str(row) for row in rows[:3].tolist()])
+            examples = text_view.listed([str(row) for row in rows[:3].tolist()])
             raise ValueError(
                 f"row {args.row} is no access of pc {pc:#x}. Its {len(rows):,} rows include "
                 f"{examples}. lanescope lanes {summary_text.quoted(path)} --pc {pc:#x} "
@@ -319,15 +319,26 @@ def _lanes(args: argparse.Namespace) -> int:
     if space == Space.SHARED:
         print()
         print(BANK_GRID_KEY)
+    if note := data_dependent_lanes_note(trace, pc):
+        print()
+        print(note)
     return 0
+
+
+def data_dependent_lanes_note(trace: Trace, pc: int) -> str:
+    """Return the note under the lanes of an instruction whose conflicts follow its values."""
+    if not any(key[0] == pc for key in data_dependent(trace, count_instructions(trace))):
+        return ""
+    return summary_text.plain_sentence(summary_text.data_dependent_note("instruction"))
 
 
 def _print_rows(path: pathlib.Path, trace: Trace, pc: int, space: Space) -> None:
     """Print the access patterns of an instruction, worst first, with a row of each."""
     data = trace_reports.patterns(trace, pc, space)
     kind = trace.access(data["patterns"][0]["row"]).kind.name.lower()
-    patterns = f"{data['count']:,} pattern{'' if data['count'] == 1 else 's'}"
-    print(f"pc {pc:#x}, {data['space']} {kind}: {data['rows']:,} rows in {patterns}, worst first")
+    patterns = text_view.plural(data["count"], "pattern")
+    rows = text_view.plural(data["rows"], "row")
+    print(f"pc {pc:#x}, {data['space']} {kind}: {rows} in {patterns}, worst first")
     print(
         f"{'row':>8}{'CTA':>8}{'warp':>6}{'achieved':>10}{'ideal':>7}{'excessive':>10}"
         f"{'rows alike':>12}"
@@ -338,5 +349,6 @@ def _print_rows(path: pathlib.Path, trace: Trace, pc: int, space: Space) -> None
             f"{item['ideal']:7d}{item['excessive']:10d}{item['repeats']:12,d}"
         )
     if data["count"] > len(data["patterns"]):
-        print(f"and {data['count'] - len(data['patterns']):,} more patterns with less excess")
+        more = text_view.plural(data["count"] - len(data["patterns"]), "more pattern")
+        print(f"and {more} with less excess")
     print(f"lanescope lanes {summary_text.quoted(path)} --pc {pc:#x} --row ROW shows one of them.")

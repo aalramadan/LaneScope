@@ -232,7 +232,9 @@ class Library:
         runs = {file.run: summary.run_of(file.path) for file in files}
         times, unreadable_times = summary.run_times(runs)
         data = summary.summarize(items, times=times, unreadable_times=unreadable_times)
-        data["partial_recordings"] = summary.run_scopes({name: runs[name] for name in data["runs"]})
+        data["partial_recordings"] = summary.run_scopes(
+            {name: runs[name] for name in data["runs"]}, data["launch_blocks"]
+        )
         # The page shows the lines of a partial recording as the summary command words them.
         data["partial_notes"] = summary_text.partial_recording_notes(data)
         return {"state": "done", "truncated": len(files) == summary.MAX_TRACES} | data

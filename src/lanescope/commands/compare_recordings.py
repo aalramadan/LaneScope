@@ -22,6 +22,7 @@ from lanescope.summary_text import (
     render_markdown,
     render_text,
 )
+from lanescope.text_view import listed, plural, printable
 
 WITHIN_SPREAD = "within spread"
 TOO_FEW_ROUNDS = "too few rounds"
@@ -29,6 +30,10 @@ TOO_FEW_ROUNDS = "too few rounds"
 ROUNDS = 5
 # How a row names the instances it adds up, by its matched_instances.
 INSTANCE_MARKS = {"all": "", "some": "(shared instances)", "none": "(instances differ)"}
+# The longest command that the header of a side shows whole, and the most kernels that the
+# warning on the kernels of one side alone names per side.
+COMMAND_WIDTH = 100
+NAMED_KERNELS = 5
 INSTANCE_NOTES = {
     "some": "shared instances: the row adds up only the instances of the template that both "
     "sides hold. The others are listed under the kernels of one side alone.",
@@ -83,20 +88,18 @@ def _compare(args: argparse.Namespace) -> int:
 
 
 def difference_warnings(data: dict, before: pathlib.Path) -> list[str]:
-    """Return the warnings on two sides that do not run the same work, or on one side twice."""
+    """Return the warnings on two sides that do not run the same work, or on one side twice.
+
+    Two commands that differ, such as two builds of one program or a flag that turns a fix
+    on, are the normal use of a comparison and give no warning.
+    """
     if data["same_recording"]:
         return [
             f"before and after name the same recording, {before}, therefore every count and time "
             "matches. Record the program again into another folder after the change, such as "
             "lanescope record --out after -- ./my_app."
         ]
-    found = []
-    if commands := data["commands"]:
-        found.append(
-            f"the two recordings ran different commands, {shlex.join(commands['before'])} "
-            f"before and {shlex.join(commands['after'])} after. Their counts compare only where "
-            "the two runs do the same work."
-        )
+    found = _one_sided_warnings(data)
     if data["options"]:
         changed = ", ".join(
             f"{_option_text(item['option'], item['before'])} before and "
@@ -108,6 +111,28 @@ def difference_warnings(data: dict, before: pathlib.Path) -> list[str]:
             "compare only over the same kernels, CTAs, and launches."
         )
     return found
+
+
+def _one_sided_warnings(data: dict) -> list[str]:
+    """Return the warning that names the kernels that only one side launched, if any."""
+    sides = [
+        (entries, side)
+        for entries, side in ((data["only_before"], "before"), (data["only_after"], "after"))
+        if entries
+    ]
+    if not sides:
+        return []
+    count = sum(len(entries) for entries, _ in sides)
+    named = []
+    for entries, side in sides:
+        names = [printable(entry["name"]) for entry in entries[:NAMED_KERNELS]]
+        if len(entries) > NAMED_KERNELS:
+            names.append(f"{len(entries) - NAMED_KERNELS:,} more")
+        named.append(f"{listed(names)} {side}")
+    return [
+        f"{plural(count, 'kernel')} ran on one side alone: {', and '.join(named)}. The totals "
+        "of each side include them."
+    ]
 
 
 def _option_text(name: str, value: object) -> str:
@@ -145,8 +170,10 @@ def comparison_view(
     view = View(
         [
             ("before: ", Code(str(before)), _rounds_suffix(timed["before"])),
+            *_command_line(data, "before"),
             *_partial_lines(data, "before"),
             ("after: ", Code(str(after)), _rounds_suffix(timed["after"])),
+            *_command_line(data, "after"),
             *_partial_lines(data, "after"),
             (
                 f"{memory}: {first['achieved']:,} {noun} before and {second['achieved']:,} after. "
@@ -182,11 +209,43 @@ def comparison_view(
     return view
 
 
+def _command_line(data: dict, side: str) -> list[Sentence]:
+    """Return the line that names the stored command of one side, shortened in its middle."""
+    command = (data.get("commands") or {}).get(side)
+    if not command:
+        return []
+    return [("command: ", Code(shortened_command(command, COMMAND_WIDTH - len("command: "))))]
+
+
+def shortened_command(command: list[str], width: int) -> str:
+    """Return a command in at most `width` characters, with … in place of its middle.
+
+    The program and the last arguments stay whole, and a program longer than the width
+    loses the middle of its text.
+    """
+    words = [printable(shlex.quote(word)) for word in command]
+    text = " ".join(words)
+    if len(text) <= width:
+        return text
+    tail: list[str] = []
+    room = width - len(words[0]) - len(" …")
+    for word in reversed(words[1:]):
+        if len(word) + 1 > room:
+            break
+        tail.insert(0, word)
+        room -= len(word) + 1
+    if room >= 0 and tail:
+        return " ".join([words[0], "…", *tail])
+    kept = (width - len(" … ")) // 2
+    return f"{text[:kept]} … {text[-kept:]}"
+
+
 def _partial_lines(data: dict, side: str) -> list[Sentence]:
     """Return the line that says what the recording of one side left out, if anything."""
     scopes, dropped = data["partial_recordings"][side], data["dropped"][side]
+    times = [{"run": scope["run"]} for scope in scopes] if data["timed"][side] else []
     return partial_recording_lines(
-        {"runs": [side], "partial_recordings": scopes, "dropped": dropped}
+        {"runs": [side], "partial_recordings": scopes, "dropped": dropped, "times": times}
     )
 
 
@@ -227,8 +286,8 @@ def _launches_note(rows: list[dict]) -> list[Sentence]:
     first, second = differing["before"]["launches"], differing["after"]["launches"]
     return [
         (
-            f"launches {first:,}/{second:,}: {first:,} launches before the change and {second:,} "
-            "after it. One number stands for the same count on the two sides.",
+            f"launches {first:,}/{second:,}: {plural(first, 'launch')} before the change and "
+            f"{second:,} after it. One number stands for the same count on the two sides.",
         )
     ]
 
@@ -433,8 +492,8 @@ def _range_text(side: dict) -> str:
 def _rounds_suffix(rounds: int | None) -> str:
     if rounds is None:
         return ", no kernel times"
-    return f", kernel times of {rounds} round{'' if rounds == 1 else 's'}"
+    return f", kernel times of {plural(rounds, 'round')}"
 
 
 def _hidden_kernels(count: int) -> list[Sentence]:
-    return [(f"and {count:,} more kernel{'' if count == 1 else 's'}",)] if count > 0 else []
+    return [(f"and {plural(count, 'more kernel')}",)] if count > 0 else []

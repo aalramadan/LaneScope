@@ -3,6 +3,7 @@ import concurrent.futures
 import dataclasses
 import gc
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -30,8 +31,11 @@ SKIPPED_FOLDERS = frozenset({"__pycache__", "node_modules"})
 MAX_LINES = 500
 # A summary reads at most this many trace files, which bounds a mistyped folder.
 MAX_TRACES = 20_000
-# Summaries of more traces than this read them in several processes at once.
-PARALLEL_TRACES = 8
+# A pool of processes starts one worker for each BYTES_PER_WORKER of trace files, each of
+# which counts TRACE_BYTES more for its fixed cost. A worker costs about 0.65 s of processor
+# time to start, and 24 MB take about 2 s to read in one process.
+BYTES_PER_WORKER = 24_000_000
+TRACE_BYTES = 16_000
 MAX_WORKERS = 8
 # Each worker has at most this many traces queued, which bounds the work that a program
 # still waits for once it stops.
@@ -92,6 +96,8 @@ class TraceFacts:
     dropped: int
     has_lines: bool
     instructions: tuple[Instruction, ...]
+    # The thread blocks of the launch, or 0 for a trace that keeps no grid.
+    blocks: int = 0
 
 
 def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
@@ -152,24 +158,37 @@ def recording_settings(folder: pathlib.Path) -> dict:
     return {name: run[name] for name in ("command", "cwd", *RECORD_OPTIONS) if name in run}
 
 
-def recording_scope(folder: pathlib.Path) -> dict | None:
+def recording_scope(
+    folder: pathlib.Path, launch_blocks: Sequence[Sequence[int]] = ()
+) -> dict | None:
     """Return what a recording folder leaves out of the run of its program, or None for nothing.
 
     The options come from recording.json, or from run.json for a recording without one:
-    a --kernel filter that left kernels out, a --ctas range other than the default, and
-    the launches that --launches, the memory limit of the recorder, a failed buffer, a
-    module without patches, or a CUDA graph left without a trace. `unfinished` counts the
-    launches that had not finished when their process ended.
+    a --kernel filter that left kernels out, a --ctas range that left thread blocks out,
+    and the launches that --launches, the memory limit of the recorder, a failed buffer, a
+    module without patches, or a CUDA graph left without a trace. `launch_blocks` gives the
+    thread blocks of the recorded launches as pairs of blocks and launches, as summarize
+    counts them. `beyond_ctas` counts the launches with blocks outside the range, the
+    largest of which has `largest_grid` blocks. Without the blocks of every launch, a range
+    other than the default counts as partial. `unfinished` counts the launches that had not
+    finished when their process ended.
     """
     manifest = _json_object(folder / capture.MANIFEST)
     settings = recording_settings(folder)
     kernel = manifest.get("kernel", settings.get("kernel", ""))
     ctas = manifest.get("ctas", settings.get("ctas"))
+    if not (isinstance(ctas, list) and len(ctas) == 2):
+        ctas = DEFAULT_CTAS if manifest or settings else None
+    beyond = [blocks for blocks, _ in launch_blocks if ctas and blocks > _recorded(ctas, blocks)]
+    known = bool(launch_blocks) and all(blocks for blocks, _ in launch_blocks)
+    chosen = ctas is not None and list(ctas) != DEFAULT_CTAS and not known
     filtered = int(manifest.get("filtered", 0))
     found = {
         "kernel": kernel if kernel and (filtered or not manifest) else None,
         "filtered": filtered,
-        "ctas": list(ctas) if isinstance(ctas, list) and list(ctas) != DEFAULT_CTAS else None,
+        "ctas": list(ctas) if ctas and (beyond or chosen) else None,
+        "beyond_ctas": sum(launches for blocks, launches in launch_blocks if blocks in beyond),
+        "largest_grid": max(beyond, default=0),
         "launch_limit": int(manifest.get("launch_limit", settings.get("launches", 0)) or 0),
         **{name: int(manifest.get(name, 0)) for name in LEFT_OUT_LAUNCHES},
         "unfinished": len(manifest.get("unfinished", [])),
@@ -180,12 +199,23 @@ def recording_scope(folder: pathlib.Path) -> dict | None:
     return found
 
 
-def run_scopes(runs: Mapping[str, pathlib.Path]) -> list[dict]:
-    """Return the run, its folder, and the scope of each run whose recording leaves part out."""
+def _recorded(ctas: Sequence[int], blocks: int) -> int:
+    """Return how many of the `blocks` thread blocks of a launch a --ctas range records."""
+    first, count = ctas
+    return max(0, min(blocks, first + count) - first)
+
+
+def run_scopes(
+    runs: Mapping[str, pathlib.Path], launch_blocks: Mapping[str, Sequence[Sequence[int]]]
+) -> list[dict]:
+    """Return the run, its folder, and the scope of each run whose recording leaves part out.
+
+    `launch_blocks` gives the thread blocks of the launches of each run, as summarize does.
+    """
     found = []
     for name, run in runs.items():
         folder = _run_folder(run)
-        scope = recording_scope(folder)
+        scope = recording_scope(folder, launch_blocks.get(name, ()))
         if scope is not None:
             found.append({"run": name, "folder": str(folder)} | scope)
     return found
@@ -224,10 +254,10 @@ def read_many(
 
     Each worker imports the main module of the program again, therefore only a program
     whose main module guards its start, such as the lanescope command, asks for processes.
+    The pool starts only where pool_workers finds work for two workers or more.
     """
-    workers = min(len(paths), os.cpu_count() or 1, MAX_WORKERS)
-    many = processes and len(paths) > PARALLEL_TRACES and workers > 1
-    if not many or not _main_importable():
+    workers = pool_workers(paths) if processes else 0
+    if not workers or not _main_importable():
         yield from (read_facts(path) for path in paths)
         return
     # Fresh interpreters suit a caller with threads of its own, such as the server of the GUI.
@@ -247,6 +277,23 @@ def read_many(
         # The queues of a closed pool hold semaphores until a collection frees them, and a
         # program stopped before that would report them as leaked.
         gc.collect()
+
+
+def pool_workers(paths: Sequence[pathlib.Path]) -> int:
+    """Return the workers of a pool that reads the trace files, or 0 where one process does.
+
+    Each worker gets BYTES_PER_WORKER of work, up to one per processor and MAX_WORKERS.
+    """
+    work = sum(_file_size(path) + TRACE_BYTES for path in paths)
+    workers = min(work // BYTES_PER_WORKER, len(paths), os.cpu_count() or 1, MAX_WORKERS)
+    return workers if workers > 1 else 0
+
+
+def _file_size(path: pathlib.Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _main_importable() -> bool:
@@ -291,12 +338,14 @@ def trace_facts(trace: Trace) -> TraceFacts:
             )
         )
     metadata = trace.metadata
+    grid = metadata.get("grid")
     return TraceFacts(
         kernel=str(metadata.get("kernel", "")),
         source_file=str(metadata.get("source_file", "")),
         dropped=int(metadata.get("dropped", 0)),
         has_lines=bool(metadata.get("lines")),
         instructions=tuple(instructions),
+        blocks=math.prod(int(size) for size in grid) if isinstance(grid, list) and grid else 0,
     )
 
 
@@ -314,9 +363,11 @@ def summarize(
     instructions with extra passes or sectors. `times` holds the kernel times of the runs
     that lanescope time timed, by run, and `unreadable_times` the files of times that
     run_times could not read. A line flags with guessed_zero_fill and without_opcode_rules
-    the counts that rest on a guess in any of its launches.
+    the counts that rest on a guess in any of its launches. `launch_blocks` gives for
+    each run the pairs of thread blocks and launches, 0 blocks for a trace without a grid.
     """
     times = times or {}
+    blocks: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
     traces = unreadable = without_lines = dropped_traces = dropped = 0
     runs: dict[str, None] = {}
     kernels: dict[tuple[str, str], dict] = {}
@@ -327,6 +378,7 @@ def summarize(
             continue
         traces += 1
         runs[run] = None
+        blocks[run][facts.blocks] += 1
         without_lines += not facts.has_lines
         if facts.dropped:
             dropped_traces += 1
@@ -385,6 +437,7 @@ def summarize(
         "kernels": sorted(templates.values(), key=_kernel_order),
         "lines": ranked_lines,
         "line_counts": line_counts,
+        "launch_blocks": {run: sorted(blocks[run].items()) for run in runs},
     }
 
 
@@ -433,7 +486,9 @@ def summarize_files(
         ],
         "partial_times": partial,
         "untimed": untimed,
-        "partial_recordings": run_scopes({name: by_name[name] for name in data["runs"]}),
+        "partial_recordings": run_scopes(
+            {name: by_name[name] for name in data["runs"]}, data["launch_blocks"]
+        ),
     }
 
 

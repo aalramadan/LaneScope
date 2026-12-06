@@ -162,9 +162,17 @@ def test_import_without_nvdisasm_leaves_the_lines_out(tmp_path):
 @pytest.mark.skipif(TOOLS.nvdisasm is None, reason="nvdisasm is needed")
 def test_import_keeps_a_trace_whose_module_nvdisasm_cannot_read(tmp_path):
     write_unreadable_module(tmp_path)
-    with pytest.warns(UserWarning, match="carry no source lines"):
+    with pytest.warns(UserWarning) as found:
         (path,) = capture.import_recording(tmp_path, TOOLS.disassemblers)
     assert "lines" not in Trace.load(path).metadata
+    (warning,) = found
+    assert str(warning.message).startswith(f"nvdisasm cannot read {tmp_path / 'module-0.cubin'}")
+    assert str(warning.message).endswith(
+        "Its traces carry no source lines, and their shared memory counts take the plain rules "
+        "of loads and stores, marked ~ in a summary. An nvdisasm of the CUDA version that built "
+        "the module may read it: with the bin folder of that CUDA toolkit on PATH, lanescope "
+        f"import {tmp_path} reads the module again."
+    )
 
 
 @pytest.mark.skipif(TOOLS.nvdisasm is None, reason="nvdisasm is needed")
@@ -388,3 +396,54 @@ def test_metadata_reads_origin_text_only_from_absolute_paths_of_source_files(tmp
     data = line_info.metadata({0x0: ("/src/k.cu", 1)}, {0x0: (str(notes), 1)})
     assert data["origin_files"] == [str(notes)]
     assert data["origin_text"] == [{}]
+
+
+# The .nv.compat section of the cutlass module that PyTorch ships for sm_120, built by a
+# pre-release ptxas 12.9. It lacks attribute 9, without which nvdisasm 13 rejects a cubin.
+TORCH_COMPAT = bytes.fromhex("020202000205050002030000040b08005000000000000000030e4004")
+SHARED_ATOMIC = """extern "C" __global__ void count(const int* in, int* out) {
+  __shared__ int bins[64];
+  atomicAdd(&bins[in[threadIdx.x] & 63], 1);
+  __syncthreads();
+  out[threadIdx.x] = bins[threadIdx.x & 63];
+}
+"""
+
+
+def with_section(cubin, name, data):
+    """Return a copy of an ELF cubin whose section `name` holds `data`, of the same size."""
+    (table,) = struct.unpack_from("<Q", cubin, 0x28)
+    entry, count, names = struct.unpack_from("<HHH", cubin, 0x3A)
+    headers = [struct.unpack_from("<IIQQQQIIQQ", cubin, table + i * entry) for i in range(count)]
+    strings = headers[names][4]
+    for header in headers:
+        start = strings + header[0]
+        if cubin[start : cubin.index(b"\0", start)].decode() == name:
+            assert header[5] == len(data)
+            return cubin[: header[4]] + data + cubin[header[4] + len(data) :]
+    raise AssertionError(f"no section {name}")
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_module_listing_reads_the_code_of_each_kernel_of_a_cubin_that_nvdisasm_rejects(tmp_path):
+    assert TOOLS.nvrtc is not None and TOOLS.nvdisasm is not None
+    program = nvrtc.compile_cuda(
+        SHARED_ATOMIC, "count.cu", ["--gpu-architecture=sm_120"], TOOLS.nvrtc
+    )
+    assert program.cubin is not None
+    readable = tmp_path / "readable.cubin"
+    readable.write_bytes(program.cubin)
+    rejected = tmp_path / "rejected.cubin"
+    rejected.write_bytes(with_section(program.cubin, ".nv.compat", TORCH_COMPAT))
+    refused = subprocess.run(
+        [str(TOOLS.nvdisasm), str(rejected)], capture_output=True, text=True, check=False
+    )
+    assert "invalid compatibility section" in refused.stderr
+    expected = line_info.opcodes(line_info.module_listing(TOOLS.disassemblers, readable))
+    assert "ATOMS" in next(iter(expected["count"].values()))
+    for kernels in ((), {"count"}):
+        listing = line_info.module_listing(TOOLS.disassemblers, rejected, kernels)
+        assert line_info.opcodes(listing) == expected
+        assert line_info.parse_line_listing(listing) == {"count": {}}

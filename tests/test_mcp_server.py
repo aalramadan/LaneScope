@@ -305,6 +305,87 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         assert key in description
 
 
+def descriptions():
+    """Return the description of each tool as a client lists it."""
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server()) as client:
+            return {tool.name: tool.description or "" for tool in (await client.list_tools()).tools}
+
+    return asyncio.run(run())
+
+
+def test_each_tool_description_names_what_the_tool_adds_since_the_launch_and_scope_checks():
+    found = descriptions()
+    keys = {
+        "explain": [
+            "limited_by", "registers", "data_dependent", "excess_range", "without_opcode_rules",
+        ],
+        "lanes": ["lanescope suggest", "recorded values"],
+        "whatif": ["by_registers", "blocks_before", "limit_after"],
+        "suggest": [
+            "warps_lowered", "warps_with_excess", "dependent_fewest", "layout_helps",
+            "fewest_warps_lowered", "limited_by", "registers",
+        ],
+        "summary": [
+            "beyond_ctas", "largest_grid", "launch_blocks", "excess_range", "guessed_zero_fill",
+            "suggest ranks",
+        ],
+        "compare": ["commands", "only_before", "beyond_ctas"],
+    }  # fmt: skip
+    for tool, names in keys.items():
+        missing = [name for name in names if name not in found[tool]]
+        assert missing == [], tool
+    assert "which no layout removes" not in found["summary"]
+
+
+def test_lanes_tool_of_an_instruction_that_follows_its_values_points_to_suggest(tmp_path):
+    path = tmp_path / "histogram.npz"
+    demos.histogram_trace().save(path)
+    _, result = call("lanes", {"trace_path": str(path), "pc": hex(demos.PC_ADD_BIN)})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert "lanescope suggest ranks each change on the recorded values" in content.text
+
+
+def test_summary_and_compare_tools_give_the_blocks_a_recording_left_out_and_each_command(
+    tmp_path,
+):
+    for name in ("before", "after"):
+        folder = tmp_path / name
+        folder.mkdir()
+        trace = demos.transpose_trace()
+        trace.metadata["grid"] = [3_125, 1, 1]
+        trace.save(folder / "trace-0.npz")
+        run = {"format": 1, "command": ["./app", name], "cwd": "/", "kernel": "", "ctas": [0, 64]}
+        (folder / "run.json").write_text(json.dumps(run))
+    _, result = call("summary", {"recording_path": str(tmp_path / "after")})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    (scope,) = json.loads(content.text)["partial_recordings"]
+    assert (scope["ctas"], scope["beyond_ctas"], scope["largest_grid"]) == ([0, 64], 1, 3_125)
+    _, result = call(
+        "compare",
+        {"before_path": str(tmp_path / "before"), "after_path": str(tmp_path / "after")},
+    )
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    data = json.loads(content.text)
+    assert data["commands"] == {"before": ["./app", "before"], "after": ["./app", "after"]}
+    assert data["partial_recordings"]["before"][0]["beyond_ctas"] == 1
+
+
+def test_explain_tool_gives_the_limits_that_set_the_blocks_per_sm(tmp_path, crowded_transpose):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    _, result = call("explain", {"trace_path": str(path)})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert json.loads(content.text)["launch"]["limited_by"] == ["shared", "threads"]
+
+
 def test_suggest_tool_gives_the_launch_of_each_change_and_keeps_only_the_same_launch(
     tmp_path, crowded_transpose
 ):
@@ -351,7 +432,8 @@ def test_summary_and_compare_tools_say_what_a_recording_left_out_and_how_two_dif
     assert scope["ctas"] == [0, 8]
     data = mcp_server.compare(str(tmp_path / "before"), str(tmp_path / "after"))
     assert data["options"] == [{"option": "ctas", "before": [0, 64], "after": [0, 8]}]
-    assert (data["same_recording"], data["commands"]) == (False, None)
+    assert data["same_recording"] is False
+    assert data["commands"] == {"before": ["./app"], "after": ["./app"]}
 
 
 # Stands in for the lanescope command line: it keeps its arguments and writes what record

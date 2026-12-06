@@ -15,7 +15,7 @@ from lanescope.summary_text import (
     percent,
     quoted,
 )
-from lanescope.text_view import printable
+from lanescope.text_view import plural, printable
 
 USAGE = "lanescope time [-h] [--rounds N] FOLDER [FOLDER ...] [-- command ...]"
 TABLE_HEADER = "{:>12}  {:>7}  {:>8}  {:>18}  kernel"
@@ -107,8 +107,8 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
     total = kernel_times.median_total(result)
     rounds = result["rounds"]
     print(
-        f"{printable(folder)}: {len(kernels):,} kernel{'' if len(kernels) == 1 else 's'}, "
-        f"{duration(total)} of kernel time, median of {rounds} round{'' if rounds == 1 else 's'}"
+        f"{printable(folder)}: {plural(len(kernels), 'kernel')}, "
+        f"{duration(total)} of kernel time, median of {plural(rounds, 'round')}"
     )
     print(TABLE_HEADER.format("median", "of time", "launches", "range over rounds"))
     for kernel in kernels:
@@ -133,14 +133,15 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
         print(MODULES_NOTE)
     if untimed := sum(result.get("untimed_launches", [])):
         print(
-            f"lanescope: CUPTI gave no time for {untimed:,} launches in {printable(folder)}, "
+            f"lanescope: CUPTI gave no time for {plural(untimed, 'launch')} in "
+            f"{printable(folder)}, "
             "which its times leave out.",
             file=sys.stderr,
         )
     if unfinished := sum(result.get("unfinished_processes", [])):
         print(
-            f"lanescope: {unfinished:,} process{'' if unfinished == 1 else 'es'} in the "
-            f"{rounds} round{'' if rounds == 1 else 's'} of {printable(folder)} ended through "
+            f"lanescope: {plural(unfinished, 'process')} in the "
+            f"{plural(rounds, 'round')} of {printable(folder)} ended through "
             "_exit or a signal, without the exit handler of the timer. Their kernel times stop "
             f"at the last flush of the timer, which runs every {kernel_times.FLUSH_SECONDS:g} s.",
             file=sys.stderr,

@@ -8,6 +8,7 @@ import pytest
 
 from lanescope import demos, kernel_times
 from lanescope.cli import main
+from lanescope.commands import compare_recordings
 from lanescope.cuda import toolchain
 from lanescope.cuda.driver import Driver, DriverError
 from lanescope.fixes import layouts
@@ -380,10 +381,12 @@ def test_compare_says_in_its_header_what_a_partial_recording_left_out(sides, cap
     store_recording(after, ctas=[0, 8])
     assert main(["compare", str(before), str(after)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[:3] == [
+    assert lines[:5] == [
         f"before: {before}, no kernel times",
+        "command: ./app",
         f"after: {after}, no kernel times",
-        "Partial recording: the first 8 CTAs of each launch.",
+        "command: ./app",
+        "Partial recording: the first 8 thread blocks of each launch.",
     ]
     assert main(["compare", str(before), str(after), "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
@@ -391,8 +394,31 @@ def test_compare_says_in_its_header_what_a_partial_recording_left_out(sides, cap
     assert data["partial_recordings"]["after"][0]["ctas"] == [0, 8]
 
 
+def test_compare_says_in_its_header_that_counts_cover_the_recorded_blocks_of_timed_sides(
+    sides, capsys
+):
+    before, after = sides
+    store_recording(before)
+    store_recording(after)
+    for folder in sides:
+        trace = demos.histogram_trace()
+        trace.metadata["grid"] = [3_125, 1, 1]
+        trace.save(folder / "trace-1.npz")
+    write_times(before, transpose=[5_000] * 3, histogram=[5_000] * 3, row_sums=[1_000] * 3)
+    write_times(after, transpose=[4_000] * 3, histogram=[5_000] * 3)
+    assert main(["compare", str(before), str(after)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    note = (
+        "Partial recording: the first 64 thread blocks of each launch (1 launch has 3,125). The "
+        "kernel times cover all thread blocks, and the counts only those recorded. Record again "
+        "with --ctas to choose other blocks."
+    )
+    assert lines[2] == lines[5] == note
+
+
 def test_compare_of_two_complete_recordings_with_the_same_run_prints_no_warning(sides, capsys):
     before, after = sides
+    (before / "trace-2.npz").unlink()
     store_recording(before)
     store_recording(after)
     assert main(["compare", str(before), str(after)]) == 0
@@ -401,16 +427,70 @@ def test_compare_of_two_complete_recordings_with_the_same_run_prints_no_warning(
     assert err == ""
 
 
-def test_compare_warns_about_recordings_of_different_commands_and_record_options(sides, capsys):
+def test_compare_names_the_command_of_each_side_under_its_header_without_a_warning(sides, capsys):
+    before, after = sides
+    store_recording(before, command=("./app", "--n", "64"))
+    store_recording(after, command=("./app", "--n", "64", "--padded"))
+    assert main(["compare", str(before), str(after)]) == 0
+    out, err = capsys.readouterr()
+    assert out.splitlines()[:4] == [
+        f"before: {before}, no kernel times",
+        "command: ./app --n 64",
+        f"after: {after}, no kernel times",
+        "command: ./app --n 64 --padded",
+    ]
+    assert "different commands" not in err
+    assert main(["compare", str(before), str(after), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["commands"] == {
+        "before": ["./app", "--n", "64"],
+        "after": ["./app", "--n", "64", "--padded"],
+    }
+
+
+def test_compare_shortens_a_long_command_in_its_middle(sides, capsys):
+    before, after = sides
+    program = "/opt/builds/before/infer_random_forest"
+    store_recording(before, command=(program, "breadth", "f32", *["100000"] * 12, "32", "1"))
+    assert main(["compare", str(before), str(after)]) == 0
+    shown = capsys.readouterr().out.splitlines()[1]
+    assert shown == f"command: {program} … {' '.join(['100000'] * 6)} 32 1"
+    assert len(shown) <= compare_recordings.COMMAND_WIDTH
+
+
+def test_a_command_whose_program_fills_the_width_loses_the_middle_of_its_text():
+    program = "/opt/builds/" + "nested/" * 20 + "infer_random_forest"
+    shown = compare_recordings.shortened_command([program, "breadth"], 91)
+    assert len(shown) <= 91
+    assert shown.startswith("/opt/builds/nested/")
+    assert shown.endswith("infer_random_forest breadth")
+    assert " … " in shown
+
+
+def test_compare_warns_about_the_kernels_of_one_side_alone_by_name(tmp_path, capsys):
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    demos.transpose_trace().save(before / "trace-0.npz")
+    demos.row_sums_trace().save(before / "trace-1.npz")
+    padded_transpose().save(after / "trace-0.npz")
+    demos.histogram_trace().save(after / "trace-1.npz")
+    demos.column_sums_trace().save(after / "trace-2.npz")
+    assert main(["compare", str(before), str(after)]) == 0
+    err = capsys.readouterr().err
+    assert (
+        "lanescope: 3 kernels ran on one side alone: row_sums before, and histogram and "
+        "column_sums after. The totals of each side include them."
+    ) in err
+
+
+def test_compare_warns_about_recordings_of_different_record_options(sides, capsys):
     before, after = sides
     store_recording(before, command=("./app", "--n", "64"))
     store_recording(after, command=("./app", "--n", "128"), kernel="gemm", launches=2)
     assert main(["compare", str(before), str(after)]) == 0
     err = capsys.readouterr().err
-    assert (
-        "lanescope: the two recordings ran different commands, ./app --n 64 before and ./app "
-        "--n 128 after. Their counts compare only where the two runs do the same work."
-    ) in err
+    assert "different commands" not in err
     assert (
         "lanescope: the two recordings used different record options: no --kernel before and "
         "--kernel gemm after, no --launches before and --launches 2 after. Their counts compare "

@@ -6,6 +6,7 @@ import pathlib
 import shutil
 from collections.abc import Mapping, Sequence
 
+from lanescope.cuda import install_extras
 from lanescope.nsight.installer import cached_ncu
 
 Path = pathlib.Path
@@ -48,7 +49,7 @@ class Toolchain:
         if cuda:
             problems.append(
                 f"missing CUDA tools: {', '.join(cuda)}. Install a CUDA toolkit, "
-                "or run pip install 'lanescope[gpu]' for every tool but ncu."
+                f"or run {install_extras.gpu_install_command()} for every tool but ncu."
             )
         if "compiler" in missing:
             problems.append(

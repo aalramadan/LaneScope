@@ -194,8 +194,9 @@ def test_the_text_of_a_summary_ranks_kernels_and_lines_and_names_the_next_comman
     assert "transpose" in first and "line 10 load" in first
     assert any("line 6 atomic *" in line for line in lines)
     assert (
-        "A layout change may remove a part of them, and lanescope suggest counts each change "
-        "on the recorded values." in text
+        "* The conflicts of this line follow the values that the kernel reads, such as the bins "
+        "of a histogram. A layout change may remove a part of them, and lanescope suggest ranks "
+        "each change on the recorded values with the warps whose conflicts it lowers." in text
     )
     assert text.endswith(
         "Worst line: lanescope suggest run/trace-0.npz --pc 0x120 ranks its fixes, and "
@@ -231,7 +232,8 @@ def test_the_header_of_a_summary_with_lost_records_says_the_counts_are_partial()
     text = summary_text.render_summary_text(summary.summarize([("a", "a", lossy)]))
     assert text.splitlines()[1] == (
         "Partial recording: a full record buffer left out 5 accesses of 1 launch. Their counts "
-        "are low. Record again with a larger --capacity or with fewer CTAs, such as --ctas 0:8."
+        "are low. Record again with a larger --capacity or with fewer thread blocks, such as "
+        "--ctas 0:8."
     )
 
 
@@ -267,6 +269,7 @@ def test_reading_in_processes_holds_a_bounded_window_and_cancels_the_rest_when_c
     FakePool.made = []
     monkeypatch.setattr(summary.concurrent.futures, "ProcessPoolExecutor", FakePool)
     monkeypatch.setattr(summary.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(summary, "BYTES_PER_WORKER", 1)
     paths = [tmp_path / f"trace-{index}.npz" for index in range(40)]
     reader = summary.read_many(paths, processes=True)
     first = [next(reader) for _ in range(3)]
@@ -275,6 +278,40 @@ def test_reading_in_processes_holds_a_bounded_window_and_cancels_the_rest_when_c
     assert len(pool.submitted) == summary.WINDOW_PER_WORKER * 2 + 3
     reader.close()
     assert pool.cancelled
+
+
+def sized_traces(folder, count, size):
+    """Return `count` trace files of `size` bytes each, sparse, as a pool weighs them."""
+    folder.mkdir(exist_ok=True)
+    paths = [folder / f"trace-{index}.npz" for index in range(count)]
+    for path in paths:
+        with path.open("wb") as file:
+            file.truncate(size)
+    return paths
+
+
+@pytest.mark.parametrize(
+    ("count", "size", "workers"),
+    [(8, 7_600, 0), (100, 17_000, 0), (1_051, 17_000, 0), (16, 7_200_000, 4), (48, 7_200_000, 8)],
+)
+def test_a_pool_reads_only_traces_that_give_each_worker_its_share_of_work(
+    tmp_path, monkeypatch, count, size, workers
+):
+    monkeypatch.setattr(summary.os, "cpu_count", lambda: 24)
+    assert summary.pool_workers(sized_traces(tmp_path / "run", count, size)) == workers
+
+
+def test_a_pool_takes_no_more_workers_than_processors(tmp_path, monkeypatch):
+    monkeypatch.setattr(summary.os, "cpu_count", lambda: 2)
+    assert summary.pool_workers(sized_traces(tmp_path / "run", 48, 7_200_000)) == 2
+
+
+def test_many_small_traces_read_in_one_process(tmp_path, monkeypatch):
+    FakePool.made = []
+    monkeypatch.setattr(summary.concurrent.futures, "ProcessPoolExecutor", FakePool)
+    paths = sized_traces(tmp_path / "run", 200, 100)
+    assert list(summary.read_many(paths, processes=True)) == [None] * 200
+    assert FakePool.made == []
 
 
 def test_the_instances_of_a_template_add_up_in_one_entry_that_lists_them():
@@ -958,9 +995,76 @@ def test_the_scope_of_a_recording_names_each_part_that_it_left_out(tmp_path):
     text = summary_text.render_summary_text(summary_of(folder))
     assert text.splitlines()[1] == (
         "Partial recording: only the kernels whose name holds gemm (4 launches of others left "
-        "out), CTAs 8 to 23 of each launch, the first 2 launches of each kernel (12 later ones "
-        "left out), 3 launches left out by the memory limit of the recorder, 5 launches of CUDA "
-        "graphs not recorded, and 1 launch unfinished when the program ended."
+        "out), thread blocks 8 to 23 of each launch, the first 2 launches of each kernel (12 "
+        "later ones left out), 3 launches left out by the memory limit of the recorder, 5 "
+        "launches of CUDA graphs not recorded, and 1 launch unfinished when the program ended."
+    )
+
+
+def test_the_scope_of_a_recording_counts_one_left_out_launch_in_the_singular(tmp_path):
+    folder = write_recording(tmp_path / "run", launch_limit=1, beyond_limit=1)
+    text = summary_text.render_summary_text(summary_of(folder))
+    assert "the first launch of each kernel (1 later one left out)" in text
+
+
+def gridded_transpose(blocks):
+    """Return the transpose as a launch of a grid of `blocks` thread blocks."""
+    trace = demos.transpose_trace()
+    return dataclasses.replace(trace, metadata=trace.metadata | {"grid": [blocks, 1, 1]})
+
+
+def test_a_default_recording_of_launches_beyond_its_blocks_says_what_its_counts_cover(tmp_path):
+    folder = write_recording(tmp_path / "run")
+    gridded_transpose(3_125).save(folder / "trace-0.npz")
+    gridded_transpose(2_048).save(folder / "trace-1.npz")
+    gridded_transpose(16).save(folder / "trace-2.npz")
+    data = summary_of(folder)
+    (scope,) = data["partial_recordings"]
+    assert (scope["ctas"], scope["beyond_ctas"], scope["largest_grid"]) == ([0, 64], 2, 3_125)
+    assert summary_text.render_summary_text(data).splitlines()[1] == (
+        "Partial recording: the first 64 thread blocks of each launch (2 launches have up to "
+        "3,125). Record again with --ctas to choose other blocks."
+    )
+
+
+def test_a_default_recording_whose_launches_fit_its_blocks_stays_complete(tmp_path):
+    folder = write_recording(tmp_path / "run")
+    gridded_transpose(64).save(folder / "trace-0.npz")
+    assert summary_of(folder)["partial_recordings"] == []
+
+
+def test_a_chosen_block_range_that_holds_every_block_keeps_a_recording_complete(tmp_path):
+    folder = write_recording(tmp_path / "run", ctas=[0, 8])
+    gridded_transpose(8).save(folder / "trace-0.npz")
+    assert summary_of(folder)["partial_recordings"] == []
+
+
+def test_the_note_on_left_out_blocks_merges_with_the_other_limits_of_a_recording(tmp_path):
+    folder = write_recording(tmp_path / "run", ctas=[0, 8], launch_limit=1, beyond_limit=1)
+    gridded_transpose(100).save(folder / "trace-0.npz")
+    assert summary_text.render_summary_text(summary_of(folder)).splitlines()[1] == (
+        "Partial recording: the first 8 thread blocks of each launch (1 launch has 100) and "
+        "the first launch of each kernel (1 later one left out). Record again with --ctas to "
+        "choose other blocks."
+    )
+
+
+def test_the_note_on_left_out_blocks_says_that_the_kernel_times_cover_every_block(tmp_path):
+    folder = write_recording(tmp_path / "run")
+    gridded_transpose(3_125).save(folder / "trace-0.npz")
+    times = {
+        "format": 1,
+        "rounds": 1,
+        "kernels": {
+            "transpose": {"launches": [1], "nanoseconds": [5_000], "shortest": 1, "longest": 1}
+        },
+    }
+    (folder / "kernel-times.json").write_text(json.dumps(times))
+    lines = summary_text.render_summary_text(summary_of(folder)).splitlines()
+    assert lines[1] == (
+        "Partial recording: the first 64 thread blocks of each launch (1 launch has 3,125). The "
+        "kernel times cover all thread blocks, and the counts only those recorded. Record again "
+        "with --ctas to choose other blocks."
     )
 
 
@@ -974,7 +1078,9 @@ def test_the_scope_of_a_recording_without_recording_json_comes_from_run_json(tmp
     (folder / "recording.json").unlink()
     scope = summary.recording_scope(folder)
     assert scope is not None and (scope["kernel"], scope["ctas"]) == ("gemm", [0, 8])
-    assert "the first 8 CTAs of each launch" in summary_text.render_summary_text(summary_of(folder))
+    assert "the first 8 thread blocks of each launch" in summary_text.render_summary_text(
+        summary_of(folder)
+    )
 
 
 def test_the_markdown_of_a_partial_recording_shows_its_filter_as_code(tmp_path):
@@ -989,7 +1095,9 @@ def test_a_summary_of_two_runs_names_the_run_of_each_partial_recording(tmp_path)
     paths = summary.trace_files(tmp_path, summary.MAX_TRACES)
     data = summary.summarize_files(paths, summary.read_many(paths))
     lines = summary_text.partial_recording_notes(data)
-    assert lines == [f"Partial recording of {tmp_path / 'a'}: the first 8 CTAs of each launch."]
+    assert lines == [
+        f"Partial recording of {tmp_path / 'a'}: the first 8 thread blocks of each launch."
+    ]
 
 
 def timed_transpose(launches, modules=1):

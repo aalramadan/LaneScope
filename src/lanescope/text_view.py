@@ -32,6 +32,19 @@ DATA_DEPENDENT_FIX = (
 )
 
 
+def plural(count: int, noun: str) -> str:
+    """Return a count with its noun, such as 1 launch, 2 launches, or 3 accesses."""
+    ending = "es" if noun.endswith(("s", "sh", "ch", "x")) else "s"
+    return f"{count:,} {noun}{'' if count == 1 else ending}"
+
+
+def listed(items: list[str]) -> str:
+    """Return items joined as a list in words, such as a, b, and c."""
+    if len(items) < 3:
+        return " and ".join(items)
+    return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+
 def printable(value: object) -> str:
     """Return text with each control character replaced by a question mark."""
     # Trace files are untrusted, and control characters would reach the terminal.
@@ -53,7 +66,7 @@ def describe_row(trace: Trace, row: int) -> str:
     opcode = trace.opcode(access.pc)
     header = (
         f"pc {access.pc:#06x}, {access.space.name.lower()} {access.kind.name.lower()} "
-        f"of {access.width} bytes{f' ({opcode})' if opcode else ''}, "
+        f"of {plural(access.width, 'byte')}{f' ({opcode})' if opcode else ''}, "
         f"CTA {access.cta}, warp {access.warp}"
     )
     if origin := describe_origin(trace, access.pc):
@@ -66,15 +79,18 @@ def describe_row(trace: Trace, row: int) -> str:
 def bank_grid(result: shared_memory.SharedAccess, addresses: tuple[int | None, ...]) -> str:
     """Return the bank grid of every phase of a shared access."""
     lines = [
-        f"{result.wavefronts} wavefronts against an ideal of {result.ideal}, "
-        f"{result.conflicts} bank conflicts"
+        f"{plural(result.wavefronts, 'wavefront')} against an ideal of {result.ideal}, "
+        f"{plural(result.conflicts, 'bank conflict')}"
     ]
     if result.paired:
-        lines.append("lane pairs read identical addresses, so the access runs in fewer groups")
+        lines.append(
+            "lane pairs read identical addresses, therefore the access runs in fewer groups"
+        )
     for number, phase in enumerate(result.phases, start=1):
         lines.append("")
         lines.append(
-            f"phase {number}, lanes {lane_ranges(phase.lanes)}, {phase.wavefronts} wavefronts, "
+            f"phase {number}, lanes {lane_ranges(phase.lanes)}, "
+            f"{plural(phase.wavefronts, 'wavefront')}, "
             f"worst bank {phase.worst_bank}"
         )
         lines.append("bank    " + "".join(str(bank // 10) for bank in range(shared_memory.BANKS)))
@@ -94,7 +110,8 @@ def bank_grid(result: shared_memory.SharedAccess, addresses: tuple[int | None, .
 def sector_table(result: global_memory.GlobalAccess) -> str:
     """Return the sectors of a global access with the lanes that touch each one."""
     lines = [
-        f"{result.sectors} sectors against an ideal of {result.ideal}, in {result.lines} lines",
+        f"{plural(result.sectors, 'sector')} against an ideal of {result.ideal}, in "
+        f"{plural(result.lines, 'line')}",
         "sector  address             lanes",
     ]
     for sector, lanes in result.sector_lanes:

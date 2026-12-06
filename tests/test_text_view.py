@@ -95,3 +95,28 @@ def test_the_lane_view_replaces_control_characters_of_the_origin(inlined_transpo
     text = text_view.describe_row(trace, worst[0x120])
     assert "\x1b" not in text
     assert "inlined from tile_copy.cuh:3: x?[2J" in text
+
+
+def test_plural_names_one_in_the_singular_and_adds_es_after_a_hissing_end():
+    assert text_view.plural(1, "launch") == "1 launch"
+    assert text_view.plural(2, "launch") == "2 launches"
+    assert text_view.plural(1, "access") == "1 access"
+    assert text_view.plural(1_250, "access") == "1,250 accesses"
+    assert text_view.plural(3, "process") == "3 processes"
+    assert text_view.plural(2, "later launch") == "2 later launches"
+    assert text_view.plural(0, "kernel") == "0 kernels"
+
+
+def test_the_lane_view_of_one_byte_in_one_pass_counts_in_the_singular():
+    access = Access(0x40, Space.SHARED, Kind.LOAD, 1, (0,) * WARP_SIZE)
+    trace = Trace.from_accesses([access], {})
+    text = text_view.describe_row(trace, 0)
+    assert "of 1 byte," in text
+    assert "1 wavefront against an ideal of 1, 0 bank conflicts" in text
+    assert "1 wavefront, worst bank" in text
+
+
+def test_the_sector_view_of_one_sector_counts_in_the_singular():
+    access = Access(0x40, Space.GLOBAL, Kind.LOAD, 4, (0x1000,) * WARP_SIZE)
+    text = text_view.describe_row(Trace.from_accesses([access], {}), 0)
+    assert "1 sector against an ideal of 1, in 1 line" in text

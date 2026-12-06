@@ -898,6 +898,6 @@ def test_the_summary_notes_say_what_a_partial_recording_left_out(browser, tmp_pa
         page.goto(f"http://localhost:{server.server_address[1]}/")
         page.wait_for_selector("#summary-kernels tr")
         expect(page.locator("#summary-notes li").first).to_have_text(
-            "Partial recording: the first 8 CTAs of each launch."
+            "Partial recording: the first 8 thread blocks of each launch."
         )
         context.close()

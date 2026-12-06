@@ -31,6 +31,7 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | Matmul tile | A tile copied with `cp.async` and read with `ldmatrix`, which needs the swizzle of CuTe |
 | Histogram | Bins of a shared histogram that the input values pick, a conflict that no padding or swizzle removes |
 | llama.cpp indexer | The conflicts LaneScope found in llama.cpp, before and after the fix that llama.cpp merged in [pull request #31803](https://github.com/ggml-org/llama.cpp/pull/31803) ([details](examples/llama.cpp)) |
+| nvForest inference | The conflict LaneScope found in the inference kernel of nvForest, before and after the fix that nvForest merged in [pull request #296](https://github.com/rapidsai/nvforest/pull/296) ([details](examples/nvforest)) |
 
 > [!NOTE]
 > The page runs the whole analysis inside your browser. Recording your own program needs the local install below.
@@ -42,7 +43,8 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | 📊 Run summary | Every kernel and source line of a recording, ranked by the extra passes it causes, with one row per kernel template |
 | 🔬 Thread view | Every shared and global memory access, thread by thread, beside its source line, with its cost and its best fix in plain words |
 | 📊 Nsight-matching counts | The wavefronts and sectors that Nsight Compute reports, computed from the recorded addresses |
-| 🛠️ Fix search | Paddings and swizzles ranked by the conflicts each removes, written as code, with a warning where the input values decide the conflicts |
+| 🛠️ Fix search | Paddings, swizzles, and column layouts ranked by the conflicts each removes, each written as code, also for conflicts that follow the input values |
+| 🚦 Launch check | For each fix, whether the kernel still launches with as many thread blocks per streaming multiprocessor (SM), from its shared memory, threads, and registers |
 | ⚖️ Before and after | Two recordings side by side, with the passes and the time of each kernel before and after a fix |
 | ⏱️ Kernel times | The time of each kernel in a run without the recorder, beside its conflicts |
 | 🔌 No rebuild | Any CUDA program, including the Triton kernels that PyTorch compiles |
@@ -66,6 +68,7 @@ pip install ".[gpu-cuda13]"  # the same with the CUDA 13 tools, as on RTX 50 GPU
 
 ```bash
 lanescope gui --demo                          # opens http://localhost:8765 with the demo kernels
+lanescope doctor                              # check that this machine can record
 lanescope record --out run1 -- ./my_app       # record a CUDA program
 lanescope summary run1                        # rank the lines of every launch by their conflicts
 lanescope gui run1                            # explore the recording
@@ -101,17 +104,33 @@ pc       line  space  kind  width  requests  unit        achieved  ideal excessi
 
 ```console
 $ lanescope suggest transpose.npz
-buffer 0x0+4096
-XOR swizzle Swizzle<5,2,5> on byte offsets: excessive wavefronts 3968 -> 0, 0 extra bytes
-pad each 128-byte row by 4 bytes: excessive wavefronts 3968 -> 0, 128 extra bytes
+fixes for the shared load at pc 0x120 of transpose, line 10
+    out[(y + j) * n + x] = tile[threadIdx.x][threadIdx.y + j];
+buffer 0x0+4096, the accesses of pc 0x120
+code for 4-byte elements, T such as float; --element picks another size
+
+1. XOR swizzle Swizzle<5,2,5> on byte offsets
+   excessive wavefronts 3968 -> 0, 0 extra bytes
+   index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)
+   __shared__ T tile[32][32];
+   tile[r][c ^ (r & 0x1f)]
+
+2. pad each 128-byte row by 4 bytes
+   excessive wavefronts 3968 -> 0, 128 extra bytes
+   index i of 4-byte elements: i + (i / 32) * 1
+   __shared__ T tile[32][32 + 1];
 ...
 ```
 
-For a `float tile[32][32]`, the top-ranked swizzle changes one index. On float indices in place of byte offsets, `Swizzle<5,2,5>` becomes the CuTe `Swizzle<5, 0, 5>`.
+Each fix comes with the index and the declaration that produce its layout. On float indices in place of byte offsets, `Swizzle<5,2,5>` is the CuTe `Swizzle<5, 0, 5>`.
 
-```cpp
-tile[r][c ^ (r & 0x1f)]   // CuTe: Swizzle<5, 0, 5>
+For a recorded kernel, each fix also says what it costs at launch.
+
+```text
+   launch: Shared memory per block grows from 6,400 to 6,464 bytes; the SM still holds 4 blocks.
 ```
+
+A padding makes its buffer larger. A larger buffer can lower the number of thread blocks that an SM holds or exceed the 48 KB of shared memory that a kernel gets without asking. LaneScope checks each fix against these limits with the shared memory, the threads, and the registers of the recorded launch. `lanescope suggest --same-launch` lists only the fixes that keep the launch as it is.
 
 ### ⏺️ Record Your Own Program
 
@@ -124,7 +143,7 @@ lanescope gui run1
 ```
 
 > [!TIP]
-> `--kernel` records only the kernels whose names contain the given text. `--ctas` records a range of thread blocks. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
+> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
 
 ### 📊 Rank Every Launch
 
@@ -151,12 +170,12 @@ Lines by extra passes
          1,120    4.2x      46.7%         2  conflict_kinds.cu:39 load         tree_sum
            560    4.2x      23.3%         2  conflict_kinds.cu:39 store        tree_sum
 
-* The conflicts of this line follow the values that the kernel reads, such as the bins of a histogram. No padding or swizzle removes them.
+* The conflicts of this line follow the values that the kernel reads, such as the bins of a histogram. A layout change may remove a part of them, and lanescope suggest ranks each change on the recorded values with the warps whose conflicts it lowers.
 
 Worst line: lanescope suggest run1/trace-3.npz --pc 0x1b0 ranks its fixes, and lanescope gui run1 opens it in the browser.
 ```
 
-The column `of kernel` gives the extra passes of a line as a part of all the passes of its kernel. A fix of the line cuts the passes of the kernel by this part. A star marks a line whose banks follow the values that the kernel reads, such as the bins of a histogram. No padding or swizzle removes such conflicts. `lanescope gui run1` opens on the same ranking. A click on a line opens the launch where the line wastes the most passes.
+The column `of kernel` gives the extra passes of a line as a part of all the passes of its kernel. A fix of the line cuts the passes of the kernel by this part. A star marks a line whose banks follow the values that the kernel reads, such as the bins of a histogram. A layout change removes such conflicts in part at most. `lanescope suggest` ranks each change on the recorded values. `lanescope gui run1` opens on the same ranking. A click on a line opens the launch where the line wastes the most passes.
 
 A program built on a template library, such as CUB, launches one kernel per template instance. The summary adds these instances up in one row per template. `lanescope summary --instances` lists every instance, while a row of the GUI opens into its instances.
 
@@ -171,7 +190,11 @@ $ lanescope time before after
 ...
 $ lanescope compare before after
 before: before, kernel times of 5 rounds
+command: python examples/conflict_kinds.py --width 4096
+Partial recording: the first 64 thread blocks of each launch (2 launches have up to 16,384). ...
 after: after, kernel times of 5 rounds
+command: python examples/conflict_kinds.py --width 4096 --padded
+Partial recording: the first 64 thread blocks of each launch (2 launches have up to 16,384). ...
 Shared memory: 160,895 passes before and 33,919 after. Bank conflicts add 144,175 before and 17,199 after.
 Kernel time: 1.35 ms before and 1.13 ms after, a speedup of 1.20x.
 
@@ -206,7 +229,16 @@ pip install ".[mcp]"
 lanescope mcp
 ```
 
-An MCP client adds the server with the command `lanescope` and the argument `mcp`.
+An MCP client adds the server with the command `lanescope` and the argument `mcp`. With `lanescope mcp --allow-run`, the server also offers the tools `record` and `time`, which run a program on this machine.
+
+## 🏆 Real Projects
+
+Two projects merged a fix for conflicts that LaneScope found in their kernels.
+
+| Project | Kernel | Result | Example |
+|---|---|---|---|
+| llama.cpp | `lightning_indexer_kernel_mma` | 4.6% to 6.9% faster, merged as [pull request #31803](https://github.com/ggml-org/llama.cpp/pull/31803) | [examples/llama.cpp](examples/llama.cpp) |
+| nvForest | `infer_kernel` | 1.02 to 1.15 times faster, merged as [pull request #296](https://github.com/rapidsai/nvforest/pull/296) | [examples/nvforest](examples/nvforest) |
 
 ## 🧰 Commands
 
@@ -219,9 +251,12 @@ An MCP client adds the server with the command `lanescope` and the argument `mcp
 | `compare` | Compares the passes and the kernel times of two recordings |
 | `explain` | Lists the memory instructions of a trace, worst first |
 | `lanes` | Shows where each thread of a warp lands |
-| `suggest` | Ranks the paddings and swizzles of each buffer |
+| `suggest` | Ranks the paddings, swizzles, and column layouts of each buffer |
+| `whatif` | Counts one layout change of a buffer |
+| `report` | Writes an HTML report of a trace |
 | `validate` | Compares the counts with Nsight Compute |
 | `get-ncu` | Installs Nsight Compute for the local driver |
+| `doctor` | Checks whether this machine can record, time, and validate |
 | `demo` | Writes the trace of a demo kernel |
 | `bench` | Runs the built-in test kernels and their timings |
 | `mcp` | Serves the analyses to coding agents |
@@ -230,7 +265,7 @@ Run `lanescope <command> --help` for the options of each command.
 
 ## 🎯 Accuracy
 
-On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** of the PyTorch and Triton examples. On an RTX 5070 Laptop GPU, LaneScope matches **2,819 of the 2,826 counts** of the test kernels. `lanescope validate` runs the same comparison on any GPU or program.
+On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** of the PyTorch and Triton examples. On an RTX 5070 Laptop GPU, LaneScope matches **all 764 counts** that `lanescope validate` compares. `lanescope validate` runs the same comparison on any GPU or program.
 
 ```bash
 lanescope get-ncu                 # installs Nsight Compute for the local driver
@@ -254,7 +289,7 @@ On the RTX 4060, the swizzle that LaneScope ranks first makes its built-in trans
 | 1 | `recorder/` | Records the address of each thread at every memory access, through Compute Sanitizer, and times the kernels of a run without the recorder, through CUPTI |
 | 2 | `model/` | Counts wavefronts and sectors from the addresses and marks the conflicts that the input values decide |
 | 3 | `summary.py`, `recording_comparison.py` | Add up the counts of every launch by kernel and by source line, and compare two recordings |
-| 4 | `fixes/` | Tries paddings and swizzles on the recorded addresses and ranks them |
+| 4 | `fixes/` | Tries paddings, swizzles, and column layouts on the recorded addresses, ranks them, and checks each against the launch limits |
 | 5 | `gui/`, `commands/`, `mcp_server.py` | Show the results |
 | 6 | `nsight/` | Checks the counts against Nsight Compute |
 

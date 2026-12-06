@@ -1,7 +1,12 @@
+import collections
+import os
+import pathlib
 import re
 import shutil
 import subprocess
 from collections.abc import Iterable
+
+from lanescope.cuda.toolchain import Toolchain, find_toolchain
 
 # Names this long fit one row of a table beside their counts.
 SHORT_LENGTH = 64
@@ -17,18 +22,25 @@ _UNPAIRED = re.compile(
     r"\boperator\s*(?:\(\)|\[\]|<=>|<<=|>>=|->\*|->|<<|>>|<=|>=|<|>|(?:new|delete)\s*\[\])"
     r"(?:\s+(?=<))?|->\*?"
 )
+# c++filt comes with binutils, cu++filt with the CUDA toolkit, and llvm-cxxfilt with LLVM.
+DEMANGLERS = ("c++filt", "cu++filt", "llvm-cxxfilt")
 _readable: dict[str, str] = {}
 
 
 def readable(names: Iterable[str]) -> dict[str, str]:
     """Return the C++ name of each mangled kernel name, and each other name unchanged."""
     names = list(dict.fromkeys(names))
-    missing = [name for name in names if name.startswith("_Z") and name not in _readable]
-    tool = shutil.which("c++filt")
-    if missing and tool:
+    # A line break inside a name would shift every later line of the demangler's answer.
+    missing = [
+        name
+        for name in names
+        if name.startswith("_Z") and name not in _readable and len(name.splitlines()) == 1
+    ]
+    tool = demangler() if missing else None
+    if tool:
         try:
             done = subprocess.run(
-                [tool], input="\n".join(missing), capture_output=True, text=True, timeout=30
+                [str(tool)], input="\n".join(missing), capture_output=True, text=True, timeout=30
             )
         except (OSError, subprocess.SubprocessError):
             done = None
@@ -36,6 +48,23 @@ def readable(names: Iterable[str]) -> dict[str, str]:
         if len(lines) == len(missing):
             _readable.update(zip(missing, lines, strict=True))
     return {name: _readable.get(name, name) for name in names}
+
+
+def demangler(tools: Toolchain | None = None) -> pathlib.Path | None:
+    """Return the first C++ demangler on the PATH, or else beside the CUDA tools."""
+    for name in DEMANGLERS:
+        if found := shutil.which(name):
+            return pathlib.Path(found)
+    tools = tools or find_toolchain()
+    folders = dict.fromkeys(
+        tool.parent for tool in (tools.nvcc, tools.ptxas, tools.nvdisasm) if tool is not None
+    )
+    for folder in folders:
+        for name in DEMANGLERS:
+            candidate = folder / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 def template_name(full: str) -> str:
@@ -63,18 +92,19 @@ def template_name(full: str) -> str:
     return "".join(kept).strip()
 
 
-def short_name(name: str, length: int = SHORT_LENGTH) -> str:
+def short_name(name: str, length: int = SHORT_LENGTH, parts: int = 1) -> str:
     """Return a kernel name without its namespaces, return type, and parameters.
 
     Template arguments that are no plain number or word become an ellipsis once the
-    name passes the length, and so does the end of a name that still passes it.
+    name passes the length, and so does the end of a name that still passes it. With
+    `parts`, the name keeps that many of the last parts of its qualified name.
     """
-    text = _last_part(_without_return_type(_without_parameters(name.strip())))
+    text = _last_parts(_without_return_type(_without_parameters(name.strip())), parts)
     if len(text) <= length:
         return text
     opening = _depth_zero(text, "<")
     if opening and text.endswith(">"):
-        start = opening[0]
+        start = opening[-1]
         arguments: list[str] = []
         for argument in _split(text[start + 1 : -1], ","):
             kept = argument if _PLAIN_ARGUMENT.fullmatch(argument) else ELLIPSIS
@@ -85,6 +115,21 @@ def short_name(name: str, length: int = SHORT_LENGTH) -> str:
         if len(text) > length:
             text = f"{text[:start]}<{ELLIPSIS}>"
     return text if len(text) <= length else text[: length - 1] + ELLIPSIS
+
+
+def distinct_short_names(names: Iterable[str]) -> dict[str, str]:
+    """Return the short name of each name, with the namespaces that tell equal ones apart."""
+    names = list(dict.fromkeys(names))
+    shown = {name: short_name(name) for name in names}
+    parts = 1
+    while True:
+        counts = collections.Counter(shown.values())
+        clashing = [name for name in names if counts[shown[name]] > 1]
+        parts += 1
+        longer = {name: short_name(name, parts=parts) for name in clashing}
+        if all(longer[name] == shown[name] for name in clashing):
+            return shown
+        shown |= longer
 
 
 def _without_parameters(text: str) -> str:
@@ -109,10 +154,10 @@ def _without_return_type(text: str) -> str:
     return text[spaces[-1] + 1 :] if spaces else text
 
 
-def _last_part(text: str) -> str:
-    """Return the last part of a qualified name, after its namespaces and classes."""
+def _last_parts(text: str, count: int = 1) -> str:
+    """Return the last parts of a qualified name, after its other namespaces and classes."""
     colons = [index for index in _depth_zero(text, ":") if text[index : index + 2] == "::"]
-    return text[colons[-1] + 2 :] if colons else text
+    return text[colons[-count] + 2 :] if len(colons) >= count else text
 
 
 def _split(text: str, separator: str) -> list[str]:

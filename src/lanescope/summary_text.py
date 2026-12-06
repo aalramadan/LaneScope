@@ -1,5 +1,10 @@
+import dataclasses
 import math
 import pathlib
+import re
+import shlex
+from collections.abc import Sequence
+from typing import NamedTuple
 
 from lanescope.text_view import printable
 
@@ -9,12 +14,57 @@ UNITS = {
     "sectors": ("Global memory", "sectors", "Scattered accesses"),
 }
 MARK = "*"
-KERNEL_HEADER = "{:>14}  {:>9}  {:>8}  kernel"
-TIMED_KERNEL_HEADER = "{:>14}  {:>9}  {:>8}  {:>10}  {:>6}  kernel"
-LINE_HEADER = "{:>14}  {:>6}  {:>9}  {:>8}  {:32}  kernel"
 # How the table of kernels can be ordered: by the extra units or by the kernel time.
 ORDERS = ("extra", "time")
 DURATION_UNITS = ((1e9, "s"), (1e6, "ms"), (1e3, "us"))
+# Markdown gives these characters a meaning of their own in plain text.
+MARKDOWN_SPECIAL = "\\`*_[]<>|"
+BACKTICKS = re.compile("`+")
+
+
+class Code(NamedTuple):
+    """Text that Markdown shows as code, such as a command or a kernel name, with a plain mark."""
+
+    text: str
+    mark: str = ""
+    nested: bool = False
+
+
+Part = str | Code
+Sentence = tuple[Part, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Column:
+    """A column of a table: its title and its width in text, negative for a left-aligned one."""
+
+    title: str
+    width: int = 0
+
+
+@dataclasses.dataclass
+class Table:
+    """A table with its title in text, its lead sentence in Markdown, and the lines under it.
+
+    The text puts the lines under the rows, such as and 3 more kernels, before the total row.
+    """
+
+    title: str
+    lead: str
+    columns: Sequence[Column]
+    rows: list[list[Part]] = dataclasses.field(default_factory=list)
+    under: list[Sentence] = dataclasses.field(default_factory=list)
+    total: list[Part] | None = None
+    footnotes: list[Sentence] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class View:
+    """What a summary or a comparison shows: its opening lines, its tables, and its next steps."""
+
+    opening: list[Sentence]
+    tables: list[Table] = dataclasses.field(default_factory=list)
+    closing: list[Sentence] = dataclasses.field(default_factory=list)
 
 
 def render_summary_text(
@@ -25,95 +75,205 @@ def render_summary_text(
     With kernel times, the table of kernels gives the time of each and its part of the
     kernel time of its run, and `order` "time" ranks the kernels by their time.
     """
+    return render_text(summary_view(data, unit, limit, order))
+
+
+def render_summary_markdown(
+    data: dict, unit: str = "wavefronts", limit: int = 10, order: str = "extra"
+) -> str:
+    """Return a summary as GitHub Markdown with the numbers of its text."""
+    return render_markdown(summary_view(data, unit, limit, order))
+
+
+def summary_view(data: dict, unit: str, limit: int, order: str) -> View:
+    """Return what the text and the Markdown of a summary show."""
     memory, noun, cause = UNITS[unit]
     kernels = data["kernels"]
-    runs = ", ".join(printable(run) for run in data["runs"]) or "no run"
     instances = sum(len(kernel["instances"]) for kernel in kernels)
     templates = len({(kernel["run"], kernel["template"]) for kernel in kernels})
     grouped = f" in {_plural(templates, 'template')}" if templates < instances else ""
-    out = [
-        f"{runs}: {_plural(data['traces'], 'launch')} of {_plural(instances, 'kernel')}{grouped}"
-    ]
+    view = View(
+        [
+            (
+                *(_listed([Code(run) for run in data["runs"]]) or ("no run",)),
+                f": {_plural(data['traces'], 'launch')} of {_plural(instances, 'kernel')}{grouped}",
+            )
+        ]
+    )
     run_totals = {timed["run"]: timed["total_ns"] for timed in data["times"]}
     for timed in data["times"]:
-        of_run = f" of {printable(timed['run'])}" if len(data["runs"]) > 1 else ""
-        out.append(
-            f"Kernel time{of_run}: {duration(timed['total_ns'])}, the median of "
-            f"{_plural(timed['rounds'], 'round')} without the recorder."
+        of_run = (" of ", Code(timed["run"])) if len(data["runs"]) > 1 else ()
+        view.opening.append(
+            (
+                "Kernel time",
+                *of_run,
+                f": {duration(timed['total_ns'])}, the median of "
+                f"{_plural(timed['rounds'], 'round')} without the recorder.",
+            )
         )
+    by_time = order == "time" and bool(run_totals)
+    timing = _timing_step(data)
     total = data["totals"][unit]
     if total["achieved"] == 0:
-        out.append(f"{memory}: no accesses")
+        view.opening.append((f"{memory}: no accesses",))
         # A table of kernels by time still says where the time goes.
-        if order != "time":
-            return "\n".join(out)
+        if not by_time:
+            view.closing += timing
+            return view
     else:
         share = percent(total["excessive"], total["achieved"])
-        out.append(
-            f"{memory}: {total['achieved']:,} {noun} where {total['ideal']:,} would do. "
-            f"{cause} add {total['excessive']:,} of them ({share})."
+        view.opening.append(
+            (
+                f"{memory}: {total['achieved']:,} {noun} where {total['ideal']:,} would do. "
+                f"{cause} add {total['excessive']:,} of them ({share}).",
+            )
         )
-    if order == "time":
-        ranked = sorted(kernels, key=lambda kernel: -(kernel["time_ns"] or -1))
-        title = "Kernels by time"
+    view.tables.append(_kernel_table(data, unit, limit, by_time, run_totals))
+    lines = [line for line in data["lines"] if line["unit"] == unit]
+    if not lines:
+        view.closing += [(f"No line adds extra {noun}.",), *timing]
+        return view
+    view.tables.append(_line_table(data, lines, unit, limit))
+    worst = lines[0]
+    step = "lanes" if worst["data_dependent"] or unit == "sectors" else "suggest"
+    action = "shows its threads" if step == "lanes" else "ranks its fixes"
+    view.closing.append(
+        (
+            "Worst line: ",
+            Code(f"lanescope {step} {quoted(worst['worst']['id'])} --pc {worst['worst']['pc']}"),
+            f" {action}, and ",
+            Code(f"lanescope gui {quoted(worst['run'])}"),
+            " opens it in the browser.",
+        )
+    )
+    view.closing += timing
+    return view
+
+
+def _kernel_table(
+    data: dict, unit: str, limit: int, by_time: bool, run_totals: dict[str, int]
+) -> Table:
+    memory, noun, _ = UNITS[unit]
+    if by_time:
+        ranked = sorted(data["kernels"], key=lambda kernel: -(kernel["time_ns"] or -1))
+        table = Table("Kernels by time", "The kernels by time, longest first.", [])
     else:
-        ranked = [kernel for kernel in kernels if kernel["totals"][unit]["achieved"]]
-        title = f"Kernels by extra {noun}"
+        counted = [kernel for kernel in data["kernels"] if kernel["totals"][unit]["achieved"]]
+        ranked = sorted(counted, key=lambda kernel: -kernel["totals"][unit]["excessive"])
+        table = Table(
+            f"Kernels by extra {noun}", f"The kernels with the most extra {noun}, worst first.", []
+        )
+    columns = [Column(f"extra {noun}", 14), Column("of kernel", 9), Column("launches", 8)]
     if run_totals:
-        header = TIMED_KERNEL_HEADER.format(
-            f"extra {noun}", "of kernel", "launches", "time", "of run"
-        )
-    else:
-        header = KERNEL_HEADER.format(f"extra {noun}", "of kernel", "launches")
-    out += ["", title, header]
+        columns += [Column("time", 10), Column("of run", 6)]
+    table.columns = [*columns, Column("kernel")]
     for kernel in ranked[:limit]:
         counts = kernel["totals"][unit]
         several = len(kernel["instances"])
-        count = f" ({several:,} instances)" if several > 1 else ""
-        timed = ""
+        row: list[Part] = [
+            f"{counts['excessive']:,}",
+            percent(counts["excessive"], counts["achieved"]),
+            f"{kernel['launches']:,}",
+        ]
         if run_totals:
             time_ns = kernel["time_ns"]
-            spent = "-" if time_ns is None else duration(time_ns)
-            part = "-" if time_ns is None else percent(time_ns, run_totals.get(kernel["run"], 0))
-            timed = f"{spent:>10}  {part:>6}  "
-        out.append(
-            f"{counts['excessive']:>14,}  {percent(counts['excessive'], counts['achieved']):>9}  "
-            f"{kernel['launches']:>8,}  {timed}{printable(kernel['name'])}{count}"
-        )
+            row += [
+                "-" if time_ns is None else duration(time_ns),
+                "-" if time_ns is None else percent(time_ns, run_totals.get(kernel["run"], 0)),
+            ]
+        mark = f"({several:,} instances)" if several > 1 else ""
+        table.rows.append([*row, Code(kernel["name"], mark)])
     if len(ranked) > limit:
-        out.append(f"{'':>14}  and {_plural(len(ranked) - limit, 'more kernel')}")
-    lines = [line for line in data["lines"] if line["unit"] == unit]
-    if not lines:
-        out += ["", f"No line adds extra {noun}."]
-        return "\n".join(out)
-    header = LINE_HEADER.format(f"extra {noun}", "ratio", "of kernel", "launches", "line")
-    out += ["", f"Lines by extra {noun}", header]
+        table.under.append((f"and {_plural(len(ranked) - limit, 'more kernel')}",))
+    if not by_time:
+        table.footnotes += _left_out_kernels(data["kernels"], unit, memory)
+    return table
+
+
+def _left_out_kernels(kernels: list[dict], unit: str, memory: str) -> list[Sentence]:
+    """Return the line that counts the kernels without accesses of a unit, which a table omits."""
+    missing = [kernel for kernel in kernels if not kernel["totals"][unit]["achieved"]]
+    if not missing:
+        return []
+    other = next(name for name in UNITS if name != unit)
+    count = sum(len(kernel["instances"]) for kernel in missing)
+    sentence: Sentence = (
+        f"The table leaves out {_plural(count, 'kernel')} without {memory.lower()} accesses.",
+    )
+    if any(kernel["totals"][other]["achieved"] for kernel in missing):
+        command = "lanescope summary --global" if other == "sectors" else "lanescope summary"
+        whose = "its" if count == 1 else "their"
+        sentence += (" ", Code(command), f" ranks {whose} {UNITS[other][0].lower()} accesses.")
+    return [sentence]
+
+
+def _line_table(data: dict, lines: list[dict], unit: str, limit: int) -> Table:
+    noun = UNITS[unit][1]
+    table = Table(
+        f"Lines by extra {noun}",
+        f"The source lines with the most extra {noun}, worst first.",
+        [
+            Column(f"extra {noun}", 14),
+            Column("ratio", 6),
+            Column("of kernel", 9),
+            Column("launches", 8),
+            Column("line", -32),
+            Column("kernel"),
+        ],
+    )
     for line in lines[:limit]:
-        place = _place(line) + (f" {MARK}" if line["data_dependent"] else "")
         ratio = f"{line['achieved'] / line['ideal']:.1f}x" if line["ideal"] else "-"
-        out.append(
-            f"{line['excessive']:>14,}  {ratio:>6}  "
-            f"{percent(line['excessive'], line['kernel_achieved']):>9}  {line['launches']:>8,}  "
-            f"{place:32}  {printable(line['name'])}"
+        table.rows.append(
+            [
+                f"{line['excessive']:,}",
+                ratio,
+                percent(line["excessive"], line["kernel_achieved"]),
+                f"{line['launches']:,}",
+                Code(_place(line), MARK if line["data_dependent"] else ""),
+                Code(line["name"]),
+            ]
         )
-    if len(lines) > limit:
-        out.append(f"{'':>14}  and {_plural(len(lines) - limit, 'more line')}")
+    found = data["line_counts"][unit]
+    if found > limit:
+        table.under.append((f"and {_plural(found - limit, 'more line')}",))
     if any(line["data_dependent"] for line in lines[:limit]):
-        out += [
-            "",
-            f"{MARK} The conflicts of this line follow the values that the kernel reads, such as "
-            "the bins of a histogram. No padding or swizzle removes them.",
+        table.footnotes.append(
+            (
+                f"{MARK} The conflicts of this line follow the values that the kernel reads, such "
+                "as the bins of a histogram. No padding or swizzle removes them.",
+            )
+        )
+    return table
+
+
+def _timing_step(data: dict) -> list[Sentence]:
+    """Return the next step that gives kernel times to a summary of runs without any."""
+    untimed = data.get("untimed", [])
+    if data["times"] or not untimed:
+        return []
+    folders = list(dict.fromkeys(run["folder"] for run in untimed))
+    then = (", and ", Code("lanescope summary"), " then gives the time of each.")
+    if all(run["stored_command"] for run in untimed):
+        whose = "its recording" if len(folders) == 1 else "each recording"
+        command = Code(f"lanescope time {' '.join(quoted(folder) for folder in folders)}")
+        return [
+            (
+                "Kernel times: ",
+                command,
+                f" times each kernel with the command of {whose}, without the recorder",
+                *then,
+            )
         ]
-    worst = lines[0]
-    trace = printable(worst["worst"]["id"])
-    step = "lanes" if worst["data_dependent"] or unit == "sectors" else "suggest"
-    action = "shows its threads" if step == "lanes" else "ranks its fixes"
-    out += [
-        "",
-        f"Worst line: lanescope {step} {trace} --pc {worst['worst']['pc']} {action}, and "
-        f"lanescope gui {printable(worst['run'])} opens it in the browser.",
+    shown = quoted(folders[0]) if len(folders) == 1 else "FOLDER"
+    whose = "the program" if len(folders) == 1 else "a program"
+    return [
+        (
+            "Kernel times: ",
+            Code(f"lanescope time {shown} -- ./my_app"),
+            f" times each kernel of {whose} without the recorder",
+            *then,
+        )
     ]
-    return "\n".join(out)
 
 
 def notes(data: dict) -> list[str]:
@@ -133,9 +293,36 @@ def notes(data: dict) -> list[str]:
             "with a larger --capacity or with fewer CTAs, such as --ctas 0:8."
         )
     if data["unreadable"]:
-        found.append(f"skipped {_plural(data['unreadable'], 'file')} without a trace")
+        found.append(unreadable_files_note(data))
+    for partial in data.get("partial_times", []):
+        folder = printable(partial["folder"])
+        found.append(
+            f"The kernel times of {folder} cover its whole run, and this summary holds only "
+            f"part of it. lanescope summary {quoted(partial['folder'])} gives the counts and the "
+            "times of the whole run."
+        )
     found += [unreadable_times_note(unread) for unread in data["unreadable_times"]]
     return found
+
+
+def unreadable_files_note(data: dict) -> str:
+    """Return the note on the files of a summary without a trace, with the reasons of the first."""
+    return f"skipped {_plural(data['unreadable'], 'file')} without a trace{_reasons(data)}"
+
+
+def no_readable_trace(data: dict) -> str:
+    """Return the error of a summary whose files hold no readable trace."""
+    return f"found no readable trace{_reasons(data)}"
+
+
+def _reasons(data: dict) -> str:
+    """Return why the first files of a summary hold no trace, such as ": a.npz is no ...", or ""."""
+    named = data.get("unreadable_files", [])
+    if not named:
+        return ""
+    reasons = "; ".join(printable(entry["reason"] or entry["file"]) for entry in named)
+    rest = data["unreadable"] - len(named)
+    return f": {reasons}{f', and {rest:,} more' if rest else ''}."
 
 
 def unreadable_times_note(unread: dict) -> str:
@@ -145,6 +332,101 @@ def unreadable_times_note(unread: dict) -> str:
         f"{printable(unread['reason']).rstrip('.')}. The counts of {run} stay, without its "
         "kernel times."
     )
+
+
+def quoted(path: object) -> str:
+    """Return a path as one word of a shell command, quoted where it holds a space or the like."""
+    return shlex.quote(printable(path))
+
+
+def render_text(view: View) -> str:
+    """Return a view as text, with its tables in columns of fixed width."""
+    out = [_plain_sentence(sentence) for sentence in view.opening]
+    for table in view.tables:
+        out += ["", table.title, _text_row([column.title for column in table.columns], table)]
+        out += [_text_row([_plain_part(cell) for cell in row], table) for row in table.rows]
+        indent = " " * (abs(table.columns[0].width) + 2)
+        out += [indent + _plain_sentence(sentence) for sentence in table.under]
+        if table.total is not None:
+            out.append(_text_row([_plain_part(cell) for cell in table.total], table))
+        if table.footnotes:
+            out += ["", *(_plain_sentence(sentence) for sentence in table.footnotes)]
+    if view.closing:
+        out += ["", *(_plain_sentence(sentence) for sentence in view.closing)]
+    return "\n".join(out)
+
+
+def render_markdown(view: View) -> str:
+    """Return a view as GitHub Markdown: a paragraph per line and a table per block."""
+    paragraphs = [_markdown_sentence(sentence) for sentence in view.opening]
+    for table in view.tables:
+        header = [_markdown_cell(column.title) for column in table.columns]
+        markers = ["---:" if column.width > 0 else "---" for column in table.columns]
+        rows = [_markdown_row(header), _markdown_row(markers)]
+        shown = [*table.rows, *([table.total] if table.total is not None else [])]
+        rows += [_markdown_row([_markdown_cell(cell) for cell in row]) for row in shown]
+        paragraphs += [table.lead, "\n".join(rows)]
+        paragraphs += [_markdown_sentence(line) for line in [*table.under, *table.footnotes]]
+    paragraphs += [_markdown_sentence(sentence) for sentence in view.closing]
+    return "\n\n".join(paragraphs)
+
+
+def _text_row(cells: Sequence[str], table: Table) -> str:
+    parts = []
+    for cell, column in zip(cells, table.columns, strict=True):
+        width = column.width
+        parts.append(f"{cell:>{width}}" if width > 0 else f"{cell:{-width}}" if width else cell)
+    return "  ".join(parts)
+
+
+def _plain_part(part: Part) -> str:
+    if isinstance(part, str):
+        return part
+    text = ("  " if part.nested else "") + printable(part.text)
+    return f"{text} {part.mark}" if part.mark else text
+
+
+def _plain_sentence(sentence: Sentence) -> str:
+    return "".join(_plain_part(part) for part in sentence)
+
+
+def _markdown_sentence(sentence: Sentence) -> str:
+    return "".join(_markdown_part(part) for part in sentence)
+
+
+def _markdown_part(part: Part, in_table: bool = False) -> str:
+    if isinstance(part, str):
+        return _escaped(part)
+    text = printable(part.text)
+    if in_table:
+        # GitHub splits the cells of a table at each pipe that no backslash escapes.
+        text = text.replace("|", "\\|")
+    longest = max((len(run) for run in BACKTICKS.findall(text)), default=0)
+    fence = "`" * (longest + 1)
+    padding = " " if text.startswith("`") or text.endswith("`") else ""
+    shown = f"{fence}{padding}{text}{padding}{fence}"
+    prefix = "↳ " if part.nested else ""
+    return f"{prefix}{shown} {_escaped(part.mark)}" if part.mark else prefix + shown
+
+
+def _markdown_cell(cell: Part) -> str:
+    return _markdown_part(cell, in_table=True) if isinstance(cell, Code) else _escaped(cell)
+
+
+def _markdown_row(cells: Sequence[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
+def _escaped(text: str) -> str:
+    return "".join(f"\\{char}" if char in MARKDOWN_SPECIAL else char for char in printable(text))
+
+
+def _listed(parts: Sequence[Part]) -> Sentence:
+    """Return parts separated by commas, such as the runs of a summary."""
+    sentence: list[Part] = []
+    for index, part in enumerate(parts):
+        sentence += [", ", part] if index else [part]
+    return tuple(sentence)
 
 
 def _place(line: dict) -> str:

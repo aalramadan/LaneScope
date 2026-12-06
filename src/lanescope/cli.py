@@ -1,10 +1,13 @@
 import argparse
+import os
+import signal
 import sys
 from collections.abc import Sequence
 
 from lanescope.commands import (
     calibration_bench,
     compare_recordings,
+    environment_check,
     layout_changes,
     nsight_check,
     record_program,
@@ -30,10 +33,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit status."""
     args = _parser().parse_args(argv)
     try:
-        return args.run(args)
+        status = args.run(args)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader, such as head, has stopped, and the output left at the exit goes nowhere.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 128 + signal.SIGPIPE
     except ERRORS as error:
         print(f"lanescope: {error}", file=sys.stderr)
         return 2
+    return status
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -52,5 +61,6 @@ def _parser() -> argparse.ArgumentParser:
     compare_recordings.add_parsers(commands)
     calibration_bench.add_parsers(commands)
     nsight_check.add_parsers(commands)
+    environment_check.add_parsers(commands)
     servers.add_parsers(commands)
     return parser

@@ -220,3 +220,30 @@ def test_time_without_cupti_names_the_missing_tools(tmp_path, monkeypatch, capsy
     err = capsys.readouterr().err
     assert "missing CUDA tools: cupti_include, cupti_lib, cuda_include, crt_include" in err
     assert "pip install 'lanescope[gpu]'" in err
+
+
+@pytest.mark.parametrize("command", [[], ["--", "./app"]])
+def test_time_of_a_trace_file_names_its_recording_folder_before_the_build(
+    tmp_path, no_timer_build, capsys, command
+):
+    trace = tmp_path / "rec" / "trace-0.npz"
+    trace.parent.mkdir()
+    trace.write_bytes(b"")
+    assert main(["time", str(trace), *command]) == 2
+    assert (
+        f"lanescope: {trace} is a trace file. lanescope time takes its recording folder, "
+        f"such as lanescope time {trace.parent}"
+    ) in capsys.readouterr().err
+    assert no_timer_build == []
+
+
+def test_time_of_a_missing_folder_without_a_program_says_that_it_is_missing(
+    tmp_path, no_timer_build, capsys
+):
+    assert main(["time", str(tmp_path / "missing")]) == 2
+    assert (
+        f"lanescope: no such folder: {tmp_path / 'missing'}. lanescope record --out "
+        f"{tmp_path / 'missing'} -- ./my_app records a program and keeps its command for "
+        "lanescope time."
+    ) in capsys.readouterr().err
+    assert no_timer_build == []

@@ -858,3 +858,109 @@ def test_suggest_of_a_recording_whose_conflicts_follow_the_input_says_no_layout_
 def test_suggest_of_a_recording_takes_no_pc(recording, capsys):
     assert main(["suggest", str(recording), "--pc", "0x120"]) == 2
     assert "a recording folder takes no --pc or --buffer" in capsys.readouterr().err
+
+
+def test_summary_counts_a_trace_once_when_two_paths_name_it(recording, capsys):
+    paths = [str(recording), f"{recording}/", str(recording / "trace-0.npz")]
+    assert main(["summary", *paths]) == 0
+    captured = capsys.readouterr()
+    assert f"{recording}: 3 launches of 2 kernels" in captured.out
+    assert "lanescope: 4 trace files were given twice and count once." in captured.err
+
+
+def test_summary_of_files_without_any_trace_fails_and_names_each_reason(tmp_path, capsys):
+    broken = tmp_path / "trace-0.npz"
+    broken.write_bytes(b"not a trace")
+    assert main(["summary", str(broken)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"lanescope: found no readable trace: {broken} is no ")
+
+
+def test_summary_skips_files_without_a_trace_and_names_them(recording, capsys):
+    (recording / "notes.npz").write_bytes(b"not a trace")
+    assert main(["summary", str(recording)]) == 0
+    err = capsys.readouterr().err
+    assert f"skipped 1 file without a trace: {recording / 'notes.npz'} is no " in err
+
+
+def test_summary_sorted_by_time_without_times_keeps_the_extra_order_and_says_why(recording, capsys):
+    assert main(["summary", str(recording), "--sort", "time"]) == 0
+    captured = capsys.readouterr()
+    assert "Kernels by extra passes" in captured.out
+    assert captured.out.rstrip().endswith(
+        f"Kernel times: lanescope time {recording} -- ./my_app times each kernel of the program "
+        "without the recorder, and lanescope summary then gives the time of each."
+    )
+    assert (
+        "lanescope: no kernel times to sort by, therefore the kernels keep the order of extra "
+        "passes." in captured.err
+    )
+
+
+def test_summary_and_compare_refuse_markdown_together_with_json(recording, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["summary", str(recording), "--json", "--markdown"])
+    assert stopped.value.code == 2
+    with pytest.raises(SystemExit):
+        main(["compare", str(recording), str(recording), "--json", "--markdown"])
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_output_into_a_closed_pipe_ends_quietly(recording):
+    env = dict(os.environ, PYTHONPATH=str(SOURCE))
+    process = subprocess.Popen(
+        [sys.executable, "-m", "lanescope", "summary", str(recording), "--json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    process.stdout.close()
+    err = process.stderr.read()
+    assert process.wait(timeout=60) == 141
+    assert err == b""
+
+
+@pytest.mark.parametrize("command", ["explain", "lanes", "report"])
+def test_a_trace_command_given_a_recording_folder_takes_its_worst_trace(
+    recording, tmp_path, capsys, command
+):
+    out = ["-o", str(tmp_path / "pages" / "report.html")] if command == "report" else []
+    assert main([command, str(recording), *out]) == 0
+    captured = capsys.readouterr()
+    at_pc = ", at pc 0x120" if command == "lanes" else ""
+    assert (
+        f"lanescope: {command} shows {recording / 'trace-0.npz'}, the trace of the worst line "
+        f"in {recording}{at_pc}." in captured.err
+    )
+    if command == "explain":
+        assert captured.out.startswith("kernel transpose")
+    if command == "lanes":
+        assert captured.out.startswith("pc 0x0120")
+    if command == "report":
+        assert (tmp_path / "pages" / "report.html").is_file()
+
+
+def test_lanes_without_a_pc_shows_the_worst_instruction_of_a_trace(trace_path, capsys):
+    assert main(["lanes", str(trace_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("pc 0x0120")
+    assert "lanescope: lanes shows pc 0x120, the worst instruction of the trace." in captured.err
+
+
+def test_a_trace_command_names_the_next_step_for_a_missing_path_or_an_empty_folder(
+    tmp_path, capsys
+):
+    for command, out in (("explain", []), ("lanes", []), ("report", ["-o", "r.html"])):
+        assert main([command, str(tmp_path / "missing"), *out]) == 2
+        assert (
+            f"lanescope: no such file or folder: {tmp_path / 'missing'}. lanescope record --out "
+            "FOLDER -- ./my_app records a program, and lanescope demo writes a trace to try."
+        ) in capsys.readouterr().err
+    (tmp_path / "empty").mkdir()
+    assert main(["explain", str(tmp_path / "empty")]) == 2
+    assert (
+        f"lanescope: {tmp_path / 'empty'} holds no trace files. lanescope record --out "
+        f"{tmp_path / 'empty'} -- ./my_app records a program into it."
+    ) in capsys.readouterr().err

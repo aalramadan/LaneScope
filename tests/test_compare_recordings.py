@@ -1,5 +1,6 @@
 import json
 import pathlib
+import re
 import shutil
 import sys
 
@@ -92,7 +93,7 @@ def test_compare_without_times_names_lanescope_time_as_the_next_step(sides, caps
     out = capsys.readouterr().out
     assert "Kernel time by kernel" not in out
     assert out.rstrip().endswith(
-        f"Next step: lanescope time {before} {after} times the kernels of both sides in turns, "
+        f"Next step: lanescope time {before} {after} times the kernels of the two sides in turns, "
         "and lanescope compare then gives their times."
     )
 
@@ -164,7 +165,9 @@ def test_compare_keeps_the_counts_of_a_side_whose_file_of_kernel_times_is_broken
     assert main(["compare", str(before), str(after)]) == 0
     captured = capsys.readouterr()
     assert "Shared memory: 6,894 passes before and 622 after." in captured.out
-    assert f"lanescope: {after / 'kernel-times.json'} holds no kernel times (" in captured.err
+    assert (
+        f"lanescope: after: {after / 'kernel-times.json'} holds no kernel times (" in captured.err
+    )
     assert f"The counts of {after} stay, without its kernel times." in captured.err
     assert main(["compare", str(before), str(after), "--json"]) == 0
     (unread,) = json.loads(capsys.readouterr().out)["unreadable_times"]
@@ -253,3 +256,109 @@ def test_the_example_and_its_padded_tile_timed_together_compare_kernel_by_kernel
     out = capsys.readouterr().out
     assert "Kernel time by kernel" in out
     assert "Next step" not in out
+
+
+def test_compare_fails_for_a_side_without_a_readable_trace(sides, tmp_path, capsys):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "trace-0.npz").write_bytes(b"not a trace")
+    assert main(["compare", str(broken), str(sides[1])]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"lanescope: found no readable trace: {broken / 'trace-0.npz'} is no ")
+
+
+def test_compare_names_the_files_without_a_trace_of_each_side(sides, capsys):
+    before, after = sides
+    (before / "trace-3.npz").write_bytes(b"not a trace")
+    assert main(["compare", str(before), str(after)]) == 0
+    err = capsys.readouterr().err
+    assert (
+        f"lanescope: before: skipped 1 file without a trace: {before / 'trace-3.npz'} is no " in err
+    )
+
+
+def test_compare_names_the_timing_of_both_sides_when_each_holds_its_command(sides, capsys):
+    before, after = sides
+    write_times(before, transpose=[1_000])
+    for folder in sides:
+        kernel_times.write_stored_command(folder, ["./my_app"])
+    write_times(before, transpose=[1_000])
+    assert main(["compare", str(before), str(after)]) == 0
+    assert capsys.readouterr().out.rstrip().splitlines()[-1] == (
+        f"Next step: lanescope time {before} {after} times the kernels of the two sides in "
+        "turns, and lanescope compare then gives their times."
+    )
+
+
+def test_compare_quotes_the_folders_of_its_next_step(tmp_path, capsys):
+    folders = [tmp_path / "before run", tmp_path / "after run"]
+    for folder, trace in zip(folders, (demos.transpose_trace(), padded_transpose()), strict=True):
+        folder.mkdir()
+        trace.save(folder / "trace-0.npz")
+        kernel_times.write_stored_command(folder, ["./my_app"])
+    assert main(["compare", *map(str, folders)]) == 0
+    shown = " ".join(f"'{folder}'" for folder in folders)
+    assert f"Next step: lanescope time {shown} times" in capsys.readouterr().out
+
+
+def test_compare_of_two_trace_files_of_one_timed_folder_gives_no_times(tmp_path, capsys):
+    demos.transpose_trace().save(tmp_path / "before.npz")
+    padded_transpose().save(tmp_path / "after.npz")
+    write_times(tmp_path, transpose=[1_000, 1_100, 1_050])
+    assert main(["compare", str(tmp_path / "before.npz"), str(tmp_path / "after.npz")]) == 0
+    captured = capsys.readouterr()
+    assert "Kernel time" not in captured.out
+    assert "Next step" not in captured.out
+    assert f"lanescope: before: The kernel times of {tmp_path} cover its whole run" in captured.err
+
+
+def test_compare_marks_times_of_too_few_rounds_and_names_more_rounds(sides, capsys):
+    before, after = sides
+    write_times(before, transpose=[1_000_000], histogram=[500_000], row_sums=[10_000])
+    write_times(after, transpose=[400_000], histogram=[500_000])
+    assert main(["compare", str(before), str(after)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[3] == (
+        "Kernel time: 1.51 ms before and 900 us after. Times of fewer than 3 rounds claim no "
+        "speedup."
+    )
+    times = out[out.index("Kernel time by kernel") + 1 :]
+    assert times[1].split()[-4:] == ["too", "few", "rounds", "transpose"]
+    assert (
+        f"too few rounds: a side has kernel times of fewer than 3 rounds, whose spread says "
+        f"nothing of the noise. lanescope time --rounds 5 {before} {after} times the two sides "
+        "again." in out
+    )
+
+
+def test_compare_explains_the_launches_that_differ_between_the_sides(sides, capsys):
+    before, after = sides
+    assert main(["compare", str(before), str(after)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        "launches 3/2: 3 launches before the change and 2 after it. One number stands for the "
+        "same count on the two sides." in out
+    )
+
+
+def test_compare_markdown_gives_every_number_of_its_text_in_whole_tables(sides, capsys):
+    before, after = sides
+    renamed = demos.transpose_trace(tiles_per_side=1)
+    renamed.metadata["kernel"] = "pipe|and`tick"
+    renamed.save(before / "trace-4.npz")
+    write_times(before, transpose=[1_600_000, 1_700_000], histogram=[500_000, 520_000])
+    write_times(after, transpose=[410_000, 420_000], histogram=[505_000, 515_000])
+    assert main(["compare", str(before), str(after)]) == 0
+    text = capsys.readouterr().out
+    assert main(["compare", str(before), str(after), "--markdown"]) == 0
+    markdown = capsys.readouterr().out
+    number = re.compile(r"\d[\d,.]*\d|\d")
+    assert set(number.findall(text)) <= set(number.findall(markdown))
+    assert "Kernel time by kernel" in text
+    tables = []
+    for block in markdown.split("\n\n"):
+        if block.startswith("|"):
+            tables.append({len(re.findall(r"(?<!\\)\|", row)) for row in block.splitlines()})
+    assert len(tables) == 3
+    assert all(len(widths) == 1 for widths in tables)
+    assert "``pipe\\|and`tick``" in markdown

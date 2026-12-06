@@ -7,7 +7,7 @@ from lanescope import kernel_names, kernel_times
 from lanescope.commands import argument_types
 from lanescope.cuda.toolchain import cache_folder
 from lanescope.recorder.build import build_kernel_timer
-from lanescope.summary_text import duration, duration_range, percent
+from lanescope.summary_text import duration, duration_range, percent, quoted
 from lanescope.text_view import printable
 
 USAGE = "lanescope time [-h] [--rounds N] FOLDER [FOLDER ...] [-- command ...]"
@@ -53,6 +53,8 @@ def _time(args: argparse.Namespace) -> int:
     folders: list[pathlib.Path] = parsed.folders
     if command and len(folders) != 1:
         raise ValueError("a program after -- takes exactly one folder, which stores it")
+    for folder in folders:
+        _check_folder(folder, bool(command))
     if not command:
         for folder in folders:
             kernel_times.read_stored_command(folder)
@@ -74,6 +76,22 @@ def _time(args: argparse.Namespace) -> int:
         _print_kernel_times(folder, result)
         print(f"wrote {folder / kernel_times.TIMES_FILE}")
     return 0
+
+
+def _check_folder(folder: pathlib.Path, with_command: bool) -> None:
+    """Raise ValueError for a folder that a timing cannot use, before any round runs."""
+    if folder.exists() and not folder.is_dir():
+        if folder.suffix == ".npz":
+            raise ValueError(
+                f"{folder} is a trace file. lanescope time takes its recording folder, such as "
+                f"lanescope time {quoted(folder.parent)}"
+            )
+        raise ValueError(f"{folder} is a file. lanescope time takes a recording folder")
+    if not folder.exists() and not with_command:
+        raise ValueError(
+            f"no such folder: {folder}. lanescope record --out {quoted(folder)} -- ./my_app "
+            "records a program and keeps its command for lanescope time."
+        )
 
 
 def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:

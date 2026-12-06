@@ -30,6 +30,9 @@ MAX_WORKERS = 8
 # Each worker has at most this many traces queued, which bounds the work that a program
 # still waits for once it stops.
 WINDOW_PER_WORKER = 4
+# A summary names this many of its files without a trace, with the reason of each.
+NAMED_UNREADABLE = 3
+DIGITS = re.compile(r"(\d+)")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,14 +81,20 @@ def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
     found: list[pathlib.Path] = []
     for folder, names, files in os.walk(root):
         names[:] = sorted(
-            name for name in names if not name.startswith(".") and name not in SKIPPED_FOLDERS
+            (name for name in names if not name.startswith(".") and name not in SKIPPED_FOLDERS),
+            key=launch_order,
         )
-        for name in sorted(files):
+        for name in sorted(files, key=launch_order):
             if name.endswith(".npz"):
                 if len(found) == limit:
                     return found
                 found.append(pathlib.Path(folder) / name)
     return found
+
+
+def launch_order(name: str) -> list[str | int]:
+    """Return a sort key that compares the numbers in a name as numbers, trace-2 before trace-10."""
+    return [int(part) if index % 2 else part for index, part in enumerate(DIGITS.split(name))]
 
 
 def run_of(path: pathlib.Path) -> pathlib.Path:
@@ -102,7 +111,7 @@ def run_times(runs: Mapping[str, pathlib.Path]) -> tuple[dict[str, dict], list[d
     found = {}
     unreadable = []
     for name, run in runs.items():
-        folder = run if run.is_dir() else run.parent
+        folder = _run_folder(run)
         try:
             result = kernel_times.read_times(folder)
         except ValueError as error:
@@ -120,6 +129,15 @@ def read_facts(path: pathlib.Path) -> TraceFacts | None:
         return trace_facts(Trace.load(path))
     except (ValueError, OSError):
         return None
+
+
+def unreadable_reason(path: pathlib.Path) -> str:
+    """Return why read_facts finds no trace in a file, or an empty text when it now finds one."""
+    try:
+        trace_facts(Trace.load(path))
+    except (ValueError, OSError) as error:
+        return str(error)
+    return ""
 
 
 def read_many(
@@ -254,9 +272,11 @@ def summarize(
                 totals[unit][name] += value
     templates, owners = _group_templates(kernels, by_template)
     ranked_lines = []
+    line_counts = {}
     merged = _merge_lines(lines, templates, owners)
     for unit in UNITS:
         found = [entry for entry in merged.values() if entry["unit"] == unit]
+        line_counts[unit] = len(found)
         found.sort(
             key=lambda entry: (
                 -entry["excessive"], entry["run"], entry["template"], entry["kernel"],
@@ -282,6 +302,7 @@ def summarize(
         "unreadable_times": list(unreadable_times),
         "kernels": sorted(templates.values(), key=_kernel_order),
         "lines": ranked_lines,
+        "line_counts": line_counts,
     }
 
 
@@ -294,19 +315,83 @@ def summarize_files(
     """Return the summary of trace files with the kernel times of their runs.
 
     Each recorded trace belongs to the run of its folder, unless `run` names one folder or
-    trace file for all of them.
+    trace file for all of them. A run takes the kernel times of its folder only when the
+    summary holds the whole run, and partial_times names the others. untimed names the
+    whole runs without kernel times, and unreadable_files the first files without a trace.
     """
     runs = [run or run_of(path) for path in paths]
-    times, unreadable_times = run_times({str(found_run): found_run for found_run in runs})
-    return summarize(
-        (
-            (str(path), str(found_run), found)
-            for path, found_run, found in zip(paths, runs, facts, strict=True)
-        ),
-        by_template=by_template,
-        times=times,
-        unreadable_times=unreadable_times,
+    names = [str(found_run) for found_run in runs]
+    by_name = dict(zip(names, runs, strict=True))
+    whole, partial = _timed_scope(by_name, names, given=run is not None)
+    times, unreadable_times = run_times(whole)
+    unreadable: list[pathlib.Path] = []
+
+    def items() -> Generator[tuple[str, str, TraceFacts | None], None, None]:
+        for path, name, found in zip(paths, names, facts, strict=True):
+            if found is None and len(unreadable) < NAMED_UNREADABLE:
+                unreadable.append(path)
+            yield str(path), name, found
+
+    data = summarize(
+        items(), by_template=by_template, times=times, unreadable_times=unreadable_times
     )
+    unread = {entry["run"] for entry in unreadable_times}
+    untimed = [
+        {
+            "run": name,
+            "folder": str(_run_folder(found_run)),
+            "stored_command": (_run_folder(found_run) / kernel_times.RUN_FILE).is_file(),
+        }
+        for name, found_run in whole.items()
+        if name not in times and name not in unread and name in data["runs"]
+    ]
+    return data | {
+        "unreadable_files": [
+            {"file": str(path), "reason": unreadable_reason(path)} for path in unreadable
+        ],
+        "partial_times": partial,
+        "untimed": untimed,
+    }
+
+
+def worst_place(data: dict) -> tuple[str, str] | None:
+    """Return the trace and the PC of the worst line of a summary, shared memory first."""
+    for unit in UNITS:
+        line = next((line for line in data["lines"] if line["unit"] == unit), None)
+        if line is not None:
+            return line["worst"]["id"], line["worst"]["pc"]
+    return None
+
+
+def _timed_scope(
+    runs: Mapping[str, pathlib.Path], names: Sequence[str], given: bool
+) -> tuple[dict[str, pathlib.Path], list[dict]]:
+    """Return the runs that a summary holds whole by name, and the others whose folder has times.
+
+    `names` gives the run of each trace. The kernel times of a folder cover every launch
+    of its run, which a part of the run, such as one trace file of a recording, would not
+    match.
+    """
+    whole = {}
+    partial = []
+    for name, count in collections.Counter(names).items():
+        found_run = runs[name]
+        if _holds_whole_run(found_run, count, given):
+            whole[name] = found_run
+        elif (_run_folder(found_run) / kernel_times.TIMES_FILE).is_file():
+            partial.append({"run": name, "folder": str(_run_folder(found_run))})
+    return whole, partial
+
+
+def _holds_whole_run(run: pathlib.Path, count: int, given: bool) -> bool:
+    """Return whether `count` traces are a whole run: its folder, or a file alone in its folder."""
+    if run.is_dir():
+        return given or count >= sum(1 for name in os.listdir(run) if RECORDED_NAME.fullmatch(name))
+    return [name for name in os.listdir(run.parent) if name.endswith(".npz")] == [run.name]
+
+
+def _run_folder(run: pathlib.Path) -> pathlib.Path:
+    return run if run.is_dir() else run.parent
 
 
 def _group_templates(
@@ -339,6 +424,9 @@ def _group_templates(
                 "full_name": entry["template"],
             }
         entry |= template_time(instances)
+    shown = kernel_names.distinct_short_names(entry["full_name"] for entry in templates.values())
+    for entry in templates.values():
+        entry["name"] = shown[entry["full_name"]]
     return templates, owners
 
 

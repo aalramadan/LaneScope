@@ -1,9 +1,12 @@
+import dataclasses
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 from lanescope import kernel_names
+from lanescope.cuda import toolchain
 
 MERGE_SORT = (
     "void cub::CUB_300102_SM_750::detail::merge_sort::DeviceMergeSortBlockSortKernel<"
@@ -60,7 +63,7 @@ def test_mangled_names_read_as_their_cpp_names_and_others_stay():
 
 def test_mangled_names_stay_as_they_are_without_cpp_filt(monkeypatch):
     monkeypatch.setattr(kernel_names, "_readable", {})
-    monkeypatch.setattr(kernel_names.shutil, "which", lambda name: None)
+    monkeypatch.setattr(kernel_names, "demangler", lambda: None)
     assert kernel_names.readable(["_Z6kernelILi4EEvPf"]) == {
         "_Z6kernelILi4EEvPf": "_Z6kernelILi4EEvPf"
     }
@@ -71,7 +74,7 @@ def test_a_failing_cpp_filt_leaves_the_names_as_they_are(monkeypatch):
         raise subprocess.TimeoutExpired("c++filt", 30)
 
     monkeypatch.setattr(kernel_names, "_readable", {})
-    monkeypatch.setattr(kernel_names.shutil, "which", lambda name: "/usr/bin/c++filt")
+    monkeypatch.setattr(kernel_names, "demangler", lambda: "/usr/bin/c++filt")
     monkeypatch.setattr(kernel_names.subprocess, "run", fail)
     assert kernel_names.readable(["_Z1kv"]) == {"_Z1kv": "_Z1kv"}
 
@@ -112,3 +115,77 @@ def test_short_names_keep_the_plain_arguments_after_an_operator_argument():
     types = ", ".join(f"ns::T{index}<int>" for index in range(6))
     name = f"void ns::apply<4, &ns::Cmp::operator<, {types}, 8>(int)"
     assert kernel_names.short_name(name) == "apply<4, …, 8>"
+
+
+def write_demangler(folder, name):
+    """Write a demangler that marks each name it reads, as a stand-in for c++filt."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(
+        f"#!{sys.executable}\nimport sys\nfor line in sys.stdin:\n"
+        "    print('demangled ' + line.rstrip('\\n'))\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def no_cuda_tools():
+    """Return a toolchain without any CUDA tool."""
+    names = (
+        "sanitizer_include", "sanitizer_lib", "cuda_include", "ptxas", "nvcc", "nvrtc", "ncu",
+        "nvdisasm", "compiler",
+    )  # fmt: skip
+    return toolchain.Toolchain(**dict.fromkeys(names))
+
+
+def test_a_name_with_a_line_break_leaves_the_other_names_demangled(tmp_path, monkeypatch):
+    tool = write_demangler(tmp_path, "c++filt")
+    monkeypatch.setattr(kernel_names, "_readable", {})
+    monkeypatch.setenv("PATH", str(tmp_path))
+    found = kernel_names.readable(["_Z4tileILi4EEvPf", "_Zbroken\nname", "_Z4tileILi8EEvPf"])
+    assert found == {
+        "_Z4tileILi4EEvPf": "demangled _Z4tileILi4EEvPf",
+        "_Zbroken\nname": "_Zbroken\nname",
+        "_Z4tileILi8EEvPf": "demangled _Z4tileILi8EEvPf",
+    }
+    assert tool.is_file()
+
+
+@pytest.mark.parametrize("name", ["cu++filt", "llvm-cxxfilt"])
+def test_names_demangle_with_cu_filt_or_llvm_cxxfilt_on_the_path_without_cpp_filt(
+    tmp_path, monkeypatch, name
+):
+    write_demangler(tmp_path, name)
+    monkeypatch.setattr(kernel_names, "_readable", {})
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert kernel_names.demangler(no_cuda_tools()) == tmp_path / name
+    assert kernel_names.readable(["_Z1kv"]) == {"_Z1kv": "demangled _Z1kv"}
+
+
+def test_names_demangle_with_the_cu_filt_beside_the_cuda_compiler(tmp_path, monkeypatch):
+    bin_folder = tmp_path / "cuda" / "bin"
+    tool = write_demangler(bin_folder, "cu++filt")
+    (bin_folder / "ptxas").write_text("")
+    tools = dataclasses.replace(no_cuda_tools(), ptxas=bin_folder / "ptxas")
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert kernel_names.demangler(tools) == tool
+    assert kernel_names.demangler(no_cuda_tools()) is None
+
+
+@pytest.mark.parametrize(
+    ("names", "shown"),
+    [
+        (
+            ["void ns::a::k<int>(int*)", "void ns::b::k<int>(int*)", "void h<int>(int*)"],
+            ["a::k<int>", "b::k<int>", "h<int>"],
+        ),
+        (["x::a::k(int*)", "y::a::k(int*)"], ["x::a::k", "y::a::k"]),
+        (["k(int*)", "a::k(int*)"], ["k", "a::k"]),
+        (["k(int*)", "k(float*)"], ["k", "k"]),
+    ],
+)
+def test_short_names_that_would_read_the_same_keep_the_namespaces_that_tell_them_apart(
+    names, shown
+):
+    found = kernel_names.distinct_short_names(names)
+    assert [found[name] for name in names] == shown

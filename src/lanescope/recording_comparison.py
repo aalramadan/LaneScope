@@ -1,16 +1,19 @@
 import pathlib
 
-from lanescope import kernel_names, summary
+from lanescope import kernel_names, summary, summary_text
 
 # The counts of each unit that a row of a comparison gives for each side.
 COUNTS = ("achieved", "ideal", "excessive")
+# Times of fewer rounds than this on a side claim no speedup, since their spread says
+# nothing of the noise.
+MIN_ROUNDS = 3
 
 
 def read_side(path: pathlib.Path, processes: bool = False) -> dict:
     """Return the summary of one side of a comparison, a recording folder or a trace file.
 
     Every trace of the side adds up as one run, which takes its kernel times from the
-    folder, or from beside the trace file.
+    folder, or from beside a trace file that is alone in its folder.
     """
     if not path.exists():
         raise ValueError(f"no such file or folder: {path}")
@@ -18,7 +21,10 @@ def read_side(path: pathlib.Path, processes: bool = False) -> dict:
     if not paths:
         raise ValueError(f"found no trace files in {path}")
     facts = summary.read_many(paths, processes=processes)
-    return summary.summarize_files(paths, facts, run=path)
+    data = summary.summarize_files(paths, facts, run=path)
+    if not data["traces"]:
+        raise ValueError(summary_text.no_readable_trace(data))
+    return data
 
 
 def times_folder(path: pathlib.Path) -> pathlib.Path:
@@ -34,8 +40,10 @@ def compare_summaries(before: dict, after: dict) -> dict:
     template that both sides hold, and the others join the kernels of one side alone. A
     template whose instances differ on each side, such as after a change of a template
     argument, adds up all of them. A template with several shared instances also compares
-    each of them. A total row adds up every kernel of each side.
+    each of them. A total row adds up every kernel of each side. Times of fewer than
+    MIN_ROUNDS rounds on a side give each row enough_rounds false.
     """
+    enough = _enough_rounds(before, after)
     first = {entry["template"]: entry for entry in before["kernels"]}
     second = {entry["template"]: entry for entry in after["kernels"]}
     rows = []
@@ -49,16 +57,19 @@ def compare_summaries(before: dict, after: dict) -> dict:
         shared = names & {instance["kernel"] for instance in other["instances"]}
         if not shared or len(shared) == len(names) == len(other["instances"]):
             matched = "all" if shared else "none"
-            row = _kernel_row(entry, other)
+            row = _kernel_row(entry, other, enough)
         else:
             matched = "some"
-            row = _kernel_row(_shared_part(entry, shared), _shared_part(other, shared))
+            row = _kernel_row(_shared_part(entry, shared), _shared_part(other, shared), enough)
             only_before += _unshared_instances(entry, shared)
             only_after += _unshared_instances(other, shared)
         rows.append(
             {"template": template}
             | row
-            | {"matched_instances": matched, "instances": _instances(entry, other, shared)}
+            | {
+                "matched_instances": matched,
+                "instances": _instances(entry, other, shared, enough),
+            }
         )
     rows.sort(key=_row_order)
     return {
@@ -66,18 +77,28 @@ def compare_summaries(before: dict, after: dict) -> dict:
         "kernels": rows,
         "only_before": only_before,
         "only_after": only_after,
-        "total": _total_row(before, after),
+        "total": _total_row(before, after, enough),
+        "unreadable": {"before": before["unreadable"], "after": after["unreadable"]},
         "unreadable_times": before["unreadable_times"] + after["unreadable_times"],
+        "partial_times": {
+            "before": before.get("partial_times", []),
+            "after": after.get("partial_times", []),
+        },
     }
 
 
-def _instances(before: dict, after: dict, shared: set[str]) -> list[dict]:
+def _enough_rounds(before: dict, after: dict) -> bool:
+    """Return whether every side with kernel times has at least MIN_ROUNDS rounds."""
+    return all(timed["rounds"] >= MIN_ROUNDS for data in (before, after) for timed in data["times"])
+
+
+def _instances(before: dict, after: dict, shared: set[str], enough: bool) -> list[dict]:
     """Return the rows of the instances of a template that both sides share, when several."""
     if len(shared) < 2:
         return []
     second = {instance["kernel"]: instance for instance in after["instances"]}
     return [
-        {"kernel": instance["kernel"]} | _kernel_row(instance, second[instance["kernel"]])
+        {"kernel": instance["kernel"]} | _kernel_row(instance, second[instance["kernel"]], enough)
         for instance in before["instances"]
         if instance["kernel"] in shared
     ]
@@ -110,7 +131,7 @@ def _unshared_instances(entry: dict, shared: set[str]) -> list[dict]:
     ]
 
 
-def _kernel_row(before: dict, after: dict) -> dict:
+def _kernel_row(before: dict, after: dict, enough: bool) -> dict:
     """Return the row of one template or one instance, named as both sides name it."""
     first, second = _side_summary(before), _side_summary(after)
     same = before["full_name"] == after["full_name"]
@@ -120,7 +141,7 @@ def _kernel_row(before: dict, after: dict) -> dict:
         "full_name": before["full_name"] if same else template,
         "before": first,
         "after": second,
-        "time": _time_change(first, second),
+        "time": _time_change(first, second, enough),
     }
 
 
@@ -145,23 +166,24 @@ def _unmatched(entry: dict, template: str | None = None) -> dict:
     } | _side_summary(entry)
 
 
-def _time_change(before: dict, after: dict) -> dict:
-    """Return the speedup of a row, and whether the difference lies within the spread.
+def _time_change(before: dict, after: dict, enough: bool) -> dict:
+    """Return the speedup of a row, whether it lies within the spread, and whether rounds suffice.
 
     A difference counts as a change only when the ranges of the rounds lie apart by at
     least the larger spread of the two sides, its slowest round minus its fastest.
     """
     if before["time_ns"] is None or after["time_ns"] is None:
-        return {"speedup": None, "within_spread": None}
+        return {"speedup": None, "within_spread": None, "enough_rounds": None}
     (low, high), (other_low, other_high) = before["time_range_ns"], after["time_range_ns"]
     gap = max(other_low - high, low - other_high)
     return {
         "speedup": before["time_ns"] / after["time_ns"] if after["time_ns"] else None,
         "within_spread": gap <= 0 or gap < max(high - low, other_high - other_low),
+        "enough_rounds": enough,
     }
 
 
-def _total_row(before: dict, after: dict) -> dict:
+def _total_row(before: dict, after: dict, enough: bool) -> dict:
     sides = {}
     for name, data in (("before", before), ("after", after)):
         timed = data["times"][0] if data["times"] else None
@@ -172,7 +194,7 @@ def _total_row(before: dict, after: dict) -> dict:
             "time_ns": timed["total_ns"] if timed else None,
             "time_range_ns": [min(rounds), max(rounds)] if rounds else None,
         }
-    return sides | {"time": _time_change(sides["before"], sides["after"])}
+    return sides | {"time": _time_change(sides["before"], sides["after"], enough)}
 
 
 def _timed_rounds(data: dict) -> int | None:

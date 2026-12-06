@@ -50,7 +50,7 @@ def test_a_fix_shows_its_counts_before_and_after_and_its_speedup():
     assert row["before"]["wavefronts"] == {"achieved": 4224, "ideal": 256, "excessive": 3968}
     assert row["after"]["wavefronts"] == {"achieved": 256, "ideal": 256, "excessive": 0}
     assert (row["before"]["time_ns"], row["before"]["time_range_ns"]) == (1_650, [1_600, 1_700])
-    assert row["time"] == {"speedup": 1_650 / 410, "within_spread": False}
+    assert row["time"] == {"speedup": 1_650 / 410, "within_spread": False, "enough_rounds": True}
     assert data["timed"] == {"before": 3, "after": 3}
 
 
@@ -84,8 +84,12 @@ def test_a_side_without_times_gives_no_speedup():
     before = side("a", [demos.transpose_trace()], timing(transpose=[500]))
     after = side("b", [padded_transpose()])
     data = recording_comparison.compare_summaries(before, after)
-    assert data["kernels"][0]["time"] == {"speedup": None, "within_spread": None}
-    assert data["total"]["time"] == {"speedup": None, "within_spread": None}
+    assert data["kernels"][0]["time"] == {
+        "speedup": None,
+        "within_spread": None,
+        "enough_rounds": None,
+    }
+    assert data["total"]["time"] == {"speedup": None, "within_spread": None, "enough_rounds": None}
     assert data["timed"] == {"before": 1, "after": None}
 
 
@@ -183,3 +187,39 @@ def test_a_side_names_a_path_without_traces(tmp_path, make, reason):
     make(tmp_path / "side")
     with pytest.raises(ValueError, match=reason):
         recording_comparison.read_side(tmp_path / "side")
+
+
+def test_a_side_whose_files_hold_no_readable_trace_names_them(tmp_path):
+    (tmp_path / "trace-0.npz").write_bytes(b"not a trace")
+    with pytest.raises(
+        ValueError, match=f"found no readable trace: {tmp_path / 'trace-0.npz'} is no"
+    ):
+        recording_comparison.read_side(tmp_path)
+
+
+def test_a_side_of_one_trace_file_among_others_takes_no_times_of_their_folder(tmp_path):
+    for name in ("before.npz", "after.npz"):
+        demos.transpose_trace().save(tmp_path / name)
+    (tmp_path / "kernel-times.json").write_text(json.dumps(timing(transpose=[70])))
+    data = recording_comparison.read_side(tmp_path / "before.npz")
+    assert data["kernels"][0]["time_ns"] is None
+    assert data["partial_times"] == [{"run": str(tmp_path / "before.npz"), "folder": str(tmp_path)}]
+
+
+def test_times_of_fewer_than_three_rounds_on_a_side_claim_no_speedup():
+    before = side("a", [demos.transpose_trace()], timing(transpose=[1_000, 1_010]))
+    after = side("b", [padded_transpose()], timing(transpose=[400, 410, 405]))
+    data = recording_comparison.compare_summaries(before, after)
+    (row,) = data["kernels"]
+    assert row["time"]["enough_rounds"] is False
+    assert data["total"]["time"]["enough_rounds"] is False
+    enough = side("a", [demos.transpose_trace()], timing(transpose=[1_000, 1_010, 1_005]))
+    (row,) = recording_comparison.compare_summaries(enough, after)["kernels"]
+    assert row["time"] == {"speedup": 1_005 / 405, "within_spread": False, "enough_rounds": True}
+
+
+def test_a_comparison_counts_the_files_without_a_trace_of_each_side():
+    before = side("a", [demos.transpose_trace()])
+    before["unreadable"] = 2
+    data = recording_comparison.compare_summaries(before, side("b", [padded_transpose()]))
+    assert data["unreadable"] == {"before": 2, "after": 0}

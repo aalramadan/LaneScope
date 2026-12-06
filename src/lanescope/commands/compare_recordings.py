@@ -4,16 +4,29 @@ import pathlib
 import sys
 
 from lanescope import kernel_times, recording_comparison
-from lanescope.commands import argument_types
-from lanescope.summary_text import UNITS, duration, duration_range, unreadable_times_note
-from lanescope.text_view import printable
+from lanescope.commands import argument_types, trace_views
+from lanescope.summary_text import (
+    UNITS,
+    Code,
+    Column,
+    Part,
+    Sentence,
+    Table,
+    View,
+    duration,
+    duration_range,
+    notes,
+    quoted,
+    render_markdown,
+    render_text,
+)
 
-COUNTS_HEADER = "{:>9}  {:>14}  {:>14}  {:>13}  {:>13}  kernel"
-TIMES_HEADER = "{:>11}  {:>17}  {:>11}  {:>17}  {:>13}  kernel"
-ALONE_HEADER = "{:>11}  {:>9}  {:>13}  {:>11}  kernel"
 WITHIN_SPREAD = "within spread"
+TOO_FEW_ROUNDS = "too few rounds"
+# The rounds that the next step proposes for a timing of too few rounds, as lanescope time takes.
+ROUNDS = 5
 # How a row names the instances it adds up, by its matched_instances.
-INSTANCE_MARKS = {"all": "", "some": " (shared instances)", "none": " (instances differ)"}
+INSTANCE_MARKS = {"all": "", "some": "(shared instances)", "none": "(instances differ)"}
 INSTANCE_NOTES = {
     "some": "shared instances: the row adds up only the instances of the template that both "
     "sides hold. The others are listed under the kernels of one side alone.",
@@ -43,7 +56,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     comparing.add_argument(
         "--limit", type=argument_types.positive_count, default=10, help="most kernels to list"
     )
-    comparing.add_argument("--json", action="store_true", help="print JSON for tools and agents")
+    trace_views.add_output_options(comparing)
     comparing.set_defaults(run=_compare)
 
 
@@ -51,13 +64,16 @@ def _compare(args: argparse.Namespace) -> int:
     before = recording_comparison.read_side(args.before, processes=True)
     after = recording_comparison.read_side(args.after, processes=True)
     data = recording_comparison.compare_summaries(before, after)
+    unit = "sectors" if args.global_memory else "wavefronts"
     if args.json:
         print(json.dumps({"before": str(args.before), "after": str(args.after)} | data, indent=2))
+    elif args.markdown:
+        print(render_markdown(comparison_view(data, args.before, args.after, unit, args.limit)))
     else:
-        unit = "sectors" if args.global_memory else "wavefronts"
         print(render_comparison(data, args.before, args.after, unit, args.limit))
-    for unread in data["unreadable_times"]:
-        print(f"lanescope: {unreadable_times_note(unread)}", file=sys.stderr)
+    for side, summary in (("before", before), ("after", after)):
+        for note in notes(summary):
+            print(f"lanescope: {side}: {note}", file=sys.stderr)
     return 0
 
 
@@ -69,20 +85,33 @@ def render_comparison(
     limit: int = 10,
 ) -> str:
     """Return a comparison as text: the totals, the counts and the times of each kernel."""
+    return render_text(comparison_view(data, before, after, unit, limit))
+
+
+def comparison_view(
+    data: dict,
+    before: pathlib.Path,
+    after: pathlib.Path,
+    unit: str = "wavefronts",
+    limit: int = 10,
+) -> View:
+    """Return what the text and the Markdown of a comparison show."""
     memory, noun, cause = UNITS[unit]
     timed = data["timed"]
-    out = [
-        f"before: {printable(before)}{_rounds_suffix(timed['before'])}",
-        f"after: {printable(after)}{_rounds_suffix(timed['after'])}",
-    ]
     total = data["total"]
     first, second = total["before"][unit], total["after"][unit]
-    out.append(
-        f"{memory}: {first['achieved']:,} {noun} before and {second['achieved']:,} after. "
-        f"{cause} add {first['excessive']:,} before and {second['excessive']:,} after."
+    view = View(
+        [
+            ("before: ", Code(str(before)), _rounds_suffix(timed["before"])),
+            ("after: ", Code(str(after)), _rounds_suffix(timed["after"])),
+            (
+                f"{memory}: {first['achieved']:,} {noun} before and {second['achieved']:,} after. "
+                f"{cause} add {first['excessive']:,} before and {second['excessive']:,} after.",
+            ),
+        ]
     )
     if total["time"]["speedup"] is not None:
-        out.append(f"Kernel time: {_time_change_words(total)}")
+        view.opening.append((f"Kernel time: {_time_change_words(total)}",))
     counted = [
         row
         for row in data["kernels"]
@@ -92,60 +121,111 @@ def render_comparison(
         counted,
         key=lambda row: (-row["before"][unit]["excessive"], -row["after"][unit]["excessive"]),
     )
-    out += ["", f"Extra {noun} by kernel"]
-    out.append(
-        COUNTS_HEADER.format(
-            "launches", f"{noun} before", f"{noun} after", "extra before", "extra after"
-        )
-    )
-    for row in rows[:limit]:
-        out.append(_counts_row(row, unit, _row_name(row)))
-        out += [_counts_row(found, unit, f"  {found['name']}") for found in row["instances"]]
-    out += _hidden_kernels_line(len(rows) - limit)
-    out.append(_counts_row(total, unit, "all kernels"))
-    out += _instance_notes(rows[:limit])
+    view.tables.append(_counts_table(rows, total, unit, limit))
     if timed["before"] and timed["after"]:
-        out += _times_table(data, limit)
-    out += _one_sided_kernels(data, unit, noun)
+        view.tables.append(_times_table(data, limit, before, after))
+    alone = _one_sided_table(data, unit)
+    if alone is not None:
+        view.tables.append(alone)
+    partial = data.get("partial_times", {})
     untimed = [
         (side, recording_comparison.times_folder(path))
         for side, path in (("before", before), ("after", after))
-        if not timed[side]
+        if not timed[side] and not partial.get(side)
     ]
     if untimed:
-        out += ["", *_timing_steps(untimed, before, after)]
-    return "\n".join(out)
+        view.closing += _timing_steps(untimed, before, after)
+    return view
+
+
+def _counts_table(rows: list[dict], total: dict, unit: str, limit: int) -> Table:
+    noun = UNITS[unit][1]
+    table = Table(
+        f"Extra {noun} by kernel",
+        f"The {noun} of each kernel before and after the change, by extra {noun} before.",
+        [
+            Column("launches", 9),
+            Column(f"{noun} before", 14),
+            Column(f"{noun} after", 14),
+            Column("extra before", 13),
+            Column("extra after", 13),
+            Column("kernel"),
+        ],
+    )
+    for row in rows[:limit]:
+        table.rows.append(_counts_row(row, unit, _row_name(row)))
+        table.rows += [
+            _counts_row(found, unit, Code(found["name"], nested=True)) for found in row["instances"]
+        ]
+    table.under += _hidden_kernels(len(rows) - limit)
+    table.total = _counts_row(total, unit, "all kernels")
+    found = {row["matched_instances"] for row in rows[:limit]}
+    table.footnotes += [(INSTANCE_NOTES[match],) for match in ("some", "none") if match in found]
+    table.footnotes += _launches_note([*rows[:limit], total])
+    return table
+
+
+def _launches_note(rows: list[dict]) -> list[Sentence]:
+    """Return the line that explains a launch count of the form before/after, when one shows."""
+    differing = next(
+        (row for row in rows if row["before"]["launches"] != row["after"]["launches"]), None
+    )
+    if differing is None:
+        return []
+    first, second = differing["before"]["launches"], differing["after"]["launches"]
+    return [
+        (
+            f"launches {first:,}/{second:,}: {first:,} launches before the change and {second:,} "
+            "after it. One number stands for the same count on the two sides.",
+        )
+    ]
 
 
 def _timing_steps(
     untimed: list[tuple[str, pathlib.Path]], before: pathlib.Path, after: pathlib.Path
-) -> list[str]:
+) -> list[Sentence]:
     """Return the next step that gives each untimed side its kernel times.
 
     lanescope time runs the stored command of a folder, which a folder without run.json
-    lacks, and times both sides in turns only when each of them has one.
+    lacks, and times the two sides in turns whenever each of them has one, since times of
+    separate calls do not compare.
     """
     folders = [recording_comparison.times_folder(path) for path in (before, after)]
-    if len(untimed) == 2 and all(_has_command(folder) for folder in folders):
-        shown = " ".join(printable(folder) for folder in folders)
+    if all(_has_command(folder) for folder in folders):
+        shown = " ".join(quoted(folder) for folder in folders)
         return [
-            f"Next step: lanescope time {shown} times the kernels of both sides in turns, "
-            "and lanescope compare then gives their times."
+            (
+                "Next step: ",
+                Code(f"lanescope time {shown}"),
+                " times the kernels of the two sides in turns, and ",
+                Code("lanescope compare"),
+                " then gives their times.",
+            )
         ]
-    steps = []
+    steps: list[Sentence] = []
     for side, folder in untimed:
-        shown = printable(folder)
+        shown = quoted(folder)
         if _has_command(folder):
             steps.append(
-                f"Next step for the {side} side: lanescope time {shown} times its kernels with "
-                "the command of its recording, and lanescope compare then gives their times."
+                (
+                    f"Next step for the {side} side: ",
+                    Code(f"lanescope time {shown}"),
+                    " times its kernels with the command of its recording, and ",
+                    Code("lanescope compare"),
+                    " then gives their times.",
+                )
             )
         else:
             steps.append(
-                f"Next step for the {side} side: {shown} holds no {kernel_times.RUN_FILE} with "
-                f"the command of its recording. lanescope time {shown} -- ./my_app times the "
-                "kernels of the program given after --, and a new recording with lanescope "
-                f"record --out {shown} keeps its command for lanescope time."
+                (
+                    f"Next step for the {side} side: ",
+                    Code(str(folder)),
+                    f" holds no {kernel_times.RUN_FILE} with the command of its recording. ",
+                    Code(f"lanescope time {shown} -- ./my_app"),
+                    " times the kernels of the program given after --, and a new recording with ",
+                    Code(f"lanescope record --out {shown}"),
+                    " keeps its command for lanescope time.",
+                )
             )
     return steps
 
@@ -154,86 +234,126 @@ def _has_command(folder: pathlib.Path) -> bool:
     return (folder / kernel_times.RUN_FILE).is_file()
 
 
-def _row_name(row: dict) -> str:
-    return row["name"] + INSTANCE_MARKS[row["matched_instances"]]
+def _row_name(row: dict) -> Code:
+    return Code(row["name"], INSTANCE_MARKS[row["matched_instances"]])
 
 
-def _instance_notes(rows: list[dict]) -> list[str]:
-    """Return the sentences that explain the marks of rows over some or differing instances."""
-    found = {row["matched_instances"] for row in rows}
-    notes = [INSTANCE_NOTES[match] for match in ("some", "none") if match in found]
-    return ["", *notes] if notes else []
-
-
-def _times_table(data: dict, limit: int) -> list[str]:
+def _times_table(data: dict, limit: int, before: pathlib.Path, after: pathlib.Path) -> Table:
     rows = sorted(data["kernels"], key=lambda row: -(row["before"]["time_ns"] or 0))
-    out = ["", "Kernel time by kernel"]
-    out.append(
-        TIMES_HEADER.format(
-            "time before", "range over rounds", "time after", "range over rounds", "speedup"
-        )
+    table = Table(
+        "Kernel time by kernel",
+        "The kernel time of each kernel before and after the change, longest first.",
+        [
+            Column("time before", 11),
+            Column("range over rounds", 17),
+            Column("time after", 11),
+            Column("range over rounds", 17),
+            Column("speedup", 14),
+            Column("kernel"),
+        ],
     )
     for row in rows[:limit]:
-        out.append(_times_row(row, _row_name(row)))
-        out += [_times_row(found, f"  {found['name']}") for found in row["instances"]]
-    out += _hidden_kernels_line(len(rows) - limit)
-    out.append(_times_row(data["total"], "all kernels"))
-    if any(row["time"]["within_spread"] for row in [*rows[:limit], data["total"]]):
-        out += [
-            "",
-            f"{WITHIN_SPREAD}: the rounds of the two sides lie apart by less than the larger "
-            "of their spreads, the slowest round of a side minus its fastest. The difference "
-            "can then come from the noise of the rounds, and it counts as neither a speedup "
-            "nor a slowdown.",
+        table.rows.append(_times_row(row, _row_name(row)))
+        table.rows += [
+            _times_row(found, Code(found["name"], nested=True)) for found in row["instances"]
         ]
-    return out
+    table.under += _hidden_kernels(len(rows) - limit)
+    table.total = _times_row(data["total"], "all kernels")
+    changes = [row["time"] for row in [*rows[:limit], data["total"]]]
+    if any(change["within_spread"] and change["enough_rounds"] for change in changes):
+        table.footnotes.append(
+            (
+                f"{WITHIN_SPREAD}: the rounds of the two sides lie apart by less than the larger "
+                "of their spreads, the slowest round of a side minus its fastest. The difference "
+                "can then come from the noise of the rounds, and it counts as neither a speedup "
+                "nor a slowdown.",
+            )
+        )
+    if any(change["enough_rounds"] is False for change in changes):
+        folders = " ".join(
+            quoted(recording_comparison.times_folder(path)) for path in (before, after)
+        )
+        table.footnotes.append(
+            (
+                f"{TOO_FEW_ROUNDS}: a side has kernel times of fewer than "
+                f"{recording_comparison.MIN_ROUNDS} rounds, whose spread says nothing of the "
+                "noise. ",
+                Code(f"lanescope time --rounds {ROUNDS} {folders}"),
+                " times the two sides again.",
+            )
+        )
+    return table
 
 
-def _one_sided_kernels(data: dict, unit: str, noun: str) -> list[str]:
+def _one_sided_table(data: dict, unit: str) -> Table | None:
     alone = [("before only", entry) for entry in data["only_before"]]
     alone += [("after only", entry) for entry in data["only_after"]]
     if not alone:
-        return []
-    out = [
-        "",
+        return None
+    noun = UNITS[unit][1]
+    table = Table(
         "Kernels of one side alone",
-        ALONE_HEADER.format("side", "launches", f"extra {noun}", "time"),
-    ]
+        "The kernels that only one side launched.",
+        [
+            Column("side", 11),
+            Column("launches", 9),
+            Column(f"extra {noun}", 13),
+            Column("time", 11),
+            Column("kernel"),
+        ],
+    )
     for side, entry in alone:
         spent = "-" if entry["time_ns"] is None else duration(entry["time_ns"])
-        out.append(
-            f"{side:>11}  {entry['launches']:>9,}  {entry[unit]['excessive']:>13,}  {spent:>11}  "
-            f"{printable(entry['name'])}"
+        table.rows.append(
+            [
+                side,
+                f"{entry['launches']:,}",
+                f"{entry[unit]['excessive']:,}",
+                spent,
+                Code(entry["name"]),
+            ]
         )
-    return out
+    return table
 
 
-def _counts_row(row: dict, unit: str, name: str) -> str:
+def _counts_row(row: dict, unit: str, name: Part) -> list[Part]:
     first, second = row["before"], row["after"]
     launches = (
         f"{first['launches']:,}"
         if first["launches"] == second["launches"]
         else f"{first['launches']:,}/{second['launches']:,}"
     )
-    return (
-        f"{launches:>9}  {first[unit]['achieved']:>14,}  {second[unit]['achieved']:>14,}  "
-        f"{first[unit]['excessive']:>13,}  {second[unit]['excessive']:>13,}  {printable(name)}"
-    )
+    return [
+        launches,
+        f"{first[unit]['achieved']:,}",
+        f"{second[unit]['achieved']:,}",
+        f"{first[unit]['excessive']:,}",
+        f"{second[unit]['excessive']:,}",
+        name,
+    ]
 
 
-def _times_row(row: dict, name: str) -> str:
+def _times_row(row: dict, name: Part) -> list[Part]:
     first, second = row["before"], row["after"]
-    return (
-        f"{_time_text(first):>11}  {_range_text(first):>17}  "
-        f"{_time_text(second):>11}  {_range_text(second):>17}  "
-        f"{_speedup(row['time']):>13}  {printable(name)}"
-    )
+    return [
+        _time_text(first),
+        _range_text(first),
+        _time_text(second),
+        _range_text(second),
+        _speedup(row["time"]),
+        name,
+    ]
 
 
 def _time_change_words(row: dict) -> str:
     """Return the change of the time of a row in words."""
     first, second = row["before"]["time_ns"], row["after"]["time_ns"]
     times = f"{duration(first)} before and {duration(second)} after"
+    if not row["time"]["enough_rounds"]:
+        return (
+            f"{times}. Times of fewer than {recording_comparison.MIN_ROUNDS} rounds claim no "
+            "speedup."
+        )
     if row["time"]["within_spread"]:
         return f"{times}. The difference lies within the spread of the rounds."
     return f"{times}, a speedup of {row['time']['speedup']:.2f}x."
@@ -242,6 +362,8 @@ def _time_change_words(row: dict) -> str:
 def _speedup(change: dict) -> str:
     if change["speedup"] is None:
         return "-"
+    if not change["enough_rounds"]:
+        return TOO_FEW_ROUNDS
     return WITHIN_SPREAD if change["within_spread"] else f"{change['speedup']:.2f}x"
 
 
@@ -262,5 +384,5 @@ def _rounds_suffix(rounds: int | None) -> str:
     return f", kernel times of {rounds} round{'' if rounds == 1 else 's'}"
 
 
-def _hidden_kernels_line(count: int) -> list[str]:
-    return [f"{'':>9}  and {count:,} more kernel{'' if count == 1 else 's'}"] if count > 0 else []
+def _hidden_kernels(count: int) -> list[Sentence]:
+    return [(f"and {count:,} more kernel{'' if count == 1 else 's'}",)] if count > 0 else []

@@ -1,6 +1,7 @@
 import concurrent.futures
 import dataclasses
 import json
+import re
 
 import numpy as np
 import pytest
@@ -662,3 +663,204 @@ def test_a_broken_times_file_leaves_out_the_times_of_its_run_and_keeps_its_count
     (note,) = summary_text.notes(data)
     assert note.startswith(f"{broken} holds no kernel times (")
     assert note.endswith(f"The counts of {tmp_path / 'broken'} stay, without its kernel times.")
+
+
+def test_trace_files_come_in_launch_order_with_numbers_compared_as_numbers(tmp_path):
+    for index in range(12):
+        (tmp_path / "run" / f"part{index}").mkdir(parents=True)
+        (tmp_path / "run" / f"trace-{index}.npz").write_bytes(b"")
+    found = summary.trace_files(tmp_path / "run", 4)
+    assert [path.name for path in found] == [f"trace-{index}.npz" for index in range(4)]
+    (tmp_path / "run" / "part10" / "trace-0.npz").write_bytes(b"")
+    (tmp_path / "run" / "part2" / "trace-0.npz").write_bytes(b"")
+    nested = [path.parent.name for path in summary.trace_files(tmp_path / "run", 20)[12:]]
+    assert nested == ["part2", "part10"]
+
+
+def test_the_text_of_global_memory_ranks_the_kernels_by_extra_sectors():
+    items = [
+        ("r/trace-0.npz", "r", facts(demos.transpose_trace())),
+        ("r/trace-1.npz", "r", facts(demos.column_sums_trace())),
+    ]
+    lines = summary_text.render_summary_text(summary.summarize(items), "sectors", 1).splitlines()
+    table = lines[lines.index("Kernels by extra sectors") + 2 :]
+    assert table[0].split()[0] == "1,792"
+    assert table[0].split()[-1] == "column_sums"
+    assert table[1].split() == ["and", "1", "more", "kernel"]
+
+
+def test_the_text_counts_the_lines_beyond_the_kept_ones_as_more_lines(monkeypatch):
+    monkeypatch.setattr(summary, "MAX_LINES", 2)
+    items = [
+        (f"r/trace-{index}.npz", "r", instance(demos.transpose_trace(), f"k{index}"))
+        for index in range(5)
+    ]
+    data = summary.summarize(items)
+    assert data["line_counts"] == {"wavefronts": 5, "sectors": 0}
+    text = summary_text.render_summary_text(data, limit=1)
+    assert "and 4 more kernels" in text
+    assert "and 4 more lines" in text
+
+
+def test_two_templates_of_one_short_name_show_the_namespaces_that_tell_them_apart():
+    items = [
+        ("r/trace-0.npz", "r", instance(demos.transpose_trace(), "void ns::a::k<int>(int*)")),
+        ("r/trace-1.npz", "r", instance(demos.transpose_trace(1), "void ns::b::k<int>(int*)")),
+        ("r/trace-2.npz", "r", instance(demos.histogram_trace(), "void ns::c::h<int>(int*)")),
+    ]
+    data = summary.summarize(items)
+    assert [kernel["name"] for kernel in data["kernels"]] == ["a::k<int>", "b::k<int>", "h<int>"]
+    assert {line["name"] for line in shared_lines(data)} >= {"a::k<int>", "b::k<int>"}
+
+
+def test_the_text_says_how_many_kernels_the_table_leaves_out_and_which_option_shows_them():
+    items = [
+        ("r/trace-0.npz", "r", facts(demos.transpose_trace())),
+        ("r/trace-1.npz", "r", facts(demos.column_sums_trace())),
+        ("r/trace-2.npz", "r", instance(demos.column_sums_trace(), "other_sums")),
+    ]
+    data = summary.summarize(items)
+    text = summary_text.render_summary_text(data)
+    assert (
+        "The table leaves out 2 kernels without shared memory accesses. "
+        "lanescope summary --global ranks their global memory accesses."
+    ) in text
+    shown = summary_text.render_summary_text(data, "sectors")
+    assert "leaves out" not in shown
+
+
+def test_the_worst_line_quotes_paths_that_hold_spaces():
+    items = [("my run/trace-0.npz", "my run", facts(demos.transpose_trace()))]
+    text = summary_text.render_summary_text(summary.summarize(items))
+    assert text.endswith(
+        "Worst line: lanescope suggest 'my run/trace-0.npz' --pc 0x120 ranks its fixes, and "
+        "lanescope gui 'my run' opens it in the browser."
+    )
+
+
+def test_the_notes_name_the_first_files_without_a_trace_with_their_reasons(tmp_path):
+    good = tmp_path / "trace-0.npz"
+    demos.transpose_trace().save(good)
+    broken = [tmp_path / f"trace-{index}.npz" for index in range(1, 6)]
+    for path in broken:
+        path.write_bytes(b"not a trace")
+    paths = [good, *broken]
+    data = summary.summarize_files(paths, [summary.read_facts(path) for path in paths])
+    assert [entry["file"] for entry in data["unreadable_files"]] == list(map(str, broken[:3]))
+    assert data["unreadable_files"][0]["reason"].startswith(f"{broken[0]} is no ")
+    (note,) = summary_text.notes(data)
+    assert note.startswith(f"skipped 5 files without a trace: {broken[0]} is no ")
+    assert note.endswith("and 2 more.")
+
+
+def test_a_trace_file_alone_takes_no_times_of_the_run_whose_part_it_holds(tmp_path):
+    for index in range(3):
+        demos.transpose_trace().save(tmp_path / f"trace-{index}.npz")
+    (tmp_path / "kernel-times.json").write_text(json.dumps(timing(transpose=[9])))
+    one = [tmp_path / "trace-1.npz"]
+    data = summary.summarize_files(one, [summary.read_facts(path) for path in one])
+    assert data["times"] == []
+    assert data["kernels"][0]["time_ns"] is None
+    assert data["partial_times"] == [{"run": str(tmp_path), "folder": str(tmp_path)}]
+    (note,) = summary_text.notes(data)
+    assert note == (
+        f"The kernel times of {tmp_path} cover its whole run, and this summary holds only part "
+        f"of it. lanescope summary {tmp_path} gives the counts and the times of the whole run."
+    )
+    every = summary.trace_files(tmp_path, 10)
+    whole = summary.summarize_files(every, [summary.read_facts(path) for path in every])
+    assert (whole["kernels"][0]["time_ns"], whole["partial_times"]) == (9, [])
+
+
+def test_two_trace_files_of_one_folder_take_no_times_from_it(tmp_path):
+    for name in ("before.npz", "after.npz"):
+        demos.transpose_trace().save(tmp_path / name)
+    (tmp_path / "kernel-times.json").write_text(json.dumps(timing(transpose=[9])))
+    paths = [tmp_path / "before.npz"]
+    data = summary.summarize_files(paths, [summary.read_facts(path) for path in paths])
+    assert data["times"] == []
+    assert data["partial_times"] == [{"run": str(tmp_path / "before.npz"), "folder": str(tmp_path)}]
+
+
+def test_a_summary_without_times_names_lanescope_time_as_the_next_step(tmp_path):
+    (tmp_path / "run").mkdir()
+    demos.transpose_trace().save(tmp_path / "run" / "trace-0.npz")
+    paths = [tmp_path / "run" / "trace-0.npz"]
+    data = summary.summarize_files(paths, [summary.read_facts(path) for path in paths])
+    folder = tmp_path / "run"
+    assert data["untimed"] == [{"run": str(folder), "folder": str(folder), "stored_command": False}]
+    for order in summary_text.ORDERS:
+        text = summary_text.render_summary_text(data, order=order)
+        assert "Kernels by extra passes" in text
+        assert text.endswith(
+            f"Kernel times: lanescope time {folder} -- ./my_app times each kernel of the program "
+            "without the recorder, and lanescope summary then gives the time of each."
+        )
+    (folder / "run.json").write_text(json.dumps({"format": 1, "command": ["./a"], "cwd": "/"}))
+    data = summary.summarize_files(paths, [summary.read_facts(path) for path in paths])
+    assert summary_text.render_summary_text(data).endswith(
+        f"Kernel times: lanescope time {folder} times each kernel with the command of its "
+        "recording, without the recorder, and lanescope summary then gives the time of each."
+    )
+
+
+def test_the_worst_place_of_a_summary_is_its_worst_line_of_shared_memory_then_global():
+    items = [
+        ("r/trace-0.npz", "r", facts(demos.column_sums_trace())),
+        ("r/trace-1.npz", "r", facts(demos.transpose_trace())),
+    ]
+    assert summary.worst_place(summary.summarize(items)) == ("r/trace-1.npz", "0x120")
+    only_global = [("c/trace-0.npz", "c", facts(demos.column_sums_trace()))]
+    assert summary.worst_place(summary.summarize(only_global)) == ("c/trace-0.npz", "0xc0")
+    assert summary.worst_place(summary.summarize([])) is None
+
+
+NUMBER = re.compile(r"\d[\d,.]*\d|\d")
+UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+
+
+def table_widths(markdown):
+    """Return the cell counts of the rows of each table of a Markdown text, one list per table."""
+    tables, current = [], []
+    for line in [*markdown.splitlines(), ""]:
+        if line.startswith("|"):
+            current.append(len(UNESCAPED_PIPE.findall(line)))
+        elif current:
+            tables.append(current)
+            current = []
+    return tables
+
+
+def timed_summary():
+    items = [
+        ("my run/trace-0.npz", "my run", facts(demos.transpose_trace())),
+        ("my run/trace-1.npz", "my run", facts(demos.histogram_trace())),
+        ("my run/trace-2.npz", "my run", instance(demos.transpose_trace(1), "a|b`c")),
+        ("my run/trace-3.npz", "my run", instance(demos.column_sums_trace(), "`edge`")),
+    ]
+    times = {"my run": timing(transpose=[1_500_000], histogram=[2_500_000], other=[10])}
+    return summary.summarize(items, times=times)
+
+
+@pytest.mark.parametrize(("unit", "order"), [("wavefronts", "extra"), ("sectors", "time")])
+def test_the_markdown_of_a_summary_gives_every_number_of_its_text(unit, order):
+    data = timed_summary()
+    text = summary_text.render_summary_text(data, unit, 2, order)
+    markdown = summary_text.render_summary_markdown(data, unit, 2, order)
+    assert set(NUMBER.findall(text)) <= set(NUMBER.findall(markdown))
+    assert "---:" in markdown
+
+
+def test_the_markdown_of_a_summary_keeps_its_tables_whole_for_names_with_pipes_and_backticks():
+    markdown = summary_text.render_summary_markdown(timed_summary(), limit=10)
+    tables = table_widths(markdown)
+    assert len(tables) == 2
+    for widths in tables:
+        assert len(set(widths)) == 1
+    assert "``a\\|b`c``" in markdown
+    global_memory = summary_text.render_summary_markdown(timed_summary(), "sectors")
+    assert all(len(set(widths)) == 1 for widths in table_widths(global_memory))
+    assert "`` `edge` ``" in global_memory
+    assert "`lanescope suggest 'my run/trace-0.npz' --pc 0x120`" in markdown
+    assert "| extra passes | of kernel | launches | time | of run | kernel |" in markdown
+    assert "| ---: | ---: | ---: | ---: | ---: | --- |" in markdown

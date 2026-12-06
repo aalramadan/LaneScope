@@ -9,9 +9,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -42,8 +45,10 @@ struct KernelTimes {
 // Never destroyed, since the flush thread can still run while the process exits.
 std::mutex& times_lock = *new std::mutex;
 std::map<std::string, KernelTimes>& kernels = *new std::map<std::string, KernelTimes>;
-// The modules that the process loaded with a function of each name.
-std::map<std::string, u64, std::less<>>& modules_of_name = *new std::map<std::string, u64, std::less<>>;
+// The distinct modules, by a hash of their cubins, that hold a function of each name. A module
+// that a new context or a reset loads again keeps its bytes and counts once.
+std::map<std::string, std::set<size_t>, std::less<>>& modules_of_name =
+    *new std::map<std::string, std::set<size_t>, std::less<>>;
 u64 skipped = 0;
 u64 dropped = 0;
 pid_t owner_pid = 0;
@@ -103,7 +108,7 @@ void WriteTimesLocked(bool exited) {
                 ", \"nanoseconds\": " + std::to_string(times.nanoseconds) +
                 ", \"shortest\": " + std::to_string(times.shortest) +
                 ", \"longest\": " + std::to_string(times.longest) +
-                ", \"modules\": " + std::to_string(modules == modules_of_name.end() ? 1 : modules->second) +
+                ", \"modules\": " + std::to_string(modules == modules_of_name.end() ? 1 : modules->second.size()) +
                 ", \"launch_resources\": [" + resources + "]}";
         first = false;
     }
@@ -164,14 +169,15 @@ void CUPTIAPI CountModules(void*, CUpti_CallbackDomain domain, CUpti_CallbackId 
     if (domain != CUPTI_CB_DOMAIN_RESOURCE || id != CUPTI_CBID_RESOURCE_MODULE_LOADED) return;
     const auto* resource = static_cast<const CUpti_ResourceData*>(data);
     const auto* module = static_cast<const CUpti_ModuleResourceData*>(resource->resourceDescriptor);
+    if (module->pCubin == nullptr) return;
+    const size_t cubin = std::hash<std::string_view>{}(std::string_view(module->pCubin, module->cubinSize));
     std::lock_guard<std::mutex> guard(times_lock);
-    lanescope::ForEachFunctionName(module->pCubin, module->cubinSize, [](std::string_view name) {
+    lanescope::ForEachFunctionName(module->pCubin, module->cubinSize, [cubin](std::string_view name) {
         auto found = modules_of_name.find(name);
         if (found == modules_of_name.end()) {
-            modules_of_name.emplace(std::string(name), 1);
-        } else {
-            ++found->second;
+            found = modules_of_name.emplace(std::string(name), std::set<size_t>{}).first;
         }
+        found->second.insert(cubin);
     });
 }
 

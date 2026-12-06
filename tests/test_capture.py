@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import pathlib
 import shutil
 import struct
 import subprocess
@@ -291,6 +292,77 @@ def write_process(out_dir, pid, started, launches, **counts):
     return folder
 
 
+def write_many_small_launches(folder):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    count = capture.PROCESS_LAUNCHES * 2 + 1
+    for index in range(count):
+        write_launch(folder, index, [row(0x10 * (index % 7 + 1), lanes)] * (index % 5 + 1))
+    return count
+
+
+def test_import_saves_every_trace_in_this_process_once_an_import_worker_dies(tmp_path, monkeypatch):
+    count = write_many_small_launches(tmp_path)
+    monkeypatch.setattr(capture, "IMPORT_WORKER", (sys.executable, "-c", "import os; os._exit(9)"))
+    with pytest.warns(UserWarning, match="status 9") as caught:
+        paths = capture.import_recording(tmp_path)
+    assert len(caught) == 1
+    assert [path.name for path in paths] == [f"trace-{index}.npz" for index in range(count)]
+
+
+# A script that imports a recording at module level, without a __main__ guard.
+UNGUARDED_IMPORT = """
+import pathlib
+import sys
+
+from lanescope.recorder import capture
+
+print("body", flush=True)
+print(len(capture.import_recording(pathlib.Path(sys.argv[1]))), flush=True)
+"""
+
+
+def test_import_in_processes_runs_the_body_of_an_unguarded_calling_script_once(tmp_path):
+    folder = tmp_path / "recording"
+    folder.mkdir()
+    count = write_many_small_launches(folder)
+    script = tmp_path / "unguarded.py"
+    script.write_text(UNGUARDED_IMPORT)
+    done = subprocess.run(
+        [sys.executable, str(script), str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=os.environ | {"PYTHONPATH": str(pathlib.Path(capture.__file__).parents[2])},
+        check=False,
+    )
+    assert (done.returncode, done.stdout.split()) == (0, ["body", str(count)])
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("records", "many"), ("grid", None), ("module", "x"), ("block", [32, 1])]
+)
+def test_import_warns_about_a_launch_field_of_the_wrong_type_and_keeps_the_others(
+    tmp_path, key, value
+):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    for index in range(3):
+        write_launch(tmp_path, index, [row(0x10, lanes)], **({key: value} if index == 1 else {}))
+    with pytest.warns(UserWarning, match=f"launch-1.json holds {key}"):
+        paths = capture.import_recording(tmp_path)
+    assert [path.name for path in paths] == ["trace-0.npz", "trace-2.npz"]
+
+
+def test_a_process_folder_without_a_manifest_follows_the_others_with_a_warning(tmp_path):
+    write_process(tmp_path, 900, started=20, launches=["late"])
+    lost = write_process(tmp_path, 100, started=10, launches=["lost"])
+    (lost / "process.json").unlink()
+    with pytest.warns(UserWarning, match="process-100 of .* holds no process.json"):
+        paths = capture.import_recording(tmp_path)
+    assert [Trace.load(path).metadata["kernel"] for path in paths] == ["late", "lost"]
+    manifest = json.loads((tmp_path / "recording.json").read_text())
+    assert manifest["processes"] == [{"pid": 900, "ended": True}]
+
+
 def test_import_of_many_small_launches_in_processes_keeps_their_order_rows_and_warnings(tmp_path):
     lanes = [4 * lane for lane in range(WARP_SIZE)]
     count = capture.PROCESS_LAUNCHES * 2 + 1
@@ -412,7 +484,7 @@ def test_the_trace_keeps_the_facts_of_its_launch_under_their_names(tmp_path):
         "cluster": [2, 1, 1],
         "static_shared_bytes": 16384,
         "max_dynamic_shared_bytes": 32768,
-        "registers": 18,
+        "compiled_registers": 18,
         "exited": 256,
         "threads": 256,
         "device": {"shared_bytes_per_sm": 102400, "sm_count": 36},
@@ -1152,7 +1224,7 @@ def test_recorder_gives_the_shared_memory_and_device_limits_of_each_launch(tmp_p
     assert dynamic["max_dynamic_shared_bytes"] == block
     for metadata in (static, dynamic):
         assert metadata["device"] == limits
-        assert metadata["registers"] > 0
+        assert metadata["compiled_registers"] > 0
         # A launch without clusters gives no cluster sizes.
         assert metadata["cluster"] == [0, 0, 0]
         assert metadata["exited"] == metadata["threads"] == 64
@@ -1214,6 +1286,179 @@ os._exit(0)
 def test_recorder_saves_the_launches_that_an_event_synchronization_finished(tmp_path):
     traces, _ = record_script(tmp_path, EVENT_SYNCHRONIZED_LAUNCHES)
     assert record_counts(traces) == [count_records(4)] * 3
+
+
+def record_within(tmp_path, text, seconds, **settings):
+    """Run a launch script under a new recorder within a time limit.
+
+    Returns the traces, their folder, and the finished script, whose output the test reads.
+    """
+    driver = Driver()
+    arch = driver.arch()
+    driver.close()
+    build = build_recorder(tmp_path / "build", arch, TOOLS)
+    script = tmp_path / "launch.py"
+    script.write_text(text)
+    out_dir = tmp_path / "record"
+    out_dir.mkdir()
+    settings.setdefault("ctas", (0, 1 << 30))
+    env = capture.environment(build, out_dir, **settings)
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=seconds,
+        check=False,
+    )
+    paths = capture.import_recording(out_dir, TOOLS.disassemblers)
+    return [Trace.load(path) for path in paths], out_dir, done
+
+
+def gpu_major():
+    driver = Driver()
+    try:
+        return int(driver.arch().removeprefix("sm_")) // 10
+    finally:
+        driver.close()
+
+
+needs_grid_cancel = pytest.mark.skipif(
+    TOOLS.cuda_include is None or not _has_gpu() or gpu_major() < 10,
+    reason="a GPU of sm_100 or newer, whose blocks can cancel the rest of the grid, is needed",
+)
+# Each block of steal_blocks takes the blocks that have not started yet, and those never run,
+# which leaves the exit count of the launch below its thread count. Each of the 4 warps of a
+# block makes one global store for each block it takes.
+STEAL_PRELUDE = r"""
+import ctypes
+import pathlib
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver, _pointers
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = '''
+#include <cuda/work_stealing>
+extern "C" __global__ void steal_blocks(float* out) {
+    cuda::device::for_each_canceled_block<1>([&](dim3 block) {
+        out[block.x * blockDim.x + threadIdx.x] = threadIdx.x;
+    });
+}
+'''
+BLOCKS = 4096
+tools = find_toolchain()
+driver = Driver()
+options = [
+    f"--gpu-architecture={driver.arch()}",
+    f"--include-path={pathlib.Path(tools.cuda_include) / 'cccl'}",
+    "-std=c++17",
+]
+program = nvrtc.compile_cuda(SOURCE, "steal.cu", options, tools.nvrtc)
+kernel = driver.function(driver.load(program.cubin), "steal_blocks")
+out = driver.alloc(4 * 128 * BLOCKS)
+"""
+STOLEN_STORES = 4 * 4096
+
+
+def global_stores(traces):
+    return [int((trace.space == Space.GLOBAL).sum()) for trace in traces]
+
+
+@needs_grid_cancel
+def test_recorder_saves_a_grid_cancelling_launch_that_nothing_synchronized_at_exit(tmp_path):
+    text = (
+        STEAL_PRELUDE
+        + r"""
+values = [ctypes.c_uint64(out)]
+driver._call_driver_function(
+    "cuLaunchKernel", kernel, BLOCKS, 1, 1, 128, 1, 1, 0, None, _pointers(values), None
+)
+"""
+    )
+    traces, _, done = record_within(tmp_path, text, 120)
+    assert done.returncode == 0, done.stderr
+    assert global_stores(traces) == [STOLEN_STORES]
+
+
+@needs_grid_cancel
+def test_recorder_saves_every_grid_cancelling_launch_that_an_event_synchronization_waited_for(
+    tmp_path,
+):
+    text = (
+        STEAL_PRELUDE
+        + r"""
+for _ in range(20):
+    driver.time_launches(kernel, (BLOCKS, 1, 1), (128, 1, 1), [ctypes.c_uint64(out)], 1)
+"""
+    )
+    traces, out_dir, done = record_within(tmp_path, text, 300)
+    assert done.returncode == 0, done.stderr
+    assert global_stores(traces) == [STOLEN_STORES] * 20
+    assert any(trace.metadata["exited"] < trace.metadata["threads"] for trace in traces)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["memory_limit"], manifest["unfinished"]) == (0, [])
+
+
+# A second thread records launches while the main thread forks children that end through exit(),
+# which runs the exit handlers in each child. A child still alive after 5 s gets its stack read
+# by gdb, which the child allows, and the program prints how many hung inside the recorder.
+FORK_WHILE_RECORDING = (
+    COUNT_PRELUDE
+    + r"""
+import time
+
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+running = True
+
+
+def keep_launching():
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    while running:
+        launch(driver, kernel, out, 200)
+        driver._call_driver_function("cuCtxSynchronize")
+
+
+worker = threading.Thread(target=keep_launching)
+worker.start()
+time.sleep(0.5)
+hung = in_recorder = 0
+for _ in range(10):
+    child = os.fork()
+    if child == 0:
+        ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1).value, 0, 0, 0)
+        sys.exit(0)
+    deadline = time.time() + 5
+    while time.time() < deadline and os.waitpid(child, os.WNOHANG) == (0, 0):
+        time.sleep(0.01)
+    if time.time() >= deadline:
+        hung += 1
+        stack = subprocess.run(
+            ["gdb", "-q", "-batch", "-p", str(child), "-ex", "bt"],
+            capture_output=True, text=True, timeout=120, check=False,
+        ).stdout
+        in_recorder += "liblanescope_recorder" in stack
+        os.kill(child, 9)
+        os.waitpid(child, 0)
+running = False
+worker.join()
+print("hung", hung, "in_recorder", in_recorder)
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.skipif(shutil.which("gdb") is None, reason="gdb reads the stack of a hung child")
+def test_a_forked_child_that_exits_while_another_thread_records_never_waits_in_the_recorder(
+    tmp_path,
+):
+    traces, _, done = record_within(tmp_path, FORK_WHILE_RECORDING, 600)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split()[-2:] == ["in_recorder", "0"], done.stdout
+    assert traces
+    assert set(record_counts(traces)) == {count_records(200)}
 
 
 CPP_KERNEL_LAUNCH = (

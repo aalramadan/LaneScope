@@ -1,13 +1,14 @@
 import concurrent.futures
 import dataclasses
-import functools
 import json
-import multiprocessing
 import os
 import pathlib
+import pickle
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
 
@@ -40,6 +41,10 @@ IMPORT_THREADS = 8
 # small launch. Large launches spend their time in NumPy and zlib, which threads share well.
 PROCESS_LAUNCHES = 64
 PROCESS_BYTES = 1 << 23
+# A worker is a new interpreter that imports this package alone. A pool of multiprocessing
+# would import the main script of the caller in each worker, which runs a script without a
+# __main__ guard again.
+IMPORT_WORKER = (sys.executable, "-m", "lanescope.recorder.import_worker")
 # The source lines, the origins of inlined instructions, and the counted opcodes of each
 # kernel of a module.
 ModuleLines = tuple[
@@ -47,6 +52,8 @@ ModuleLines = tuple[
     dict[str, line_info.FunctionLines],
     dict[str, dict[int, str]],
 ]
+# The path of a saved trace, the module whose lines it took, and a warning about its launch.
+SavedTrace = tuple[pathlib.Path | None, pathlib.Path | None, str]
 # The files that a recording and its import write, which the next recording replaces.
 RECORDING_FILE = re.compile(
     r"launch-\d+\.(json|bin)|module-\d+\.cubin|trace-\d+\.npz|recording\.json"
@@ -62,7 +69,7 @@ MANIFEST_COUNTS = (
 )  # fmt: skip
 # The facts of a launch that its trace keeps under the same names.
 LAUNCH_FACTS = (
-    "pid", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes", "registers",
+    "pid", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes", "compiled_registers",
     "exited", "threads", "device",
 )  # fmt: skip
 # The header and the counters of a launch in pinned memory, before its records.
@@ -179,15 +186,19 @@ def _numbered_launches(folder: pathlib.Path) -> list[pathlib.Path]:
 
 
 def process_folders(out_dir: pathlib.Path) -> list[pathlib.Path]:
-    """Return the folders of the processes of a recording, in the order in which they started."""
+    """Return the folders of the processes of a recording, in the order in which they started.
+
+    A folder whose process left no manifest has no start time, and it follows the others.
+    """
     if not out_dir.is_dir():
         return []
-    found = [
-        (_process_manifest(path).get("started", 0), int(match.group(1)), path)
-        for path in out_dir.iterdir()
-        if (match := PROCESS_FOLDER.fullmatch(path.name)) and path.is_dir()
-    ]
-    return [path for *_, path in sorted(found, key=lambda item: item[:2])]
+    found = []
+    for path in out_dir.iterdir():
+        if (match := PROCESS_FOLDER.fullmatch(path.name)) and path.is_dir():
+            started = _process_manifest(path).get("started")
+            known = isinstance(started, int) and not isinstance(started, bool)
+            found.append((not known, started if known else 0, int(match.group(1)), path))
+    return [path for *_, path in sorted(found, key=lambda item: item[:3])]
 
 
 def _process_manifest(folder: pathlib.Path) -> dict:
@@ -204,7 +215,19 @@ def recording_manifest(out_dir: pathlib.Path) -> dict | None:
     The manifest sums the fates of the launches of every process. A recording without
     process folders, from version 1.2 or older, has none and gives None.
     """
-    processes = [_process_manifest(folder) for folder in process_folders(out_dir)]
+    folders = process_folders(out_dir)
+    processes = [_process_manifest(folder) for folder in folders]
+    missing = [
+        folder.name for folder, manifest in zip(folders, processes, strict=True) if not manifest
+    ]
+    if missing:
+        warnings.warn(
+            f"{', '.join(missing)} of {out_dir} {'holds' if len(missing) == 1 else 'hold'} no "
+            f"{PROCESS_MANIFEST}, since the process ended before the recorder wrote one. The "
+            "counts of recording.json leave such a process out, and the traces of its launches "
+            "follow those of the other processes.",
+            stacklevel=2,
+        )
     processes = [manifest for manifest in processes if manifest]
     if not processes:
         return None
@@ -250,7 +273,43 @@ def _launch_info(info_path: pathlib.Path) -> dict:
         raise ValueError(f"{info_path} has launch format {info.get('format')!r}, expected 1")
     if info.get("record_bytes") != RECORD_DTYPE.itemsize:
         raise ValueError(f"{info_path} has {info.get('record_bytes')}-byte records, expected 280")
+    for key, valid in LAUNCH_FIELDS.items():
+        if key in info and not valid(info[key]):
+            raise ValueError(
+                f"{info_path} holds {key} {info[key]!r}, which is no {key} of a launch"
+            )
     return info
+
+
+def _count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _sizes(value: object) -> bool:
+    return isinstance(value, list) and len(value) == 3 and all(_count(size) for size in value)
+
+
+# The fields of a launch description that the import reads, with a check of each.
+LAUNCH_FIELDS = {
+    "kernel": lambda value: isinstance(value, str),
+    "arch": lambda value: isinstance(value, str),
+    "launch": _count,
+    "module": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "function_pc": _count,
+    "function_size": _count,
+    "grid": _sizes,
+    "block": _sizes,
+    "cluster": _sizes,
+    "records": _count,
+    "dropped": _count,
+    "pid": _count,
+    "static_shared_bytes": _count,
+    "max_dynamic_shared_bytes": _count,
+    "compiled_registers": _count,
+    "exited": _count,
+    "threads": _count,
+    "device": lambda value: isinstance(value, dict) and all(_count(v) for v in value.values()),
+}
 
 
 def _launch_records(info_path: pathlib.Path) -> np.ndarray:
@@ -319,30 +378,83 @@ def import_recording(
             warnings.warn(f"{error}. The import leaves this launch out.", stacklevel=2)
     modules = _module_listings(launches, disassemblers)
     paths = [path for path, _, _ in launches]
-    save = functools.partial(_save_trace, out_dir, modules=modules)
     workers = _import_worker_count(paths)
-    columns = zip(*launches, strict=True)
+    saved: list[SavedTrace | None] = [None] * len(launches)
     if (
         len(paths) > PROCESS_LAUNCHES
         and _largest_launch_bytes(paths) <= PROCESS_BYTES
         and workers > 1
     ):
-        context = multiprocessing.get_context("forkserver")
-        with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
-            # A few batches per worker spare each small launch a call of its own.
-            batch = max(1, len(paths) // (4 * workers))
-            saved = list(pool.map(save, *columns, chunksize=batch))
-    else:
-        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-            saved = list(pool.map(save, *columns))
-    for _, _, problem in saved:
+        failure = _save_in_workers(out_dir, launches, modules, workers, saved)
+        if failure:
+            warnings.warn(
+                f"{failure}. The import saved the traces of that worker in this process.",
+                stacklevel=2,
+            )
+    left = [index for index, result in enumerate(saved) if result is None]
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        redone = pool.map(lambda index: save_trace(out_dir, launches[index], modules), left)
+        for index, result in zip(left, redone, strict=True):
+            saved[index] = result
+    done = [result for result in saved if result is not None]
+    for _, _, problem in done:
         if problem:
             warnings.warn(problem, stacklevel=2)
     # A module that nvdisasm cannot read leaves the traces that would take its lines without them.
-    for module in dict.fromkeys(module for _, module, _ in saved if module is not None):
+    for module in dict.fromkeys(module for _, module, _ in done if module is not None):
         if isinstance(failed := modules[module], ValueError):
             warnings.warn(f"{failed}. Its traces carry no source lines.", stacklevel=2)
-    return [path for path, _, _ in saved if path is not None]
+    return [path for path, _, _ in done if path is not None]
+
+
+def _save_in_workers(
+    out_dir: pathlib.Path,
+    launches: Sequence[tuple[pathlib.Path, int, dict]],
+    modules: dict[pathlib.Path, ModuleLines | ValueError],
+    workers: int,
+    saved: list[SavedTrace | None],
+) -> str:
+    """Save the traces of the launches in worker processes, filling `saved` with each result.
+
+    Returns a description of the first worker that failed, whose launches stay None.
+    """
+    package = str(pathlib.Path(__file__).resolve().parents[2])
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [package, environment.get("PYTHONPATH", "")])
+    )
+    failure = ""
+    with tempfile.TemporaryDirectory(prefix="lanescope-import-") as folder:
+        batches = [list(range(len(launches)))[worker::workers] for worker in range(workers)]
+        running = []
+        for number, batch in enumerate(batches):
+            given = pathlib.Path(folder, f"batch-{number}.pickle")
+            taken = pathlib.Path(folder, f"saved-{number}.pickle")
+            with given.open("wb") as file:
+                pickle.dump((out_dir, [launches[index] for index in batch], modules), file)
+            worker = subprocess.Popen(
+                [*IMPORT_WORKER, str(given), str(taken)],
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            running.append((worker, batch, taken))
+        for worker, batch, taken in running:
+            _, errors = worker.communicate()
+            try:
+                if worker.returncode != 0:
+                    raise ValueError(errors.strip().splitlines()[-1:] or ["no message"])
+                with taken.open("rb") as file:
+                    results = pickle.load(file)
+            except (OSError, ValueError, EOFError, pickle.UnpicklingError) as error:
+                failure = failure or (
+                    f"An import worker ended with status {worker.returncode} ({error})"
+                )
+                continue
+            for index, result in zip(batch, results, strict=True):
+                saved[index] = result
+    return failure
 
 
 def _trace_numbers(
@@ -405,15 +517,14 @@ def _module_listings(
         return dict(zip(kernels, pool.map(listing, kernels), strict=True))
 
 
-def _save_trace(
+def save_trace(
     out_dir: pathlib.Path,
-    info_path: pathlib.Path,
-    number: int,
-    info: dict,
+    launch: tuple[pathlib.Path, int, dict],
     modules: dict[pathlib.Path, ModuleLines | ValueError],
-) -> tuple[pathlib.Path | None, pathlib.Path | None, str]:
+) -> SavedTrace:
     """Save the trace of one launch and return its path, the module whose lines it takes, and
     a warning about the launch file, or no path for a launch file that it cannot read."""
+    info_path, number, info = launch
     try:
         records = _launch_records(info_path)
     except (OSError, ValueError) as error:
@@ -424,7 +535,14 @@ def _save_trace(
             f"{info_path.with_suffix('.bin')} holds {len(records)} of the {info['records']} "
             "records that its launch description names. Its trace has these alone."
         )
-    trace = to_trace(info, records)
+    try:
+        trace = to_trace(info, records)
+    except (TypeError, ValueError) as error:
+        return (
+            None,
+            None,
+            f"{info_path} gives no trace ({error}). The import leaves this launch out.",
+        )
     module = _module_path(info_path, info)
     listed = False
     if not (trace.metadata["pc_base"] and module in modules):

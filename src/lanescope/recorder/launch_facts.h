@@ -85,12 +85,14 @@ inline std::string DeviceLimitsJson(CUdevice device) {
 }
 
 // Return the JSON members of the shared memory and registers of a kernel, leaving out each
-// one that the driver does not know.
+// one that the driver does not know. The register count is the compiled one, which the GPU
+// may round up when it allocates registers for a launch, as Nsight Compute and the kernel
+// timer report them.
 inline std::string FunctionFactsJson(CUfunction function) {
     static const std::pair<const char*, int> kFacts[] = {
         {"static_shared_bytes", CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES},
         {"max_dynamic_shared_bytes", CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES},
-        {"registers", CU_FUNC_ATTRIBUTE_NUM_REGS},
+        {"compiled_registers", CU_FUNC_ATTRIBUTE_NUM_REGS},
     };
     std::string json;
     for (const auto& [name, attribute] : kFacts) {

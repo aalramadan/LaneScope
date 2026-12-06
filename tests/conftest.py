@@ -193,7 +193,7 @@ def on_rtx_5070(trace, static_shared_bytes, block=(32, 8, 1)):
         "block": list(block),
         "static_shared_bytes": static_shared_bytes,
         "max_dynamic_shared_bytes": 0,
-        "registers": 32,
+        "compiled_registers": 32,
         "device": RTX_5070_DEVICE,
     }
     return dataclasses.replace(trace, metadata=trace.metadata | launch)

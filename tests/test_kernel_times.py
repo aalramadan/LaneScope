@@ -594,3 +594,38 @@ def test_trace_launch_resources_are_empty_without_kernel_times_or_with_a_broken_
     assert kernel_times.trace_launch_resources(trace, {"kernel": "k"}) == []
     (tmp_path / "kernel-times.json").write_text("{")
     assert kernel_times.trace_launch_resources(trace, {"kernel": "k"}) == []
+
+
+# One module, loaded again in each of three contexts, as after a reset of the device.
+RELOADED_MODULE_PROGRAM = r'''
+import ctypes
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = """
+extern "C" __global__ void tile_sum(float* out) { out[threadIdx.x] = threadIdx.x; }
+"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+cubin = nvrtc.compile_cuda(SOURCE, "tile_sum.cu", options, find_toolchain().nvrtc).cubin
+driver.close()
+for _ in range(3):
+    driver = Driver()
+    kernel = driver.function(driver.load(cubin), "tile_sum")
+    driver.launch(kernel, (1, 1, 1), (32, 1, 1), [ctypes.c_uint64(driver.alloc(4 * 32))])
+    driver.close()
+'''
+
+
+@needs_gpu
+def test_the_timer_counts_a_module_that_each_new_context_loads_again_once(tmp_path):
+    script = tmp_path / "reloaded.py"
+    script.write_text(RELOADED_MODULE_PROGRAM)
+    folder = tmp_path / "run"
+    kernel_times.write_stored_command(folder, [sys.executable, str(script)])
+    timer = build_kernel_timer(tmp_path / "build", TOOLS)
+    (result,) = kernel_times.time_folders([folder], timer, 1)
+    (kernel,) = kernel_times.ranked(result)
+    assert (kernel.name, kernel.launches, kernel.modules) == ("tile_sum", 3, 1)

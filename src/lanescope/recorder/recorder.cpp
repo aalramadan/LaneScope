@@ -2,11 +2,13 @@
 #include "launch_facts.h"
 #include "record.h"
 
+#include <pthread.h>
 #include <sanitizer.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -14,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -185,11 +186,18 @@ struct PendingLaunch {
     std::string facts;
     CUcontext context = nullptr;
     CUdevice device = 0;
+    // The context and stream whose synchronization waits for the launch.
+    std::pair<CUcontext, Sanitizer_StreamHandle> queue{nullptr, nullptr};
+    // Set once the program has destroyed the stream, whose handle a later stream may take.
+    bool orphan = false;
+    // Set while one thread saves the launch, which keeps every other thread away from it.
+    bool claimed = false;
     // The stream of the launch, or null once the program has destroyed it.
     Sanitizer_StreamHandle stream = nullptr;
     CUstream driver_stream = nullptr;
     std::thread::id thread;
     Slot slot;
+    size_t pinned_limit = 0;
     u64 threads = 0;
 };
 
@@ -222,19 +230,80 @@ long long NowNanoseconds() {
 
 void FinishRecording();
 
+// Set while a thread runs recorder code. A CUDA or Sanitizer call of the recorder may raise a
+// callback on the same thread, such as the synchronization that cuStreamQuery reports, and the
+// recorder drops such a callback, since it concerns no work of the program.
+thread_local bool in_recorder = false;
+
+class RecorderScope {
+public:
+    RecorderScope() { in_recorder = true; }
+    ~RecorderScope() { in_recorder = false; }
+    RecorderScope(const RecorderScope&) = delete;
+    RecorderScope& operator=(const RecorderScope&) = delete;
+};
+
+// The buffer that one launch got, with the number of its launch file.
+struct Admission {
+    void* header = nullptr;
+    u64 index = 0;
+};
+
+// A slot that the lock holder gave up, which the recorder frees once it has released the lock.
+using FreedSlots = std::vector<std::pair<CUcontext, Slot>>;
+
+// The launches before an event record of one thread on one stream.
+struct EventMark {
+    std::pair<CUcontext, Sanitizer_StreamHandle> queue{nullptr, nullptr};
+    std::thread::id thread;
+    u64 next_launch = 0;
+};
+
+// The recorder keeps its state under mutex_ and makes no CUDA or Sanitizer call and writes no
+// launch file while it holds that lock. A thread takes what it has to do under the lock, marks
+// the launches it saves as claimed, which keeps every other thread away from them, does the
+// work without the lock, and takes the lock again to update the state.
 class Recorder {
 public:
     explicit Recorder(Settings settings) : settings_(std::move(settings)) {}
 
+    bool Active() const { return active_.load(std::memory_order_acquire); }
+
+    // A child forked while another thread held a lock would wait on it forever, and the fork
+    // therefore waits until no thread holds one. The module patches take patch_mutex_ only after the
+    // process has attached, and a child of an attached process records nothing.
+    void BeforeFork() {
+        attach_mutex_.lock();
+        mutex_.lock();
+    }
+
+    void AfterForkInParent() {
+        mutex_.unlock();
+        attach_mutex_.unlock();
+    }
+
+    // CUDA cannot run in the child of a process that has used it, and such a child records
+    // nothing. A child of a process that has not used CUDA yet records into a folder of its own.
+    void AfterForkInChild() {
+        mutex_.unlock();
+        attach_mutex_.unlock();
+        if (pid_.load(std::memory_order_acquire) != 0) {
+            active_.store(false, std::memory_order_release);
+        }
+    }
+
     void OnModuleLoaded(const Sanitizer_ResourceModuleData& data) {
-        std::lock_guard<std::mutex> lock(mutex_);
         if (!Attach()) {
             return;
         }
-        const int index = next_module_++;
-        modules_[data.module] = index;
-        // A later module may take the handle of an unloaded one.
-        patched_modules_.erase(data.module);
+        int index = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            index = next_module_++;
+            modules_[data.module] = index;
+            // A later module may take the handle of an unloaded one.
+            patched_modules_.erase(data.module);
+        }
         // Every patched instruction slows its kernel, even where nothing records, so a
         // module without a kernel to record keeps its own code.
         if (!settings_.kernel_filter.empty() &&
@@ -244,7 +313,16 @@ public:
         if (data.pCubin != nullptr && data.cubinSize > 0) {
             WriteFile(Path("module-" + std::to_string(index) + ".cubin"), data.pCubin, data.cubinSize);
         }
-        if (PatchModule(data)) {
+        bool patched = false;
+        {
+            // The Sanitizer patches modules one at a time. Only module loads and context ends
+            // take this lock, and a callback that the patch calls raise on this thread is
+            // dropped, which leaves no path back to it.
+            std::lock_guard<std::mutex> lock(patch_mutex_);
+            patched = PatchModule(data);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (patched) {
             patched_modules_.insert(data.module);
         } else {
             ++modules_without_patches_;
@@ -258,24 +336,33 @@ public:
 
     void OnLaunchBegin(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
                        bool graph_node) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        void* header = nullptr;
-        if (Attach()) {
-            header = graph_node ? AdmitGraphNode(data, queue_context, queue_stream, lock)
-                                : Admit(data, queue_context, queue_stream, lock);
-        }
-        // Every launch gets its own buffer or none, since a launch without one reads whatever
-        // pointer the patches of its kernel held before.
-        const SanitizerResult result = sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, header);
-        if (result == SANITIZER_SUCCESS || header == nullptr) {
+        if (!Attach()) {
             return;
         }
-        auto& queue = pending_[{queue_context, queue_stream}];
-        GiveBack(queue.back());
-        queue.pop_back();
-        if (graph_node) {
-            ++counts_.graph_not_recorded;
-        } else {
+        const size_t limit = PinnedLimit(data.device);
+        const Admission admission = graph_node ? AdmitGraphNode(data, queue_context, queue_stream, limit)
+                                               : Admit(data, queue_context, queue_stream, limit);
+        // Every launch gets its own buffer or none, since a launch without one reads whatever
+        // pointer the patches of its kernel held before.
+        const SanitizerResult result =
+            sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, admission.header);
+        if (result == SANITIZER_SUCCESS || admission.header == nullptr) {
+            return;
+        }
+        FreedSlots freed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = launches_.find(admission.index);
+            if (found != launches_.end() && !found->second.claimed) {
+                GiveBack(found->second, freed);
+                launches_.erase(found);
+            }
+            if (graph_node) {
+                ++counts_.graph_not_recorded;
+            }
+        }
+        FreeSlots(freed);
+        if (!graph_node) {
             Warn("passing the buffer to the patches failed: " + ResultText(result));
         }
     }
@@ -283,20 +370,39 @@ public:
     // The synchronization has waited for every launch that its thread queued before it,
     // whatever their exit counts say, since some kernels end CTAs that never run.
     void OnStreamSynchronized(CUcontext context, Sanitizer_StreamHandle stream) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        SaveSynchronized(context, &stream);
+        std::unique_lock<std::mutex> lock(mutex_);
+        SaveSynchronized(lock, context, &stream);
     }
 
     void OnContextSynchronized(CUcontext context) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        SaveSynchronized(context, nullptr);
+        std::unique_lock<std::mutex> lock(mutex_);
+        SaveSynchronized(lock, context, nullptr);
     }
 
-    // An event may stand anywhere in a queue, so its synchronization saves only the launches
-    // that have finished. Timing loops end with one, after which a program may exit.
-    void OnEventSynchronized(CUcontext context) {
+    void OnEventRecorded(CUevent event, CUcontext context, Sanitizer_StreamHandle stream) {
         std::lock_guard<std::mutex> lock(mutex_);
-        SaveFinished(context);
+        events_[event] = EventMark{{context, stream}, std::this_thread::get_id(), next_launch_};
+    }
+
+    // An event synchronization has waited for the launches that the thread that recorded the
+    // event queued before it on its stream, whatever their exit counts say. Other launches
+    // count once finished. Timing loops end with one, after which a program may exit.
+    void OnEventSynchronized(CUevent event, CUcontext context) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto found = events_.find(event);
+        const bool marked = found != events_.end();
+        const EventMark mark = marked ? found->second : EventMark{};
+        std::vector<u64> claimed = Claim([&](const PendingLaunch& launch) {
+            const bool before = marked && !launch.orphan && launch.queue == mark.queue &&
+                                launch.thread == mark.thread && launch.index < mark.next_launch;
+            return before || (launch.queue.first == context && Finished(launch));
+        });
+        SaveClaimed(lock, claimed, true);
+    }
+
+    void OnEventDestroyed(CUevent event) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        events_.erase(event);
     }
 
     // A blocking copy to the host waits for the work before it on its stream, which this
@@ -304,8 +410,11 @@ public:
     void OnBlockingCopy(CUcontext context, Sanitizer_StreamHandle stream) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto found = pending_.find({context, stream});
-            if (found == pending_.end() || found->second.empty()) {
+            const std::pair<CUcontext, Sanitizer_StreamHandle> queue{context, stream};
+            const bool waiting = std::any_of(launches_.begin(), launches_.end(), [&](const auto& entry) {
+                return !entry.second.orphan && entry.second.queue == queue;
+            });
+            if (!waiting) {
                 return;
             }
         }
@@ -315,97 +424,159 @@ public:
     }
 
     // A later stream may take the handle of a destroyed one, so the launches of a destroyed
-    // stream wait in a list of their own.
+    // stream stay apart from it.
     void OnStreamDestroyed(CUcontext context, Sanitizer_StreamHandle stream) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto found = pending_.find({context, stream});
-        if (found == pending_.end()) {
-            return;
+        const std::pair<CUcontext, Sanitizer_StreamHandle> queue{context, stream};
+        for (auto& [index, launch] : launches_) {
+            if (!launch.orphan && launch.queue == queue) {
+                launch.orphan = true;
+                // A thread that saves the launch still reads its counts on this stream.
+                if (!launch.claimed) {
+                    launch.stream = nullptr;
+                    launch.driver_stream = nullptr;
+                }
+            }
         }
-        auto& orphans = orphans_[context];
-        for (PendingLaunch& launch : found->second) {
-            launch.stream = nullptr;
-            launch.driver_stream = nullptr;
-            orphans.push_back(std::move(launch));
-        }
-        pending_.erase(found);
     }
 
     // A later context may take the address of a destroyed one, and it needs the patches again.
     // The launches that never finish go with their context, whose memory holds their buffers.
     void OnContextDestroyed(CUcontext context) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        WaitForLaunches(lock, [context](const PendingLaunch& launch) { return launch.context == context; },
-                        kLongestWait, true);
-        for (auto entry = pending_.begin(); entry != pending_.end();) {
-            if (entry->first.first == context) {
-                Abandon(entry->second, "context");
-                entry = pending_.erase(entry);
-            } else {
-                ++entry;
+        FreedSlots freed;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            const auto in_context = [context](const PendingLaunch& launch) {
+                return launch.context == context || launch.queue.first == context;
+            };
+            WaitForLaunches(lock, in_context, kLongestWait, true);
+            Abandon(in_context, "context");
+            auto found = free_slots_.find(context);
+            if (found != free_slots_.end()) {
+                for (const Slot& slot : found->second) {
+                    free_bytes_ -= slot.bytes;
+                    freed.emplace_back(context, slot);
+                }
+                free_slots_.erase(found);
+            }
+            for (auto event = events_.begin(); event != events_.end();) {
+                event = event->second.queue.first == context ? events_.erase(event) : std::next(event);
             }
         }
-        auto orphans = orphans_.find(context);
-        if (orphans != orphans_.end()) {
-            Abandon(orphans->second, "context");
-            orphans_.erase(orphans);
+        {
+            std::lock_guard<std::mutex> lock(patch_mutex_);
+            context_patches_.erase(context);
         }
-        context_patches_.erase(context);
-        auto found = free_slots_.find(context);
-        if (found != free_slots_.end()) {
-            for (const Slot& slot : found->second) {
-                free_bytes_ -= slot.bytes;
-                FreeSlot(context, slot);
-            }
-            free_slots_.erase(found);
-        }
+        FreeSlots(freed);
     }
 
     // Saves every launch that has finished, waits a while for the others while their threads
-    // still exit, and writes the manifest of the process.
+    // still exit, saves those whose streams have no work left, and writes the manifest of the
+    // process.
     void OnExit() {
+        if (!Active() || pid_.load(std::memory_order_acquire) != getpid()) {
+            return;
+        }
+        std::string patch_error;
+        {
+            std::lock_guard<std::mutex> lock(patch_mutex_);
+            patch_error = patch_error_;
+        }
         std::unique_lock<std::mutex> lock(mutex_);
-        if (pid_ != getpid()) {
+        if (ended_) {
             return;
         }
         WaitForLaunches(lock, [](const PendingLaunch&) { return true; }, kLongestWait, true);
-        for (auto& entry : pending_) {
-            SaveIdle(entry.second);
-            Abandon(entry.second, "exit");
+        std::vector<u64> idle = Claim([](const PendingLaunch& launch) { return launch.stream != nullptr; });
+        std::vector<PendingLaunch*> candidates = Launches(idle);
+        lock.unlock();
+        using QueryStream = CUresult (*)(CUstream);
+        static const auto query = reinterpret_cast<QueryStream>(lanescope::DriverSymbol("cuStreamQuery"));
+        std::vector<bool> saved(candidates.size(), false);
+        for (size_t at = 0; at < candidates.size(); ++at) {
+            PendingLaunch& launch = *candidates[at];
+            if (query != nullptr && query(launch.driver_stream) == CUDA_SUCCESS) {
+                ReadDeviceCounts(launch);
+                WriteLaunchFiles(launch);
+                saved[at] = true;
+            }
         }
-        pending_.clear();
-        for (auto& entry : orphans_) {
-            Abandon(entry.second, "exit");
+        lock.lock();
+        FreedSlots freed;
+        for (size_t at = 0; at < candidates.size(); ++at) {
+            PendingLaunch& launch = *candidates[at];
+            if (saved[at]) {
+                ++counts_.saved;
+                GiveBack(launch, freed);
+                launches_.erase(launch.index);
+            } else {
+                launch.claimed = false;
+            }
         }
-        orphans_.clear();
-        WriteManifest(true);
-        WarnByCause();
+        Abandon([](const PendingLaunch&) { return true; }, "exit");
+        ended_ = true;
+        const std::string manifest = ManifestJson(true);
+        ExitReport report = Report();
+        lock.unlock();
+        // The process ends, which frees the slots with their contexts.
+        report.patch_error = patch_error;
+        if (report.unpatched_device >= 0) {
+            report.unpatched_arch = lanescope::ArchName(report.unpatched_device);
+        }
+        WriteFile(Path("process.json"), manifest.data(), manifest.size());
+        WarnByCause(report);
     }
 
 private:
+    // The facts of the exit warnings, copied under the lock.
+    struct ExitReport {
+        LaunchCounts counts;
+        u64 unfinished_at_exit = 0;
+        u64 unfinished_at_context_end = 0;
+        std::string exit_example;
+        std::string context_example;
+        size_t pinned_limit = 0;
+        std::string allocation_error;
+        int modules_without_patches = 0;
+        CUdevice unpatched_device = -1;
+        std::string unpatched_arch;
+        std::string patch_error;
+    };
+
     // Takes the process folder at the first CUDA event of the process. A forked child of a
     // process that recorded cannot use CUDA, and it records nothing.
     bool Attach() {
         const pid_t pid = getpid();
-        if (pid_ == pid) {
+        const pid_t known = pid_.load(std::memory_order_acquire);
+        if (known == pid) {
             return true;
         }
-        if (pid_ != 0) {
+        if (known != 0 || !Active()) {
             return false;
         }
-        pid_ = pid;
+        std::lock_guard<std::mutex> attach(attach_mutex_);
+        if (pid_.load(std::memory_order_acquire) != 0) {
+            return pid_.load(std::memory_order_acquire) == pid;
+        }
         started_ = NowNanoseconds();
         folder_ = settings_.out_dir + "/process-" + std::to_string(pid);
         if (mkdir(folder_.c_str(), 0777) != 0 && errno != EEXIST) {
             Warn("cannot make the folder " + folder_);
         }
+        std::string manifest;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            manifest = ManifestJson(false, pid);
+        }
+        WriteFile(Path("process.json"), manifest.data(), manifest.size());
         // The driver registers its exit handlers before this one, which therefore runs first,
         // while the record buffers still exist.
         std::atexit(FinishRecording);
-        WriteManifest(false);
+        pid_.store(pid, std::memory_order_release);
         return true;
     }
 
+    // The caller holds patch_mutex_.
     bool PatchesLoaded(CUcontext context) {
         auto found = context_patches_.find(context);
         if (found != context_patches_.end()) {
@@ -419,7 +590,8 @@ private:
     }
 
     // Returns whether every launch of the module counts its exits, which a launch file needs.
-    // The patches of a kind of access that the GPU lacks may fail without harm.
+    // The patches of a kind of access that the GPU lacks may fail without harm. The caller
+    // holds patch_mutex_.
     bool PatchModule(const Sanitizer_ResourceModuleData& data) {
         if (!PatchesLoaded(data.context) ||
             !PatchSucceeded(sanitizerPatchInstructions(SANITIZER_INSTRUCTION_BLOCK_EXIT, data.module,
@@ -450,35 +622,43 @@ private:
 
     // The kernel nodes of one graph launch all take the buffer that the last of them gets, so
     // only a graph with one kernel node can be recorded. The others go without a buffer, which
-    // their last node sets for all.
-    void* AdmitGraphNode(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
-                         std::unique_lock<std::mutex>& lock) {
-        GraphLaunch& graph = graph_launches_[std::this_thread::get_id()];
-        if (++graph.kernel_nodes == 1) {
-            void* header = Admit(data, queue_context, queue_stream, lock);
-            if (header != nullptr) {
-                graph.first = {queue_context, queue_stream};
-                graph.first_index = next_launch_ - 1;
-                graph.first_admitted = true;
+    // their last node sets for all. The nodes of one graph launch come on one thread in turn.
+    Admission AdmitGraphNode(const Sanitizer_LaunchData& data, CUcontext queue_context,
+                             Sanitizer_StreamHandle queue_stream, size_t limit) {
+        const std::thread::id thread = std::this_thread::get_id();
+        {
+            FreedSlots freed;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (ended_) {
+                return {};
             }
-            return header;
-        }
-        if (graph.first_admitted) {
-            graph.first_admitted = false;
-            auto& queue = pending_[graph.first];
-            const u64 index = graph.first_index;
-            auto first = std::find_if(queue.begin(), queue.end(),
-                                      [index](const PendingLaunch& launch) { return launch.index == index; });
-            if (first != queue.end()) {
-                GiveBack(*first);
-                queue.erase(first);
-                ++counts_.graph_not_recorded;
+            GraphLaunch& graph = graph_launches_[thread];
+            if (++graph.kernel_nodes > 1) {
+                if (graph.first_admitted) {
+                    graph.first_admitted = false;
+                    auto first = launches_.find(graph.first_index);
+                    if (first != launches_.end() && !first->second.claimed) {
+                        GiveBack(first->second, freed);
+                        launches_.erase(first);
+                        ++counts_.graph_not_recorded;
+                    }
+                }
+                const std::string kernel = data.functionName ? data.functionName : "";
+                ++counts_.seen;
+                ++(FilterMatches(kernel) ? counts_.graph_not_recorded : counts_.filtered);
+                lock.unlock();
+                FreeSlots(freed);
+                return {};
             }
         }
-        const std::string kernel = data.functionName ? data.functionName : "";
-        ++counts_.seen;
-        ++(FilterMatches(kernel) ? counts_.graph_not_recorded : counts_.filtered);
-        return nullptr;
+        const Admission admission = Admit(data, queue_context, queue_stream, limit);
+        if (admission.header != nullptr) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            GraphLaunch& graph = graph_launches_[thread];
+            graph.first_admitted = true;
+            graph.first_index = admission.index;
+        }
+        return admission;
     }
 
     bool FilterMatches(const std::string& kernel) {
@@ -492,58 +672,94 @@ private:
         return found->second;
     }
 
-    // Queues a launch for the record and returns its device header, or returns null and counts
-    // why the launch goes without a buffer.
-    void* Admit(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
-                std::unique_lock<std::mutex>& lock) {
+    // Queues a launch for the record and returns its device header, or returns no header and
+    // counts why the launch goes without a buffer. The launch takes a kept slot and its room
+    // under the lock, pins a new slot and reads its facts without it, and joins the queue
+    // under the lock again.
+    Admission Admit(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
+                    size_t limit) {
         const std::string kernel = data.functionName ? data.functionName : "";
-        ++counts_.seen;
-        if (kernel_names_.size() < kListedKernels) {
-            kernel_names_.insert(kernel);
-        }
-        if (!FilterMatches(kernel)) {
-            ++counts_.filtered;
-            return nullptr;
-        }
-        if (patched_modules_.count(data.module) == 0) {
-            ++counts_.without_patches;
-            unpatched_arch_ = lanescope::ArchName(data.device);
-            return nullptr;
-        }
-        const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
-        if (settings_.cta_first >= ctas) {
-            ++counts_.outside_ctas;
-            return nullptr;
-        }
-        if (settings_.launch_limit > 0 && ++kernel_launches_[kernel] > settings_.launch_limit) {
-            ++counts_.beyond_limit;
-            return nullptr;
-        }
-        SaveFinished(data.context);
         const size_t bytes = settings_.SlotBytes();
-        if (!WaitForRoom(data.device, bytes, lock)) {
-            ++counts_.memory_limit;
-            return nullptr;
+        const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
+        Slot slot;
+        std::string device_facts;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (ended_) {
+                return {};
+            }
+            ++counts_.seen;
+            if (kernel_names_.size() < kListedKernels) {
+                kernel_names_.insert(kernel);
+            }
+            if (!FilterMatches(kernel)) {
+                ++counts_.filtered;
+                return {};
+            }
+            if (patched_modules_.count(data.module) == 0) {
+                ++counts_.without_patches;
+                unpatched_device_ = data.device;
+                return {};
+            }
+            if (settings_.cta_first >= ctas) {
+                ++counts_.outside_ctas;
+                return {};
+            }
+            if (settings_.launch_limit > 0 && ++kernel_launches_[kernel] > settings_.launch_limit) {
+                ++counts_.beyond_limit;
+                return {};
+            }
+            pinned_limit_ = limit;
+            SaveFinished(lock, data.context);
+            if (!WaitForRoom(lock, data.device, bytes, limit)) {
+                ++counts_.memory_limit;
+                return {};
+            }
+            auto& kept = free_slots_[data.context];
+            if (!kept.empty()) {
+                slot = kept.back();
+                kept.pop_back();
+                free_bytes_ -= slot.bytes;
+            } else if (!allocation_error_.empty()) {
+                // One failed allocation stops the others, since each would fail and warn as well.
+                ++counts_.allocation_failed;
+                return {};
+            }
+            pending_bytes_[data.device] += bytes;
+            auto facts = device_facts_.find(data.device);
+            if (facts != device_facts_.end()) {
+                device_facts = facts->second;
+            }
         }
-        const Slot slot = TakeSlot(data.context, bytes);
-        if (slot.host == nullptr) {
+        std::string error;
+        if (slot.host == nullptr && !PinSlot(data.context, bytes, &slot, &error)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_bytes_[data.device] -= bytes;
             ++counts_.allocation_failed;
-            return nullptr;
+            if (allocation_error_.empty()) {
+                allocation_error_ = error;
+            }
+            return {};
         }
         // The copy runs before the launch on its stream, and the pinned source never changes.
         if (!SanitizerSucceeded(sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
                                                                  data.hStream),
                                 "copying the buffer header")) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_bytes_[data.device] -= bytes;
             KeepSlot(data.context, slot);
-            return nullptr;
+            return {};
         }
         PendingLaunch launch;
-        launch.index = next_launch_++;
         launch.kernel = kernel;
-        launch.module_index = modules_.count(data.module) ? modules_[data.module] : -1;
         SanitizerSucceeded(sanitizerGetFunctionPcAndSize(data.module, data.functionName, &launch.function_pc,
                                                          &launch.function_size),
                            "finding the start PC of " + kernel);
+        const bool new_device = device_facts.empty();
+        if (new_device) {
+            device_facts = ", \"arch\": \"" + lanescope::ArchName(data.device) +
+                           "\", \"device\": " + lanescope::DeviceLimitsJson(data.device);
+        }
         launch.grid[0] = data.gridDim_x;
         launch.grid[1] = data.gridDim_y;
         launch.grid[2] = data.gridDim_z;
@@ -553,46 +769,59 @@ private:
         launch.cluster[0] = data.clusterDim_x;
         launch.cluster[1] = data.clusterDim_y;
         launch.cluster[2] = data.clusterDim_z;
-        launch.facts = ", \"cluster\": " + JsonTriple(launch.cluster) +
-                       lanescope::FunctionFactsJson(data.function) + DeviceFacts(data.device);
+        launch.facts = ", \"cluster\": " + JsonTriple(launch.cluster) + lanescope::FunctionFactsJson(data.function) +
+                       device_facts;
         launch.context = data.context;
         launch.device = data.device;
+        launch.queue = {queue_context, queue_stream};
         launch.stream = data.hStream;
         launch.driver_stream = data.stream;
         launch.thread = std::this_thread::get_id();
         launch.slot = slot;
+        launch.pinned_limit = limit;
         launch.threads = ctas * data.blockDim_x * data.blockDim_y * data.blockDim_z;
-        pending_bytes_[data.device] += bytes;
-        pending_[{queue_context, queue_stream}].push_back(std::move(launch));
-        return slot.device_header;
-    }
-
-    // Returns the JSON members of the architecture and the limits of a device.
-    const std::string& DeviceFacts(CUdevice device) {
-        auto found = device_facts_.find(device);
-        if (found == device_facts_.end()) {
-            const std::string facts = ", \"arch\": \"" + lanescope::ArchName(device) +
-                                      "\", \"device\": " + lanescope::DeviceLimitsJson(device);
-            found = device_facts_.emplace(device, facts).first;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (new_device) {
+            device_facts_.emplace(data.device, device_facts);
         }
-        return found->second;
+        if (ended_) {
+            pending_bytes_[data.device] -= bytes;
+            KeepSlot(data.context, slot);
+            return {};
+        }
+        auto module = modules_.find(data.module);
+        launch.module_index = module != modules_.end() ? module->second : -1;
+        launch.index = next_launch_++;
+        const u64 index = launch.index;
+        launches_.emplace(index, std::move(launch));
+        return {slot.device_header, index};
     }
 
-    static size_t PinnedLimit(CUdevice device) {
+    // Returns the pinned memory that unfinished and kept buffers may hold on a device. The
+    // driver gives the memory of the device without the lock.
+    size_t PinnedLimit(CUdevice device) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = pinned_limits_.find(device);
+            if (found != pinned_limits_.end()) {
+                return found->second;
+            }
+        }
         size_t limit = kPinnedBytes;
         for (const size_t memory : {lanescope::DeviceMemory(device), lanescope::HostMemory()}) {
             if (memory > 0) {
                 limit = std::min(limit, memory / 4);
             }
         }
+        std::lock_guard<std::mutex> lock(mutex_);
+        pinned_limits_.emplace(device, limit);
         return limit;
     }
 
     // Unfinished launches hold their buffers. Past the pinned limit, a new launch waits a while
     // for older ones to finish, since a program that queues launches far ahead of the GPU
-    // would otherwise go unrecorded.
-    bool WaitForRoom(CUdevice device, size_t bytes, std::unique_lock<std::mutex>& lock) {
-        const size_t limit = PinnedLimit(device);
+    // would otherwise go unrecorded. Returns with the lock held.
+    bool WaitForRoom(std::unique_lock<std::mutex>& lock, CUdevice device, size_t bytes, size_t limit) {
         const auto full = [&] {
             const size_t pending = pending_bytes_[device];
             return pending > 0 && pending + bytes > limit;
@@ -616,31 +845,68 @@ private:
 
     u64 ExitedOn(CUdevice device) const {
         u64 exited = 0;
-        ForEachPending([&](const PendingLaunch& launch) {
+        for (const auto& [index, launch] : launches_) {
             if (launch.device == device) {
                 exited += ExitedThreads(launch);
             }
-        });
+        }
         return exited;
     }
 
-    template <typename Visit>
-    void ForEachPending(Visit visit) const {
-        for (const auto& entry : pending_) {
-            for (const PendingLaunch& launch : entry.second) {
-                visit(launch);
+    // Marks the launches that `select` picks among those that no thread saves yet as claimed
+    // by this thread, and returns their numbers. The caller holds the lock.
+    template <typename Select>
+    std::vector<u64> Claim(Select select) {
+        std::vector<u64> claimed;
+        for (auto& [index, launch] : launches_) {
+            if (!launch.claimed && select(launch)) {
+                launch.claimed = true;
+                claimed.push_back(index);
             }
         }
-        for (const auto& entry : orphans_) {
-            for (const PendingLaunch& launch : entry.second) {
-                visit(launch);
+        return claimed;
+    }
+
+    // A claimed launch stays in place until its claimer erases it, which keeps the pointers valid.
+    std::vector<PendingLaunch*> Launches(const std::vector<u64>& indices) {
+        std::vector<PendingLaunch*> found;
+        for (const u64 index : indices) {
+            found.push_back(&launches_.at(index));
+        }
+        return found;
+    }
+
+    // Saves the claimed launches without the lock, reading the counts of each from its device
+    // header first where `read_device` holds, and returns with the lock held.
+    void SaveClaimed(std::unique_lock<std::mutex>& lock, const std::vector<u64>& claimed, bool read_device) {
+        if (claimed.empty()) {
+            return;
+        }
+        const std::vector<PendingLaunch*> saving = Launches(claimed);
+        lock.unlock();
+        for (PendingLaunch* launch : saving) {
+            if (read_device) {
+                ReadDeviceCounts(*launch);
             }
+            WriteLaunchFiles(*launch);
+        }
+        lock.lock();
+        FreedSlots freed;
+        for (PendingLaunch* launch : saving) {
+            ++counts_.saved;
+            GiveBack(*launch, freed);
+            launches_.erase(launch->index);
+        }
+        if (!freed.empty()) {
+            lock.unlock();
+            FreeSlots(freed);
+            lock.lock();
         }
     }
 
     // Saves the selected launches as they finish, until none is left, `enough` holds, the time
     // runs out, or, with `stall`, their threads stop exiting. The lock opens between polls for
-    // the callbacks of other threads.
+    // the callbacks of other threads, and the wait returns with it held.
     template <typename Select, typename Enough = bool (*)()>
     void WaitForLaunches(std::unique_lock<std::mutex>& lock, Select select, std::chrono::seconds longest, bool stall,
                          Enough enough = [] { return false; }) {
@@ -648,20 +914,15 @@ private:
         auto moved = start;
         u64 last = ~u64{0};
         while (true) {
+            SaveClaimed(lock, Claim([](const PendingLaunch& launch) { return Finished(launch); }), false);
             u64 exited = 0;
             bool waiting = false;
-            for (auto& entry : pending_) {
-                SaveFinishedOf(entry.second);
-            }
-            for (auto& entry : orphans_) {
-                SaveFinishedOf(entry.second);
-            }
-            ForEachPending([&](const PendingLaunch& launch) {
+            for (const auto& [index, launch] : launches_) {
                 if (select(launch)) {
                     waiting = true;
                     exited += ExitedThreads(launch);
                 }
-            });
+            }
             const auto now = std::chrono::steady_clock::now();
             if (exited != last) {
                 last = exited;
@@ -676,9 +937,16 @@ private:
         }
     }
 
-    // Records the launches that never finished, which give their buffers up with them.
-    void Abandon(std::deque<PendingLaunch>& launches, const char* cause) {
-        for (const PendingLaunch& launch : launches) {
+    // Records the selected launches that never finished, which give their buffers up with their
+    // contexts. A launch that another thread saves stays with it. The caller holds the lock.
+    template <typename Select>
+    void Abandon(Select select, const char* cause) {
+        for (auto entry = launches_.begin(); entry != launches_.end();) {
+            const PendingLaunch& launch = entry->second;
+            if (launch.claimed || !select(launch)) {
+                ++entry;
+                continue;
+            }
             pending_bytes_[launch.device] -= launch.slot.bytes;
             unfinished_.push_back("{\"kernel\": " + JsonText(launch.kernel) +
                                   ", \"exited\": " + std::to_string(ExitedThreads(launch)) +
@@ -689,8 +957,8 @@ private:
             } else {
                 ++unfinished_at_context_end_;
             }
+            entry = launches_.erase(entry);
         }
-        launches.clear();
     }
 
     std::string Path(const std::string& name) const { return folder_ + "/" + name; }
@@ -733,119 +1001,67 @@ private:
         }
     }
 
-    // At exit, a launch on a stream with no work left has run, whatever its exit count says.
-    void SaveIdle(std::deque<PendingLaunch>& launches) {
-        using QueryStream = CUresult (*)(CUstream);
-        static const auto query = reinterpret_cast<QueryStream>(lanescope::DriverSymbol("cuStreamQuery"));
-        for (auto launch = launches.begin(); launch != launches.end();) {
-            if (query != nullptr && launch->stream != nullptr && query(launch->driver_stream) == CUDA_SUCCESS) {
-                ReadDeviceCounts(*launch);
-                SaveLaunchFiles(*launch);
-                launch = launches.erase(launch);
-            } else {
-                ++launch;
-            }
-        }
-    }
-
-    void SaveFinishedOf(std::deque<PendingLaunch>& launches) {
-        for (auto launch = launches.begin(); launch != launches.end();) {
-            if (Finished(*launch)) {
-                SaveLaunchFiles(*launch);
-                launch = launches.erase(launch);
-            } else {
-                ++launch;
-            }
-        }
-    }
-
-    void SaveFinished(CUcontext context) {
-        for (auto entry = pending_.begin(); entry != pending_.end();) {
-            if (entry->first.first == context) {
-                SaveFinishedOf(entry->second);
-            }
-            entry = entry->second.empty() ? pending_.erase(entry) : std::next(entry);
-        }
-        auto found = orphans_.find(context);
-        if (found != orphans_.end()) {
-            SaveFinishedOf(found->second);
-            if (found->second.empty()) {
-                orphans_.erase(found);
-            }
-        }
+    // Saves the launches of a context that have finished. The caller holds the lock.
+    void SaveFinished(std::unique_lock<std::mutex>& lock, CUcontext context) {
+        SaveClaimed(lock, Claim([context](const PendingLaunch& launch) {
+                        return (launch.context == context || launch.queue.first == context) && Finished(launch);
+                    }),
+                    false);
     }
 
     // A launch that another thread queued may have come after the start of the synchronization,
     // and it counts only once finished.
-    void SaveSynchronized(CUcontext context, const Sanitizer_StreamHandle* stream) {
+    void SaveSynchronized(std::unique_lock<std::mutex>& lock, CUcontext context, const Sanitizer_StreamHandle* stream) {
         const std::thread::id thread = std::this_thread::get_id();
-        const auto save = [&](std::deque<PendingLaunch>& launches) {
-            for (auto launch = launches.begin(); launch != launches.end();) {
-                if (launch->thread == thread || Finished(*launch)) {
-                    ReadDeviceCounts(*launch);
-                    SaveLaunchFiles(*launch);
-                    launch = launches.erase(launch);
-                } else {
-                    ++launch;
-                }
+        std::vector<u64> claimed = Claim([&](const PendingLaunch& launch) {
+            if (launch.queue.first != context && launch.context != context) {
+                return false;
             }
-        };
-        for (auto& entry : pending_) {
-            if (entry.first.first == context && (stream == nullptr || entry.first.second == *stream)) {
-                save(entry.second);
-            }
-        }
-        auto orphans = orphans_.find(context);
-        if (stream == nullptr && orphans != orphans_.end()) {
-            save(orphans->second);
-        }
-        SaveFinished(context);
+            const bool waited = stream == nullptr || (!launch.orphan && launch.queue.second == *stream);
+            return (waited && launch.thread == thread) || Finished(launch);
+        });
+        SaveClaimed(lock, claimed, true);
     }
 
-    Slot TakeSlot(CUcontext context, size_t bytes) {
-        auto& kept = free_slots_[context];
-        if (!kept.empty()) {
-            const Slot slot = kept.back();
-            kept.pop_back();
-            free_bytes_ -= slot.bytes;
-            return slot;
-        }
-        // One failed allocation stops the others, since each would fail and warn as well.
-        if (!allocation_error_.empty()) {
-            return Slot{};
-        }
+    // Pins a new slot. Called without the lock.
+    bool PinSlot(CUcontext context, size_t bytes, Slot* pinned, std::string* error) const {
         Slot slot;
         slot.bytes = bytes;
         SanitizerResult result = sanitizerAllocHost(context, &slot.host, bytes);
         if (result != SANITIZER_SUCCESS) {
-            allocation_error_ = ResultText(result);
-            return Slot{};
+            *error = ResultText(result);
+            return false;
         }
         result = sanitizerAlloc(context, &slot.device_header, sizeof(LaunchHeader));
         if (result != SANITIZER_SUCCESS) {
-            allocation_error_ = ResultText(result);
+            *error = ResultText(result);
             sanitizerFreeHost(context, slot.host);
-            return Slot{};
+            return false;
         }
         std::memset(slot.host, 0, bytes);
         auto* header = static_cast<LaunchHeader*>(slot.host);
         *header = LaunchHeader{settings_.cta_first, settings_.cta_count, slot.counters(), slot.records(), 0, 0,
                                settings_.capacity, 0};
-        return slot;
+        *pinned = slot;
+        return true;
     }
 
-    static void FreeSlot(CUcontext context, const Slot& slot) {
-        SanitizerSucceeded(sanitizerFreeHost(context, slot.host), "freeing the record buffer");
-        SanitizerSucceeded(sanitizerFree(context, slot.device_header), "freeing the buffer header");
+    // Called without the lock.
+    static void FreeSlots(const FreedSlots& freed) {
+        for (const auto& [context, slot] : freed) {
+            SanitizerSucceeded(sanitizerFreeHost(context, slot.host), "freeing the record buffer");
+            SanitizerSucceeded(sanitizerFree(context, slot.device_header), "freeing the buffer header");
+        }
     }
 
     // Every buffer of a recording has the same size, so a kept one serves any later launch.
-    void GiveBack(const PendingLaunch& launch) {
+    // A slot past the limit goes to `freed`. The caller holds the lock.
+    void GiveBack(const PendingLaunch& launch, FreedSlots& freed) {
         pending_bytes_[launch.device] -= launch.slot.bytes;
-        if (free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= PinnedLimit(launch.device)) {
+        if (free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= launch.pinned_limit) {
             KeepSlot(launch.context, launch.slot);
         } else {
-            FreeSlot(launch.context, launch.slot);
+            freed.emplace_back(launch.context, launch.slot);
         }
     }
 
@@ -854,16 +1070,17 @@ private:
         free_bytes_ += slot.bytes;
     }
 
-    // The launch has finished, so its counters and records in pinned host memory are
-    // complete and need no copy.
-    void SaveLaunchFiles(PendingLaunch& launch) {
+    // Writes the files of a claimed launch, whose counters and records in pinned host memory
+    // are complete, and clears them for the next launch of the slot. Called without the lock.
+    void WriteLaunchFiles(PendingLaunch& launch) const {
         Counters* counters = launch.slot.counters();
         const u64 attempts = counters->count;
         const u64 count = std::min<u64>(attempts, settings_.capacity);
         const std::string stem = "launch-" + std::to_string(launch.index);
         WriteFile(Path(stem + ".bin"), launch.slot.records(), count * sizeof(Record));
         const std::string json =
-            "{\"format\": " + std::to_string(kFormatVersion) + ", \"pid\": " + std::to_string(pid_) +
+            "{\"format\": " + std::to_string(kFormatVersion) +
+            ", \"pid\": " + std::to_string(pid_.load(std::memory_order_acquire)) +
             ", \"kernel\": " + JsonText(launch.kernel) + ", \"launch\": " + std::to_string(launch.index) +
             ", \"module\": " + std::to_string(launch.module_index) +
             ", \"function_pc\": " + std::to_string(launch.function_pc) +
@@ -877,13 +1094,12 @@ private:
             ", \"threads\": " + std::to_string(launch.threads) +
             ", \"record_bytes\": " + std::to_string(sizeof(Record)) + "}\n";
         WriteFile(Path(stem + ".json"), json.data(), json.size());
-        ++counts_.saved;
         // The next launch of the slot reads zeros wherever its warps write nothing.
         std::memset(counters, 0, sizeof(Counters) + count * sizeof(Record));
-        GiveBack(launch);
     }
 
-    void WriteManifest(bool ended) {
+    // The caller holds the lock.
+    std::string ManifestJson(bool ended, pid_t pid = 0) const {
         std::string unfinished;
         for (const std::string& launch : unfinished_) {
             unfinished += (unfinished.empty() ? "" : ", ") + launch;
@@ -892,58 +1108,72 @@ private:
         for (const std::string& name : kernel_names_) {
             kernels += (kernels.empty() ? "" : ", ") + JsonText(name);
         }
-        const std::string json =
-            "{\"format\": " + std::to_string(kFormatVersion) + ", \"pid\": " + std::to_string(pid_) +
-            ", \"started\": " + std::to_string(started_) + ", \"ended\": " + (ended ? "true" : "false") +
-            ", \"kernel\": " + JsonText(settings_.kernel_filter) + ", \"ctas\": [" +
-            std::to_string(settings_.cta_first) + ", " + std::to_string(settings_.cta_count) + "]" +
-            ", \"capacity\": " + std::to_string(settings_.capacity) +
-            ", \"launch_limit\": " + std::to_string(settings_.launch_limit) +
-            ", \"seen\": " + std::to_string(counts_.seen) + ", \"saved\": " + std::to_string(counts_.saved) +
-            ", \"filtered\": " + std::to_string(counts_.filtered) +
-            ", \"outside_ctas\": " + std::to_string(counts_.outside_ctas) +
-            ", \"beyond_limit\": " + std::to_string(counts_.beyond_limit) +
-            ", \"memory_limit\": " + std::to_string(counts_.memory_limit) +
-            ", \"allocation_failed\": " + std::to_string(counts_.allocation_failed) +
-            ", \"without_patches\": " + std::to_string(counts_.without_patches) +
-            ", \"modules_without_patches\": " + std::to_string(modules_without_patches_) +
-            ", \"graph_not_recorded\": " + std::to_string(counts_.graph_not_recorded) +
-            ", \"unfinished\": [" + unfinished + "], \"kernels\": [" + kernels + "]}\n";
-        WriteFile(Path("process.json"), json.data(), json.size());
+        return "{\"format\": " + std::to_string(kFormatVersion) +
+               ", \"pid\": " + std::to_string(pid != 0 ? pid : pid_.load(std::memory_order_acquire)) +
+               ", \"started\": " + std::to_string(started_) + ", \"ended\": " + (ended ? "true" : "false") +
+               ", \"kernel\": " + JsonText(settings_.kernel_filter) + ", \"ctas\": [" +
+               std::to_string(settings_.cta_first) + ", " + std::to_string(settings_.cta_count) + "]" +
+               ", \"capacity\": " + std::to_string(settings_.capacity) +
+               ", \"launch_limit\": " + std::to_string(settings_.launch_limit) +
+               ", \"seen\": " + std::to_string(counts_.seen) + ", \"saved\": " + std::to_string(counts_.saved) +
+               ", \"filtered\": " + std::to_string(counts_.filtered) +
+               ", \"outside_ctas\": " + std::to_string(counts_.outside_ctas) +
+               ", \"beyond_limit\": " + std::to_string(counts_.beyond_limit) +
+               ", \"memory_limit\": " + std::to_string(counts_.memory_limit) +
+               ", \"allocation_failed\": " + std::to_string(counts_.allocation_failed) +
+               ", \"without_patches\": " + std::to_string(counts_.without_patches) +
+               ", \"modules_without_patches\": " + std::to_string(modules_without_patches_) +
+               ", \"graph_not_recorded\": " + std::to_string(counts_.graph_not_recorded) +
+               ", \"unfinished\": [" + unfinished + "], \"kernels\": [" + kernels + "]}\n";
     }
 
-    void WarnByCause() const {
+    // The caller holds the lock.
+    ExitReport Report() const {
+        ExitReport report;
+        report.counts = counts_;
+        report.unfinished_at_exit = unfinished_at_exit_;
+        report.unfinished_at_context_end = unfinished_at_context_end_;
+        report.exit_example = UnfinishedExample("exit");
+        report.context_example = UnfinishedExample("context");
+        report.pinned_limit = pinned_limit_;
+        report.allocation_error = allocation_error_;
+        report.modules_without_patches = modules_without_patches_;
+        report.unpatched_device = counts_.without_patches > 0 ? unpatched_device_ : -1;
+        return report;
+    }
+
+    void WarnByCause(const ExitReport& report) const {
         const auto launches = [](u64 count) { return count == 1 ? std::string("1 launch has") : std::to_string(count) + " launches have"; };
-        if (unfinished_at_exit_ > 0) {
-            Warn(launches(unfinished_at_exit_) +
-                 " no launch files, since they had not finished when the program exited, with " +
-                 UnfinishedExample("exit") +
+        if (report.unfinished_at_exit > 0) {
+            Warn(launches(report.unfinished_at_exit) +
+                 " no launch files, since they had not finished when the program exited, with " + report.exit_example +
                  ". A cudaDeviceSynchronize or a copy of the result before the end of the program records them");
         }
-        if (unfinished_at_context_end_ > 0) {
-            Warn(launches(unfinished_at_context_end_) +
+        if (report.unfinished_at_context_end > 0) {
+            Warn(launches(report.unfinished_at_context_end) +
                  " no launch files, since their context was destroyed before they finished, with " +
-                 UnfinishedExample("context"));
+                 report.context_example);
         }
-        if (counts_.memory_limit > 0) {
-            Warn(launches(counts_.memory_limit) +
-                 " no launch files, since the unfinished launches before them held the pinned memory of the "
-                 "recorder (" + std::to_string(PinnedLimit(0) >> 20) +
-                 " MB at most) for 10 s. A smaller --capacity records more of them");
+        if (report.counts.memory_limit > 0) {
+            Warn(launches(report.counts.memory_limit) +
+                 " no launch files, since the launches before them held the pinned memory of the recorder (" +
+                 std::to_string(report.pinned_limit >> 20) +
+                 " MB at most) for 10 s, and neither their exit counts nor a synchronization showed them done. A "
+                 "smaller --capacity records more of them");
         }
-        if (counts_.allocation_failed > 0) {
-            Warn(launches(counts_.allocation_failed) + " no launch files, since allocating a record buffer of " +
-                 std::to_string(settings_.SlotBytes()) + " bytes failed (" + allocation_error_ +
+        if (report.counts.allocation_failed > 0) {
+            Warn(launches(report.counts.allocation_failed) + " no launch files, since allocating a record buffer of " +
+                 std::to_string(settings_.SlotBytes()) + " bytes failed (" + report.allocation_error +
                  "). A smaller --capacity needs less memory");
         }
-        if (counts_.without_patches > 0) {
-            Warn(launches(counts_.without_patches) + " no launch files, since the recorder could not patch " +
-                 std::to_string(modules_without_patches_) + " of their modules: " + patch_error_ +
-                 ". The GPU is " + unpatched_arch_ + ", and lanescope record without --arch builds the patches "
-                 "for it");
+        if (report.counts.without_patches > 0) {
+            Warn(launches(report.counts.without_patches) + " no launch files, since the recorder could not patch " +
+                 std::to_string(report.modules_without_patches) + " of their modules: " + report.patch_error +
+                 ". The GPU is " + report.unpatched_arch +
+                 ", and lanescope record without --arch builds the patches for it");
         }
-        if (counts_.graph_not_recorded > 0) {
-            Warn(launches(counts_.graph_not_recorded) +
+        if (report.counts.graph_not_recorded > 0) {
+            Warn(launches(report.counts.graph_not_recorded) +
                  " no launch files, since they ran in CUDA graphs with more than one kernel, which the recorder "
                  "cannot tell apart. It records graphs of one kernel and kernels launched outside graphs");
         }
@@ -959,23 +1189,33 @@ private:
         return "no details";
     }
 
-    Settings settings_;
-    std::mutex mutex_;
-    pid_t pid_ = 0;
+    const Settings settings_;
+    std::atomic<bool> active_{true};
+    // Written once, under attach_mutex_, after the folder and the start time.
+    std::atomic<pid_t> pid_{0};
     long long started_ = 0;
     std::string folder_;
+    std::mutex attach_mutex_;
+    // Guards the patches of each context and their errors.
+    std::mutex patch_mutex_;
     std::map<CUcontext, bool> context_patches_;
-    std::map<CUmodule, int> modules_;
-    std::set<CUmodule> patched_modules_;
     std::set<std::string> access_patch_warned_;
     std::string patch_error_;
-    std::string unpatched_arch_;
+    // Guards everything below.
+    std::mutex mutex_;
+    bool ended_ = false;
+    std::map<CUmodule, int> modules_;
+    std::set<CUmodule> patched_modules_;
+    CUdevice unpatched_device_ = -1;
     int modules_without_patches_ = 0;
-    std::map<std::pair<CUcontext, Sanitizer_StreamHandle>, std::deque<PendingLaunch>> pending_;
-    std::map<CUcontext, std::deque<PendingLaunch>> orphans_;
+    // The unsaved launches by their numbers, in the order of their launches.
+    std::map<u64, PendingLaunch> launches_;
+    std::map<CUevent, EventMark> events_;
     std::map<CUcontext, std::vector<Slot>> free_slots_;
     size_t free_bytes_ = 0;
     std::map<CUdevice, size_t> pending_bytes_;
+    std::map<CUdevice, size_t> pinned_limits_;
+    size_t pinned_limit_ = kPinnedBytes;
     std::map<CUdevice, u64> stalled_exits_;
     std::map<CUdevice, std::string> device_facts_;
     std::map<std::string, bool> filter_matches_;
@@ -994,14 +1234,37 @@ private:
 Recorder* active_recorder = nullptr;
 
 void FinishRecording() {
-    if (active_recorder != nullptr) {
+    if (active_recorder != nullptr && !in_recorder) {
+        RecorderScope scope;
         active_recorder->OnExit();
+    }
+}
+
+void PrepareFork() {
+    if (active_recorder != nullptr) {
+        active_recorder->BeforeFork();
+    }
+}
+
+void ResumeParent() {
+    if (active_recorder != nullptr) {
+        active_recorder->AfterForkInParent();
+    }
+}
+
+void StartChild() {
+    if (active_recorder != nullptr) {
+        active_recorder->AfterForkInChild();
     }
 }
 
 void OnSanitizerEvent(void* userdata, Sanitizer_CallbackDomain domain, Sanitizer_CallbackId cbid,
                       const void* cbdata) {
     auto* recorder = static_cast<Recorder*>(userdata);
+    if (in_recorder || !recorder->Active()) {
+        return;
+    }
+    RecorderScope scope;
     if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_MODULE_LOADED) {
         recorder->OnModuleLoaded(*static_cast<const Sanitizer_ResourceModuleData*>(cbdata));
     } else if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_STREAM_DESTROY_STARTING) {
@@ -1034,8 +1297,15 @@ void OnSanitizerEvent(void* userdata, Sanitizer_CallbackDomain domain, Sanitizer
         } else if (cbid == SANITIZER_CBID_SYNCHRONIZE_CONTEXT_SYNCHRONIZED) {
             recorder->OnContextSynchronized(data.context);
         }
-    } else if (domain == SANITIZER_CB_DOMAIN_EVENTS && cbid == SANITIZER_CBID_EVENTS_SYNCHRONIZE) {
-        recorder->OnEventSynchronized(static_cast<const Sanitizer_EventData*>(cbdata)->context);
+    } else if (domain == SANITIZER_CB_DOMAIN_EVENTS) {
+        const auto& data = *static_cast<const Sanitizer_EventData*>(cbdata);
+        if (cbid == SANITIZER_CBID_EVENTS_RECORD) {
+            recorder->OnEventRecorded(data.event, data.context, data.hStream);
+        } else if (cbid == SANITIZER_CBID_EVENTS_SYNCHRONIZE) {
+            recorder->OnEventSynchronized(data.event, data.context);
+        } else if (cbid == SANITIZER_CBID_EVENTS_DESTROYED) {
+            recorder->OnEventDestroyed(data.event);
+        }
     }
 }
 
@@ -1048,6 +1318,9 @@ int StartRecording() {
     // The recorder lives as long as the process, so it is never freed.
     auto* recorder = new Recorder(std::move(settings));
     active_recorder = recorder;
+    if (pthread_atfork(PrepareFork, ResumeParent, StartChild) != 0) {
+        Warn("cannot register the fork handlers. A forked child may then wait on the recorder at its exit");
+    }
     Sanitizer_SubscriberHandle handle;
     if (!SanitizerSucceeded(sanitizerSubscribe(&handle, OnSanitizerEvent, recorder), "subscribing to callbacks")) {
         return 1;
@@ -1055,13 +1328,11 @@ int StartRecording() {
     static const std::pair<Sanitizer_CallbackDomain, const char*> kDomains[] = {
         {SANITIZER_CB_DOMAIN_RESOURCE, "resource"}, {SANITIZER_CB_DOMAIN_LAUNCH, "launch"},
         {SANITIZER_CB_DOMAIN_SYNCHRONIZE, "synchronize"}, {SANITIZER_CB_DOMAIN_MEMCPY, "copy"},
-        {SANITIZER_CB_DOMAIN_GRAPHS, "graph"},
+        {SANITIZER_CB_DOMAIN_GRAPHS, "graph"}, {SANITIZER_CB_DOMAIN_EVENTS, "event"},
     };
     for (const auto& [domain, name] : kDomains) {
         SanitizerSucceeded(sanitizerEnableDomain(1, handle, domain), std::string("enabling ") + name + " callbacks");
     }
-    SanitizerSucceeded(sanitizerEnableCallback(1, handle, SANITIZER_CB_DOMAIN_EVENTS, SANITIZER_CBID_EVENTS_SYNCHRONIZE),
-                       "enabling event synchronize callbacks");
     return 0;
 }
 

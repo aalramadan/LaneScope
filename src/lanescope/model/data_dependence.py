@@ -13,6 +13,9 @@ from lanescope.trace import Space, Trace
 MIN_ACCESSES = 32
 MIN_PATTERN_SHARE = 0.5
 MIN_LEVELS = 3
+# A pattern that recurs in two or more warps comes from a layout or a loop, not from values.
+# Values leave the rows of such patterns below this share.
+MAX_RECURRING_SHARE = 0.5
 # A layout also repeats its patterns in every launch, while values differ between
 # launches. The launches of a line together judge it once they number this many.
 MIN_LAUNCHES = 2
@@ -54,13 +57,15 @@ def input_evidence(
             & (trace.kind == counter.kind)
             & (trace.width == counter.width)
         )
-        patterns = _offset_patterns(trace, active, rows)
-        warps = np.unique(trace.cta[rows].astype(np.uint64) << np.uint64(32) | trace.warp[rows])
+        hashes = _offset_hashes(trace, active, rows)
+        patterns = np.unique(hashes)
+        warps = trace.cta[rows].astype(np.uint64) << np.uint64(32) | trace.warp[rows]
         dependent = (
             counter.levels >= MIN_LEVELS
             and counter.requests >= MIN_ACCESSES
-            and warps.size >= 2
+            and np.unique(warps).size >= 2
             and patterns.size >= MIN_PATTERN_SHARE * rows.size
+            and _recurring_rows(hashes, warps) < MAX_RECURRING_SHARE * rows.size
         )
         key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
         found[key] = InputEvidence(
@@ -90,11 +95,18 @@ def follows_input_over_launches(
     )
 
 
-def _offset_patterns(trace: Trace, active: np.ndarray, rows: np.ndarray) -> np.ndarray:
-    """Return the hashes of the distinct patterns of lane offsets from their lowest lane."""
+def _offset_hashes(trace: Trace, active: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Return the hash of the pattern of lane offsets from the lowest lane of each row."""
     lanes = active[rows]
     addresses = trace.addr[rows]
     lowest = np.where(lanes, addresses, _NO_LANE).min(axis=1)
     offsets = np.where(lanes, addresses - lowest[:, None], _NO_LANE)
     keys = np.column_stack([trace.mask[rows].astype(np.uint64), offsets])
-    return np.unique(row_hashes(keys))
+    return row_hashes(keys)
+
+
+def _recurring_rows(hashes: np.ndarray, warps: np.ndarray) -> int:
+    """Return how many rows have a pattern that two or more warps share."""
+    pairs = np.unique(np.column_stack([hashes, warps]), axis=0)
+    patterns, warp_counts = np.unique(pairs[:, 0], return_counts=True)
+    return int(np.isin(hashes, patterns[warp_counts >= 2]).sum())

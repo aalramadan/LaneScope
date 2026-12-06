@@ -12,6 +12,13 @@ from lanescope.nsight import calibration
 # probes of 8-byte and 16-byte loads with idle lanes, repeated rows, and bank conflicts.
 MEASURED = json.loads((pathlib.Path(__file__).parent / "data" / "rtx4060_counts.json").read_text())
 
+# Achieved and ideal counts that Nsight Compute 2026.4.0.10 measured on an RTX 5070 Laptop
+# GPU (sm_120): the calibration cases, three runs of 300 random lane patterns, and probes of
+# 16-byte loads with lane 31 active, among them every such load of the RTX 4060 data.
+RTX_5070_LANES = json.loads(
+    (pathlib.Path(__file__).parent / "data" / "rtx5070_counts.json").read_text()
+)
+
 # 16-byte shared loads whose counts the model does not yet reproduce. Each has lane 31
 # active and idle lanes in its first half-warp.
 KNOWN_MISSES = {
@@ -23,26 +30,31 @@ KNOWN_MISSES = {
 }
 
 
-def cases():
-    for group, name, space, kind, width, units, achieved, ideal in MEASURED["cases"]:
+def cases(data, known_misses=frozenset()):
+    for group, name, space, kind, width, units, achieved, ideal in data["cases"]:
         case_id = f"{group}/{name}"
-        marks = [pytest.mark.xfail(strict=True)] if case_id in KNOWN_MISSES else []
+        marks = [pytest.mark.xfail(strict=True)] if case_id in known_misses else []
         yield pytest.param(space, kind, width, units, (achieved, ideal), id=case_id, marks=marks)
 
 
-def model_counts(space: str, kind: str, width: int, units: list[int | None]) -> tuple[int, int]:
+def model_counts(
+    space: str, kind: str, width: int, units: list[int | None], arch: str
+) -> tuple[int, int]:
     addresses = [None if unit is None else unit * width for unit in units]
     if space == "shared":
         store = kind == "store"
-        result = shared_memory.analyze(addresses, width, store=store, arch=MEASURED["arch"])
+        result = shared_memory.analyze(addresses, width, store=store, arch=arch)
         return result.wavefronts, result.ideal
     sectors = global_memory.analyze(addresses, width)
     return sectors.sectors, sectors.ideal
 
 
-def test_measured_random_patterns_come_from_the_calibration_run():
-    for seed in (1, 2, 3, 4, 5, 6):
-        measured = [case for case in MEASURED["cases"] if case[0] == f"random-seed-{seed}"]
+@pytest.mark.parametrize(
+    ("data", "seeds"), [(MEASURED, (1, 2, 3, 4, 5, 6)), (RTX_5070_LANES, (8, 11, 12))]
+)
+def test_measured_random_patterns_come_from_the_calibration_run(data, seeds):
+    for seed in seeds:
+        measured = [case for case in data["cases"] if case[0] == f"random-seed-{seed}"]
         generated = calibration.random_cases(len(measured), seed)
         assert len(measured) == 300
         for (_, name, _, _, width, units, *_), case in zip(measured, generated, strict=True):
@@ -51,14 +63,26 @@ def test_measured_random_patterns_come_from_the_calibration_run():
             assert units == [None if offset is None else offset // width for offset in lanes]
 
 
-def test_measurements_cover_every_calibration_case():
-    measured = {name for group, name, *_ in MEASURED["cases"] if group == "calibration"}
+@pytest.mark.parametrize("data", [MEASURED, RTX_5070_LANES])
+def test_measurements_cover_every_calibration_case(data):
+    measured = {name for group, name, *_ in data["cases"] if group == "calibration"}
     assert measured == {case.name for case in calibration.fixed_calibration_cases()}
 
 
-@pytest.mark.parametrize(("space", "kind", "width", "units", "measured"), list(cases()))
+@pytest.mark.parametrize(
+    ("space", "kind", "width", "units", "measured"), list(cases(MEASURED, frozenset(KNOWN_MISSES)))
+)
 def test_model_matches_nsight_compute_on_an_rtx_4060(space, kind, width, units, measured):
-    assert model_counts(space, kind, width, units) == measured
+    assert model_counts(space, kind, width, units, MEASURED["arch"]) == measured
+
+
+@pytest.mark.parametrize(
+    ("space", "kind", "width", "units", "measured"), list(cases(RTX_5070_LANES))
+)
+def test_model_matches_nsight_compute_on_the_lane_patterns_of_an_rtx_5070(
+    space, kind, width, units, measured
+):
+    assert model_counts(space, kind, width, units, RTX_5070_LANES["arch"]) == measured
 
 
 # Nsight Compute 2026.3.1 counts of ldmatrix, cp.async, and atomics on the same GPU: the
@@ -155,22 +179,43 @@ def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
 
 
 # Nsight Compute 2026.4.0.10 counts of stmatrix and of the 64-bit shared exchange and
-# compare-and-swap on an RTX 5070 Laptop GPU (sm_120), from fixed and random lane patterns.
-# The loads of the compare-and-swap loops that build the other 64-bit atomics stay out,
-# since the number of their turns changes from run to run.
+# compare-and-swap on an RTX 5070 Laptop GPU (sm_120), from fixed and random lane patterns,
+# and of probes of 16-byte cp.async through L1 whose lanes fill zeros, with None as the
+# source of each such lane as the recorder sees it. The loads of the compare-and-swap loops
+# that build the other 64-bit atomics stay out, since the number of their turns changes from
+# run to run.
 RTX_5070 = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
 )
 
+# Copies through L1 whose groups of eight lanes read parts of separate global lines.
+RTX_5070_KNOWN_MISSES = {
+    "probe-5/copyl1l2-d-contig-rows-alternate-halves",
+    "probe-5/copyl1l2-d-contig-rows-three-quarters",
+}
+
 
 def rtx_5070_cases():
-    for group, name, opcode, width, offsets, wavefronts, ideal, *_ in RTX_5070["cases"]:
-        yield pytest.param(opcode, width, offsets, (wavefronts, ideal), id=f"{group}/{name}")
+    for group, name, opcode, width, offsets, wavefronts, ideal, sources, *_ in RTX_5070["cases"]:
+        case_id = f"{group}/{name}"
+        marks = [pytest.mark.xfail(strict=True)] if case_id in RTX_5070_KNOWN_MISSES else []
+        yield pytest.param(
+            opcode, width, offsets, sources, (wavefronts, ideal), id=case_id, marks=marks
+        )
 
 
-@pytest.mark.parametrize(("opcode", "width", "offsets", "measured"), list(rtx_5070_cases()))
-def test_model_matches_nsight_compute_on_stmatrix_and_64_bit_atomics_of_an_rtx_5070(
-    opcode, width, offsets, measured
+@pytest.mark.parametrize(
+    ("opcode", "width", "offsets", "sources", "measured"), list(rtx_5070_cases())
+)
+def test_model_matches_nsight_compute_on_stmatrix_cp_async_and_64_bit_atomics_of_an_rtx_5070(
+    opcode, width, offsets, sources, measured
 ):
-    result = shared_memory.analyze(offsets, width, arch=RTX_5070["arch"], opcode=opcode)
+    result = shared_memory.analyze(
+        offsets,
+        width,
+        store=opcode.startswith("LDGSTS"),
+        arch=RTX_5070["arch"],
+        opcode=opcode,
+        sources=sources,
+    )
     assert (result.wavefronts, result.ideal) == measured

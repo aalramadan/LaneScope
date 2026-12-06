@@ -1,3 +1,4 @@
+import collections
 import dataclasses
 import random
 
@@ -6,10 +7,10 @@ import pytest
 
 from lanescope import demos
 from lanescope.model import batch_counts, global_memory
-from lanescope.model.counters import count_row
+from lanescope.model.counters import count_instructions, count_row, instruction_key
 from lanescope.trace import WARP_SIZE, WIDTHS, Access, Kind, Space, Trace
 
-ARCHES = ("sm_89", "sm_90", "sm_120", "")
+ARCHES = ("sm_89", "sm_90", "sm_120", "sm_80", "")
 PLAIN_PC = 0x10
 # Each instruction of the generated traces takes one SASS opcode, which selects its rule.
 OPCODES = {
@@ -31,11 +32,17 @@ COPY_OPCODES = {
     0xF0: ("LDGSTS.E.BYPASS.LTC128B.128", 16),
 }
 GLOBAL_BASE = 0x7F00_0000_0000
+# A base above 2**63 that leaves room for every pattern and line below 2**64.
+HIGH_BASE = (1 << 64) - (1 << 24)
 
 
 def lane_slots(rng):
     """Return the slot of each lane for one sort of pattern."""
-    sort = rng.randrange(8)
+    sort = rng.randrange(9)
+    if sort == 8:
+        # A few rows shared by many lanes, which lets a wide load merge its groups.
+        rows = rng.randrange(1, 6)
+        return [rng.randrange(rows) for _ in range(WARP_SIZE)]
     if sort == 0:
         window = rng.choice([8, 64, 512, 4096])
         return [rng.randrange(window) for _ in range(WARP_SIZE)]
@@ -66,11 +73,15 @@ def lane_slots(rng):
 
 def lane_mask(rng):
     """Return which lanes are active, mostly the whole warp."""
-    sort = rng.randrange(6)
+    sort = rng.randrange(7)
     if sort < 3:
         lanes = [True] * WARP_SIZE
     elif sort == 3:
         lanes = [rng.random() < 0.6 for _ in range(WARP_SIZE)]
+    elif sort == 6:
+        # Lane 31 decides how the first half-warp of a 16-byte load merges.
+        share = rng.random()
+        lanes = [lane == WARP_SIZE - 1 or rng.random() < share for lane in range(WARP_SIZE)]
     elif sort == 4:
         start = rng.randrange(WARP_SIZE)
         lanes = [start <= lane < start + rng.randrange(1, WARP_SIZE + 1) for lane in range(32)]
@@ -95,7 +106,13 @@ def shifted(lanes, offset):
 
 def shared_base(rng, width):
     """Return a base that keeps the banks, moves by a whole wavefront, or moves by part of one."""
-    return rng.choice([0, 128 * rng.randrange(1, 300), width * rng.randrange(1, 64)])
+    moved = rng.choice([0, 128 * rng.randrange(1, 300), width * rng.randrange(1, 64)])
+    return moved + (HIGH_BASE if rng.random() < 0.1 else 0)
+
+
+def global_base(rng):
+    """Return the base of a global buffer, at times above 2**63."""
+    return HIGH_BASE if rng.random() < 0.2 else GLOBAL_BASE
 
 
 def generated_accesses(rng, rows):
@@ -104,11 +121,16 @@ def generated_accesses(rng, rows):
     warp = 0
     while len(accesses) < rows:
         warp += 1
-        sort = rng.randrange(10)
-        if sort < 3:
+        sort = rng.randrange(12)
+        if sort >= 10:
+            # Shared loads of 8 and 16 bytes, whose groups merge under rules of their own.
+            width = rng.choice([8, 16])
+            lanes = addresses(rng, width, shared_base(rng, width))
+            group = [Access(PLAIN_PC, Space.SHARED, Kind.LOAD, width, lanes, warp=warp)]
+        elif sort < 3:
             width = rng.choice(WIDTHS)
             space = rng.choice([Space.SHARED, Space.SHARED, Space.GLOBAL])
-            base = shared_base(rng, width) if space == Space.SHARED else GLOBAL_BASE
+            base = shared_base(rng, width) if space == Space.SHARED else global_base(rng)
             kind = rng.choice(list(Kind))
             lanes = addresses(rng, width, base)
             group = [Access(PLAIN_PC, space, kind, width, lanes, warp=warp)]
@@ -123,7 +145,7 @@ def generated_accesses(rng, rows):
             lanes = addresses(rng, width, shared_base(rng, width))
             group = [Access(pc, Space.SHARED, kind, width, lanes, warp=warp)]
         else:
-            group = copy_accesses(rng, warp)
+            group = copy_accesses(rng, rng.randrange(4), rng.randrange(4))
         accesses += group
         if rng.random() < 0.3:
             # The same pattern again, moved as a whole, as in another CTA or another stage.
@@ -137,13 +159,16 @@ def generated_accesses(rng, rows):
     return accesses
 
 
-def copy_accesses(rng, warp):
-    """Return the global and shared rows of one cp.async, or a shared row without its reads."""
+def copy_accesses(rng, cta, warp):
+    """Return the global and shared rows of one cp.async, or a shared row without its reads.
+
+    Copies of a few CTAs and warps share each PC, which the rows pair up by.
+    """
     pc = rng.choice(list(COPY_OPCODES))
     width = COPY_OPCODES[pc][1]
     rows = addresses(rng, width, shared_base(rng, width))
     if rng.random() < 0.1:
-        return [Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=2, warp=warp)]
+        return [Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=cta, warp=warp)]
     sort = rng.randrange(4)
     if sort == 0:
         slots = list(range(WARP_SIZE))
@@ -153,7 +178,7 @@ def copy_accesses(rng, warp):
         slots = [rng.randrange(256) for _ in range(WARP_SIZE)]
     else:
         slots = lane_slots(rng)
-    line = GLOBAL_BASE + 128 * rng.randrange(1 << 16)
+    line = global_base(rng) + 128 * rng.randrange(1 << 16)
     sources = [line + width * slot for slot in slots]
     # Lanes that fill zeros read nothing: their global lanes are idle.
     zero_share = rng.choice([0, 0, 0.2, 0.6, 1.0])
@@ -163,12 +188,12 @@ def copy_accesses(rng, warp):
     )
     if all(read is None for read in reads):
         if rng.random() < 0.5:
-            return [Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=2, warp=warp)]
+            return [Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=cta, warp=warp)]
         first = next(lane for lane, row in enumerate(rows) if row is not None)
         reads = tuple(sources[first] if lane == first else None for lane in range(WARP_SIZE))
     return [
-        Access(pc, Space.GLOBAL, Kind.LOAD, width, reads, cta=3, warp=warp),
-        Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=3, warp=warp),
+        Access(pc, Space.GLOBAL, Kind.LOAD, width, reads, cta=cta, warp=warp),
+        Access(pc, Space.SHARED, Kind.STORE, width, rows, cta=cta, warp=warp),
     ]
 
 
@@ -203,6 +228,37 @@ def test_generated_traces_hold_every_rule_of_the_model(trace):
     ]
     assert zero_fills
     assert (trace.mask != 0xFFFFFFFF).any()
+    assert (trace.addr[trace.active()] >= np.uint64(1 << 63)).any()
+    copies = {(int(trace.cta[row]), int(trace.warp[row])) for row in trace.copy_partners}
+    assert len(copies) > 1
+
+
+def test_instruction_counts_equal_the_scalar_model_summed_over_their_rows(trace):
+    expected = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
+    excess_counts = collections.defaultdict(set)
+    for row in range(len(trace)):
+        key = instruction_key(trace, row)
+        counts = count_row(trace, row)
+        expected[key] = [
+            total + value for total, value in zip(expected[key], (1, *counts), strict=True)
+        ]
+        excess_counts[key].add(counts[2])
+    found = count_instructions(trace)
+    assert len(found) == len(expected)
+    for counter in found:
+        key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
+        totals = [counter.requests, counter.achieved, counter.ideal, counter.excessive]
+        assert totals + [counter.conflicts] == expected[key], key
+        assert set(counter.excess_counts) == excess_counts[key], key
+        assert count_row(trace, counter.worst_row)[2] == counter.most, key
+
+
+def test_row_counts_of_the_shared_rows_alone_equal_those_in_the_whole_trace(trace):
+    shared = np.flatnonzero(trace.space == Space.SHARED)
+    alone = batch_counts.row_counts(trace.select(shared))
+    whole = batch_counts.row_counts(trace, shared)
+    for name in ("achieved", "ideal", "excessive", "conflicts"):
+        np.testing.assert_array_equal(getattr(alone, name), getattr(whole, name), err_msg=name)
 
 
 def test_row_counts_equal_the_scalar_model_on_every_row(trace):

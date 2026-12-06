@@ -18,7 +18,15 @@ _ATOMIC_GROUP_LANES = {
     width: WARP_SIZE if width <= WORD_BYTES else len(shared_memory._HALF_WARPS[0])
     for width in WIDTHS
 }
+# The lanes of each span inside which a load of 8 or 16 bytes merges its groups into one.
+_SPAN_LANES = {width: len(spans[0]) for width, spans in shared_memory._MERGE_SPANS.items()}
+_MATRIX_LANES = len(shared_memory._QUARTERS[0])
 _BYPASS = "BYPASS"
+_LANES = np.arange(WARP_SIZE)
+_FIRST_HALF = np.array(shared_memory._HALVES[0])
+_SECOND_HALF = np.array(shared_memory._HALVES[1])
+_LANES_PER_BLOCK = len(shared_memory._FOURS[0])
+_FIRST_HALF_BLOCKS = len(shared_memory._HALVES[0]) // _LANES_PER_BLOCK
 
 
 @dataclasses.dataclass(frozen=True)
@@ -34,8 +42,8 @@ class RowCounts:
 def row_counts(trace: Trace, rows: np.ndarray | None = None) -> RowCounts:
     """Return what counters.count_row gives for each of the rows, or for every row of the trace.
 
-    Shared atomics, shared stores, shared loads of up to 4 bytes, and global rows count in
-    NumPy. The other rows go through the scalar model once per distinct pattern.
+    The shared row of a cp.async and the global row of a 16-byte one that bypasses L1 go
+    through the scalar model once per distinct pattern. Every other row counts in NumPy.
     """
     picked = np.arange(len(trace)) if rows is None else np.asarray(rows, dtype=np.intp)
     found = np.zeros((4, picked.size), dtype=np.int64)
@@ -55,13 +63,18 @@ def row_counts(trace: Trace, rows: np.ndarray | None = None) -> RowCounts:
     )
     shared = space == Space.SHARED
     atomic = shared & ~matrix & ((kind == Kind.ATOMIC) | atomic_code)
-    distinct = (
-        shared
-        & ~matrix
-        & ~atomic
-        & ~(copy & (kind == Kind.STORE))
-        & ((kind == Kind.STORE) | ~np.isin(width, list(shared_memory._MERGE_SPANS)))
+    merging = np.isin(width, list(shared_memory._MERGE_SPANS)) & (kind == Kind.LOAD)
+    distinct = shared & ~matrix & ~atomic & ~(copy & (kind == Kind.STORE)) & ~merging
+    loads = shared & ~matrix & ~atomic & merging
+    matrices = np.select(
+        [
+            _opcode_flags(opcodes, lambda code: code.endswith(".4")),
+            _opcode_flags(opcodes, lambda code: code.endswith(".2")),
+        ],
+        [4, 2],
+        1,
     )
+    arch = str(trace.metadata.get("arch", ""))
     # Only the global side of a 16-byte cp.async that bypasses L1 counts from its writes.
     bypass = _opcode_flags(opcodes, lambda code: _BYPASS in code)
     writes = (
@@ -79,11 +92,19 @@ def row_counts(trace: Trace, rows: np.ndarray | None = None) -> RowCounts:
             lambda at: _atomic_counts(addresses[at], active[at], width[at], swap[at]),
         ),
         (np.flatnonzero(sectors), lambda at: _sector_counts(addresses[at], active[at], width[at])),
+        (
+            np.flatnonzero(loads),
+            lambda at: _load_counts(addresses[at], active[at], width[at], arch),
+        ),
+        (
+            np.flatnonzero(shared & matrix),
+            lambda at: _matrix_counts(addresses[at], active[at], width[at], matrices[at]),
+        ),
     ):
         for start in range(0, positions.size, _CHUNK_ROWS):
             at = positions[start : start + _CHUNK_ROWS]
             found[:, at] = counted(at)
-    scalar = np.flatnonzero(~(distinct | atomic | sectors))
+    scalar = np.flatnonzero(~(distinct | atomic | sectors | loads | (shared & matrix)))
     if scalar.size:
         found[:, scalar] = _scalar_counts(trace, picked[scalar], [opcodes[i] for i in scalar])
     return RowCounts(*found)
@@ -164,6 +185,137 @@ def _bank_passes(
     cells = np.arange(count * groups, dtype=np.intp).reshape(count, groups, 1) * BANKS + banks
     degrees = np.bincount(cells[live], minlength=count * groups * BANKS)
     return degrees.reshape(count, groups, BANKS).max(axis=2)
+
+
+def _matrix_counts(
+    addresses: np.ndarray, active: np.ndarray, width: np.ndarray, matrices: np.ndarray
+) -> np.ndarray:
+    # Each group of eight lanes gives the rows of one matrix, and the lanes past the last
+    # matrix move nothing but still count toward the ideal.
+    found = np.zeros((4, width.size), dtype=np.int64)
+    moving = active & (_LANES // _MATRIX_LANES < matrices[:, None])
+    for size in np.unique(width).tolist():
+        at = np.flatnonzero(width == size)
+        passes = _bank_passes(addresses[at], moving[at], size, _MATRIX_LANES, True)
+        achieved = passes.sum(axis=1)
+        needed = -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES)
+        found[0, at] = achieved
+        found[1, at] = np.minimum(needed, (passes > 0).sum(axis=1))
+        found[3, at] = np.maximum(passes - 1, 0).sum(axis=1)
+    found[2] = np.maximum(found[0] - found[1], 0)
+    return found
+
+
+def _load_counts(
+    addresses: np.ndarray, active: np.ndarray, width: np.ndarray, arch: str
+) -> np.ndarray:
+    # A span that merges serves its lanes in one wavefront. The others keep their groups.
+    found = np.zeros((4, width.size), dtype=np.int64)
+    full_warp = shared_memory._full_warp_merge(arch)
+    for size in np.unique(width).tolist():
+        at = np.flatnonzero(width == size)
+        lanes, on = addresses[at], active[at]
+        groups = _bank_passes(lanes, on, size, _GROUP_LANES[size], True)
+        spans = _bank_passes(lanes, on, size, _SPAN_LANES[size], True)
+        merged = (spans == 1) & _spans_merge(lanes, on, size, full_warp, arch)
+        per_span = groups.reshape(len(at), spans.shape[1], -1)
+        achieved = np.where(merged, 1, per_span.sum(axis=2)).sum(axis=1)
+        conflicts = np.where(merged, 0, np.maximum(per_span - 1, 0).sum(axis=2)).sum(axis=1)
+        if size == async_copy.ROW_BYTES and not full_warp:
+            broadcast = _broadcast(lanes, on)
+            achieved = np.where(broadcast, 1, achieved)
+            conflicts = np.where(broadcast, 0, conflicts)
+        needed = -(-on.sum(axis=1) * size // WAVEFRONT_BYTES)
+        found[0, at] = achieved
+        found[1, at] = np.minimum(needed, achieved)
+        found[3, at] = conflicts
+    found[2] = np.maximum(found[0] - found[1], 0)
+    return found
+
+
+def _spans_merge(
+    addresses: np.ndarray, active: np.ndarray, width: int, full_warp: bool, arch: str
+) -> np.ndarray:
+    # Whether the pairing of each span lets it merge, as shared_memory._merge decides, for
+    # spans whose lanes fit one wavefront.
+    if full_warp:
+        every = active.all(axis=1) & _pairs(addresses, active, _LANES)
+        return np.repeat(every[:, None], WARP_SIZE // _SPAN_LANES[width], axis=1)
+    if width != async_copy.ROW_BYTES:
+        return _agrees(addresses, active, _LANES)[:, None]
+    if shared_memory._one_pairing(arch):
+        first = _pairs(addresses, active, _FIRST_HALF)
+    else:
+        blocks = _block_slots(addresses, active)[:, :_FIRST_HALF_BLOCKS]
+        first = (blocks <= shared_memory._SLOT_LIMIT).all(axis=1) & _strict(addresses, active)
+    first |= ~active[:, shared_memory._LAST_LANE]
+    return np.column_stack([first, _agrees(addresses, active, _SECOND_HALF)])
+
+
+def _matching_partners(addresses: np.ndarray, active: np.ndarray, distance: int) -> np.ndarray:
+    # The active lanes whose partner at the distance is active and reads the same address.
+    partner = _LANES ^ distance
+    return active & active[:, partner] & (addresses == addresses[:, partner])
+
+
+def _agrees(addresses: np.ndarray, active: np.ndarray, lanes: np.ndarray) -> np.ndarray:
+    # An idle lane agrees with any partner.
+    found = np.zeros(len(addresses), dtype=bool)
+    for distance in shared_memory._PAIR_DISTANCES:
+        partner = _LANES ^ distance
+        agree = ~active | ~active[:, partner] | (addresses == addresses[:, partner])
+        found |= agree[:, lanes].all(axis=1)
+    return found
+
+
+def _pairs(addresses: np.ndarray, active: np.ndarray, lanes: np.ndarray) -> np.ndarray:
+    found = np.zeros(len(addresses), dtype=bool)
+    for distance in shared_memory._PAIR_DISTANCES:
+        paired = ~active | _matching_partners(addresses, active, distance)
+        found |= paired[:, lanes].all(axis=1)
+    return found & active[:, lanes].any(axis=1)
+
+
+def _block_slots(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
+    # Within four lanes, the pairs at distance 1 and those at distance 2 exclude each other,
+    # and the larger set saves the more slots.
+    blocks = WARP_SIZE // _LANES_PER_BLOCK
+    found = [
+        _matching_partners(addresses, active, distance)
+        .reshape(-1, blocks, _LANES_PER_BLOCK)
+        .sum(axis=2)
+        // 2
+        for distance in shared_memory._PAIR_DISTANCES
+    ]
+    used = active.reshape(-1, blocks, _LANES_PER_BLOCK).sum(axis=2)
+    return used - np.maximum(*found)
+
+
+def _strict(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
+    # Each block of the first half-warp leaves one lane over at most under its better
+    # pairing, the one at distance 1 on a tie, and the lanes left over read one address.
+    shape = (-1, WARP_SIZE // _LANES_PER_BLOCK, _LANES_PER_BLOCK)
+    near, far = (
+        (active & ~_matching_partners(addresses, active, distance)).reshape(shape)
+        for distance in shared_memory._PAIR_DISTANCES
+    )
+    left = np.where((near.sum(axis=2) <= far.sum(axis=2))[:, :, None], near, far)
+    left = left[:, :_FIRST_HALF_BLOCKS]
+    blocks = addresses.reshape(shape)[:, :_FIRST_HALF_BLOCKS]
+    single = left.sum(axis=2) == 1
+    value = np.where(left, blocks, np.uint64(0)).max(axis=2)
+    lowest = np.where(single, value, _NO_WORD).min(axis=1)
+    highest = np.where(single, value, np.uint64(0)).max(axis=1)
+    return (left.sum(axis=2) <= 1).all(axis=1) & ((lowest == _NO_WORD) | (lowest == highest))
+
+
+def _broadcast(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
+    # A 16-byte load whose active lanes read one address fits one wavefront for the whole
+    # warp up to a number of slots.
+    lowest = np.where(active, addresses, _NO_WORD).min(axis=1)
+    highest = np.where(active, addresses, np.uint64(0)).max(axis=1)
+    slots = _block_slots(addresses, active).sum(axis=1)
+    return (lowest == highest) & (slots <= shared_memory._BROADCAST_SLOTS)
 
 
 def _sector_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray) -> np.ndarray:

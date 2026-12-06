@@ -100,6 +100,15 @@ def count_instructions(trace: Trace) -> list[InstructionCounters]:
     ]
 
 
+def lacks_opcode_rules(trace: Trace) -> bool:
+    """Return whether the ldmatrix, cp.async, and shared atomic rules could not apply to a trace.
+
+    These rules need the opcode of each PC, which only the instruction listing gives. A trace
+    of an earlier version, which does not say whether the recorder read it, gives False.
+    """
+    return trace.listing is False and bool((trace.space == Space.SHARED).any())
+
+
 def row_keys(trace: Trace) -> np.ndarray:
     """Return a key per row. Rows with equal keys belong to one instruction and count alike."""
     active = trace.active()

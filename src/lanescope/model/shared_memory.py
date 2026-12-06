@@ -36,7 +36,8 @@ _PAIR_DISTANCES = (1, 2)
 # The first compute capability measured to merge only full warps (H100 is sm_90).
 _FULL_WARP_MERGE_MAJOR = 9
 # The RTX 5070 (sm_120) merges loads like the RTX 4060 and writes the rows that a 16-byte
-# cp.async fills with zeros together with its data.
+# cp.async fills with zeros together with its data. With lane 31 active, it merges the first
+# half-warp of a 16-byte load only when one pairing covers every lane.
 _CONSUMER_BLACKWELL_MAJOR = 12
 
 # An ldmatrix or stmatrix moves one 8x8 matrix for each group of eight lanes. Its
@@ -127,7 +128,9 @@ def analyze(
         return _async_copy(
             tuple(addresses), width, tuple(lanes), "BYPASS" in opcode, _zero_pass(arch)
         )
-    return _model_shared_access(tuple(addresses), width, store, _full_warp_merge(arch))
+    return _model_shared_access(
+        tuple(addresses), width, store, _full_warp_merge(arch), _one_pairing(arch)
+    )
 
 
 def analyze_row(trace: Trace, row: int) -> SharedAccess:
@@ -150,12 +153,12 @@ def words(address: int, width: int) -> range:
 
 @functools.lru_cache(maxsize=1 << 16)
 def _model_shared_access(
-    addresses: tuple[int | None, ...], width: int, store: bool, full_warp: bool
+    addresses: tuple[int | None, ...], width: int, store: bool, full_warp: bool, one_pairing: bool
 ) -> SharedAccess:
     groups = _GROUPS[width]
     paired = False
     if not store and width in _MERGE_SPANS:
-        groups, paired = _merge(addresses, width, full_warp)
+        groups, paired = _merge(addresses, width, full_warp, one_pairing)
     phases = []
     for group in groups:
         lanes = tuple(lane for lane in group if addresses[lane] is not None)
@@ -193,22 +196,43 @@ def _async_copy(
     # Through L1, a copy writes the lanes that read one global line together, each lane on
     # its own. A bank serves one lane per wavefront, also when lanes share an address, and
     # lanes that read the same bytes take turns.
-    lines: dict[int, list[dict[int, int]]] = {}
-    for lane in _active(addresses, _ALL_LANES):
-        source = sources[lane]
-        address = width * lane if source is None else source
-        turns = lines.setdefault(address // WAVEFRONT_BYTES, [])
-        free = next((turn for turn in turns if address not in turn), None)
+    active = _active(addresses, _ALL_LANES)
+    zeros = _joining_zeros(active, width, sources, zero_pass)
+    reads = {
+        lane: width * lane if (source := sources[lane]) is None else source
+        for lane in active
+        if lane not in zeros
+    }
+    lines: dict[tuple[str, int], list[list[int]]] = {}
+    for lane in active:
+        if lane in zeros:
+            # A lane that fills zeros reads no bytes and joins the first turn of its line.
+            lines.setdefault(_line_of(lane, active, zeros, sources), [[]])[0].append(lane)
+            continue
+        address = reads[lane]
+        turns = lines.setdefault(("line", address // WAVEFRONT_BYTES), [])
+        free = next((turn for turn in turns if address not in map(reads.get, turn)), None)
         if free is None:
-            free = {}
+            free = []
             turns.append(free)
-        free[address] = lane
+        free.append(lane)
     phases = [
-        _lane_phase(addresses, tuple(sorted(turn.values())), width)
+        _lane_phase(addresses, tuple(sorted(turn)), width)
         for turns in lines.values()
         for turn in turns
     ]
     return _with_ideal(addresses, width, tuple(phases))
+
+
+def _joining_zeros(
+    active: tuple[int, ...], width: int, sources: tuple[int | None, ...], zero_pass: bool
+) -> set[int]:
+    # Without a zero pass, a 16-byte lane that fills zeros through L1 writes with the lanes of
+    # the nearest data lane among its eight, or with its eight when none of them reads.
+    zeros = {lane for lane in active if sources[lane] is None}
+    if zero_pass or width != async_copy.ROW_BYTES or len(zeros) == len(active):
+        return set()
+    return zeros
 
 
 def _async_copy_rows(
@@ -243,11 +267,16 @@ def _zero_groups(
         return []
     groups: dict[tuple[str, int], list[int]] = {}
     for lane in active:
-        reader = lane if lane not in zeros else _nearest_reader(lane, active, zeros, sources)
-        source = sources[reader] if reader is not None else None
-        key = ("quarter", lane // 8) if source is None else ("line", source // WAVEFRONT_BYTES)
-        groups.setdefault(key, []).append(lane)
+        groups.setdefault(_line_of(lane, active, zeros, sources), []).append(lane)
     return [tuple(lanes) for lanes in groups.values()]
+
+
+def _line_of(
+    lane: int, active: tuple[int, ...], zeros: set[int], sources: tuple[int | None, ...]
+) -> tuple[str, int]:
+    reader = lane if lane not in zeros else _nearest_reader(lane, active, zeros, sources)
+    source = sources[reader] if reader is not None else None
+    return ("quarter", lane // 8) if source is None else ("line", source // WAVEFRONT_BYTES)
 
 
 def _nearest_reader(
@@ -339,8 +368,13 @@ def _zero_pass(arch: str) -> bool:
     return major is None or major < _CONSUMER_BLACKWELL_MAJOR
 
 
+def _one_pairing(arch: str) -> bool:
+    major = _major(arch)
+    return major is not None and major >= _CONSUMER_BLACKWELL_MAJOR
+
+
 def _merge(
-    addresses: tuple[int | None, ...], width: int, full_warp: bool
+    addresses: tuple[int | None, ...], width: int, full_warp: bool, one_pairing: bool
 ) -> tuple[tuple[tuple[int, ...], ...], bool]:
     if full_warp:
         return _merge_full_warp(addresses, width)
@@ -352,7 +386,7 @@ def _merge(
     for span in _MERGE_SPANS[width]:
         if not _active(addresses, span):
             continue
-        if _fits(addresses, span, width) and _span_merges(addresses, width, span):
+        if _fits(addresses, span, width) and _span_merges(addresses, width, span, one_pairing):
             groups.append(span)
             paired = True
         else:
@@ -360,12 +394,16 @@ def _merge(
     return tuple(groups), paired
 
 
-def _span_merges(addresses: tuple[int | None, ...], width: int, span: tuple[int, ...]) -> bool:
+def _span_merges(
+    addresses: tuple[int | None, ...], width: int, span: tuple[int, ...], one_pairing: bool
+) -> bool:
     # The first half-warp of a 16-byte load merges freely while lane 31 is idle. The second
     # half-warp, and the whole warp of an 8-byte load, merge under one pairing of all lanes.
     if width == 16 and span == _HALVES[0]:
         if addresses[_LAST_LANE] is None:
             return True
+        if one_pairing:
+            return _pairs(addresses, span)
         blocks = [block for block in _FOURS if block[0] in span]
         return all(_slots(addresses, block) <= _SLOT_LIMIT for block in blocks) and _strict(
             addresses, blocks

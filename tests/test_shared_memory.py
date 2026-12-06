@@ -413,6 +413,82 @@ def test_a_copy_on_the_rtx_5070_writes_its_zero_lanes_with_its_data(zeros):
     assert (result.wavefronts, result.ideal) == (4, 4)
 
 
+# The shared rows of the copies of a cuDNN convolution, in 16-byte units.
+CONVOLUTION_ROWS = [0, 1, 2, 3, 4, 5, 6, 7, 81, 80, 83, 82, 85, 84, 87, 86]
+CONVOLUTION_ROWS += [162, 163, 160, 161, 166, 167, 164, 165, 243, 242, 241, 240, 247, 246, 245, 244]
+CONVOLUTION_LAYOUT = [8 * (lane // 4) + lane % 4 for lane in range(WARP_SIZE)]
+
+
+@pytest.mark.parametrize(
+    ("rows", "layout", "zeros", "wavefronts"),
+    [
+        (CONVOLUTION_ROWS, CONVOLUTION_LAYOUT, [], 8),
+        (CONVOLUTION_ROWS, CONVOLUTION_LAYOUT, [0, 1, 2, 3], 7),
+        (CONVOLUTION_ROWS, CONVOLUTION_LAYOUT, [12, 13, 14, 15], 7),
+        (list(range(WARP_SIZE)), list(range(WARP_SIZE)), list(range(0, WARP_SIZE, 2)), 4),
+        (list(range(WARP_SIZE)), list(range(WARP_SIZE)), list(range(8, 16)), 4),
+        (
+            list(range(WARP_SIZE)),
+            [8 * lane for lane in range(WARP_SIZE)],
+            list(range(0, WARP_SIZE, 2)),
+            16,
+        ),
+    ],
+)
+def test_a_copy_through_l1_on_the_rtx_5070_writes_a_zero_lane_with_its_nearest_data_lane(
+    rows, layout, zeros, wavefronts
+):
+    # Nsight Compute counts these wavefronts whatever global address the zero lanes get.
+    sources = [None if lane in zeros else (1 << 40) + 16 * unit for lane, unit in enumerate(layout)]
+    result = shared_memory.analyze(
+        [16 * row for row in rows],
+        16,
+        store=True,
+        arch="sm_120",
+        opcode="LDGSTS.E.LTC128B.128",
+        sources=sources,
+    )
+    assert (result.wavefronts, result.ideal) == (wavefronts, 4)
+
+
+def test_only_the_rtx_5070_joins_the_zero_lanes_of_a_copy_through_l1_to_its_data_lanes():
+    sources = [None if lane == 0 else (1 << 40) + 16 * lane for lane in range(WARP_SIZE)]
+    copy = {"store": True, "opcode": "LDGSTS.E.LTC128B.128", "sources": sources}
+    rows = [16 * lane for lane in range(WARP_SIZE)]
+    assert shared_memory.analyze(rows, 16, arch="sm_89", **copy).wavefronts == 5
+    assert shared_memory.analyze(rows, 16, arch="sm_120", **copy).wavefronts == 4
+
+
+def _rows_of(assignment):
+    return [None if lane not in assignment else 16 * assignment[lane] for lane in range(WARP_SIZE)]
+
+
+@pytest.mark.parametrize(
+    ("assignment", "rtx_5070", "rtx_4060"),
+    [
+        ({3: 0, 7: 0, 11: 0, 15: 0, 19: 3, 23: 3, 27: 3, 31: 3}, 3, None),
+        ({0: 0, 8: 0, 31: 2}, 3, 2),
+        ({7: 0, 15: 0, 31: 1}, 3, 2),
+        ({2: 0, 3: 0, 6: 0, 7: 0, 10: 0, 11: 0, 14: 0, 15: 0, 31: 3}, 2, None),
+        (
+            {4: 0, 5: 0, 8: 0, 10: 0, 12: 0, 14: 0, 24: 0, 25: 0, 27: 1, 28: 0, 30: 0, 31: 0},
+            3,
+            None,
+        ),
+        ({3: 0, 7: 0, 11: 0, 15: 0, 19: 3, 23: 3, 27: 3, 30: 3}, 2, None),
+    ],
+)
+def test_with_lane_31_active_the_rtx_5070_merges_the_first_half_warp_only_under_one_pairing(
+    assignment, rtx_5070, rtx_4060
+):
+    # Nsight Compute counts on the RTX 5070, and on the RTX 4060 where it was measured there.
+    # Lane 31 is idle in the last pattern.
+    addresses = _rows_of(assignment)
+    assert shared_memory.analyze(addresses, 16, arch="sm_120").wavefronts == rtx_5070
+    if rtx_4060 is not None:
+        assert shared_memory.analyze(addresses, 16, arch="sm_89").wavefronts == rtx_4060
+
+
 @pytest.mark.parametrize(
     ("addresses", "opcode", "wavefronts", "ideal"),
     [

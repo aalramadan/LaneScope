@@ -1,6 +1,7 @@
 import json
 import re
 import zipfile
+from typing import Any
 
 import numpy as np
 import pytest
@@ -151,6 +152,12 @@ def test_load_names_a_missing_column(tmp_path):
         ('{"format": 1, "origin_files": ["/a.cuh"], "origins": {"0x10": [0]}}', "origins must"),
         ('{"format": 1, "origin_files": ["/a.cuh"], "origins": {"0x10": [true, 9]}}', "origins"),
         ('{"format": 1, "origin_text": [{"9": 1}]}', "origin_text must hold"),
+        ('{"format": 1, "opcodes": {"pc16": "LDS"}}', "opcodes must map PC text"),
+        ('{"format": 1, "opcodes": {"16": "LDS"}}', "opcodes must map PC text"),
+        ('{"format": 1, "opcodes": {"0X10": "LDS"}}', "opcodes must map PC text"),
+        ('{"format": 1, "lines": {"16": 5}}', "lines must map PC text"),
+        ('{"format": 1, "origin_files": ["/a.cuh"], "origins": {"x10": [0, 9]}}', "origins must"),
+        ('{"format": 1, "listing": "yes"}', "listing must be true or false"),
     ],
 )
 def test_load_rejects_malformed_metadata(tmp_path, metadata, message):
@@ -215,6 +222,35 @@ def test_columns_with_values_that_do_not_fit_are_rejected(column, values, messag
     columns[column] = values
     with pytest.raises(ValueError, match=message):
         Trace(**columns)
+
+
+def test_the_constructor_rejects_an_opcode_key_that_is_no_pc_text():
+    with pytest.raises(ValueError, match="opcodes must map PC text"):
+        Trace.from_accesses([make_access(contiguous())], {"opcodes": {"pc16": "LDS"}})
+
+
+def test_from_accesses_takes_numpy_integers():
+    addresses = np.arange(WARP_SIZE, dtype=np.uint64) * np.uint64(4)
+    # Access declares int fields, while callers pass the NumPy integers of their arrays.
+    width: Any = np.int64(4)
+    pc: Any = np.uint64(0x10)
+    built = Trace.from_accesses([make_access(addresses, width, pc)])
+    expected = Trace.from_accesses([make_access(contiguous())])
+    for name in COLUMNS:
+        assert np.array_equal(getattr(built, name), getattr(expected, name))
+
+
+@pytest.mark.parametrize("value", [np.bool_(True), np.float64(4.0)])
+def test_from_accesses_rejects_numpy_values_that_are_no_integers(value):
+    with pytest.raises(ValueError, match="column width needs integers"):
+        Trace.from_accesses([Access(0x10, Space.SHARED, Kind.LOAD, value, tuple(contiguous()))])
+
+
+@pytest.mark.parametrize(
+    ("metadata", "listing"), [({"listing": True}, True), ({"listing": False}, False), ({}, None)]
+)
+def test_listing_tells_whether_the_recorder_read_the_instruction_listing(metadata, listing):
+    assert Trace.from_accesses([make_access(contiguous())], metadata).listing is listing
 
 
 def test_negative_pc_of_an_access_is_rejected():

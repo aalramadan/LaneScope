@@ -52,6 +52,31 @@ def test_accesses_of_one_warp_alone_tell_nothing_about_the_input_values():
     assert flagged(rows) == set()
 
 
+def stride_sweep(warps):
+    """Return a trace in which each warp reads tile[lane * stride] for the strides 1 to 16."""
+    rows = [
+        Access(
+            0x40,
+            Space.SHARED,
+            Kind.LOAD,
+            4,
+            tuple(4 * stride * lane for lane in range(WARP_SIZE)),
+            0,
+            warp,
+        )
+        for stride in range(1, 17)
+        for warp in range(warps)
+    ]
+    return Trace.from_accesses(rows, {"kernel": "stride_sweep"})
+
+
+@pytest.mark.parametrize("warps", [1, 2, 3, 4])
+def test_a_stride_sweep_that_a_loop_sets_never_follows_the_input_values(warps):
+    trace = stride_sweep(warps)
+    assert len(count_instructions(trace)[0].excess_counts) >= 3
+    assert flagged(trace) == set()
+
+
 def test_explain_marks_the_instruction_and_gives_the_excess_of_its_warps():
     records = trace_reports.explain(demos.histogram_trace())["instructions"]
     atomic = next(record for record in records if record["pc"] == hex(demos.PC_ADD_BIN))

@@ -3,6 +3,7 @@ import enum
 import functools
 import json
 import pathlib
+import re
 import tokenize
 import zipfile
 import zlib
@@ -29,6 +30,8 @@ ARCHIVE_ERRORS = (
 
 _LANE_BITS = np.uint64(1) << np.arange(WARP_SIZE, dtype=np.uint64)
 _TEXT_FIELDS = ("kernel", "arch")
+# The metadata keys a PC as f"{pc:#x}" does, which a lookup of the PC repeats.
+_PC_TEXT = re.compile(r"0x[0-9a-f]+")
 
 
 class Space(enum.IntEnum):
@@ -187,6 +190,15 @@ class Trace:
         """Return the SASS opcode that the metadata keeps for a PC, or an empty string."""
         return str(self.metadata.get("opcodes", {}).get(f"{pc:#x}", ""))
 
+    @property
+    def listing(self) -> bool | None:
+        """Return whether the recorder read the instruction listing, or None for older traces.
+
+        Without the listing, the opcodes stay unknown, and ldmatrix, cp.async, and shared
+        atomics count by the rules of plain loads and stores.
+        """
+        return self.metadata.get("listing")
+
     @functools.cached_property
     def copy_partners(self) -> dict[int, int]:
         """Return, for each row of a cp.async, the row of the other side of the same copy.
@@ -283,7 +295,9 @@ def _column(name: str, values: Any, dtype: type[np.unsignedinteger]) -> np.ndarr
     if array.size == 0:
         return array.astype(dtype)
     if array.dtype == object:
-        integral = all(isinstance(v, int) and not isinstance(v, bool) for v in array.flat)
+        integral = all(
+            isinstance(v, int | np.integer) and not isinstance(v, bool) for v in array.flat
+        )
     else:
         # NumPy counts time deltas as integers, which no column of a trace holds.
         integral = array.dtype.kind in "iu"
@@ -352,16 +366,22 @@ def _check_metadata(metadata: Any) -> None:
         raise ValueError("metadata field source must be a list of lines")
     lines = metadata.get("lines", {})
     if not isinstance(lines, dict) or not all(
-        isinstance(pc, str) and isinstance(line, int) and not isinstance(line, bool)
+        _is_pc_text(pc) and isinstance(line, int) and not isinstance(line, bool)
         for pc, line in lines.items()
     ):
         raise ValueError("metadata field lines must map PC text such as 0x120 to line numbers")
     opcodes = metadata.get("opcodes", {})
     if not isinstance(opcodes, dict) or not all(
-        isinstance(pc, str) and isinstance(opcode, str) for pc, opcode in opcodes.items()
+        _is_pc_text(pc) and isinstance(opcode, str) for pc, opcode in opcodes.items()
     ):
         raise ValueError("metadata field opcodes must map PC text such as 0x120 to SASS opcodes")
+    if not isinstance(metadata.get("listing", False), bool):
+        raise ValueError("metadata field listing must be true or false")
     _check_origins(metadata)
+
+
+def _is_pc_text(pc: Any) -> bool:
+    return isinstance(pc, str) and _PC_TEXT.fullmatch(pc) is not None
 
 
 def _check_origins(metadata: dict) -> None:
@@ -370,7 +390,7 @@ def _check_origins(metadata: dict) -> None:
         raise ValueError("metadata field origin_files must be a list of paths")
     origins = metadata.get("origins", {})
     if not isinstance(origins, dict) or not all(
-        isinstance(pc, str)
+        _is_pc_text(pc)
         and isinstance(place, list)
         and len(place) == 2
         and all(isinstance(value, int) and not isinstance(value, bool) for value in place)

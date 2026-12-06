@@ -1,6 +1,7 @@
 import random
 
 import numpy as np
+import pytest
 
 from lanescope import demos
 from lanescope.model import counters
@@ -203,3 +204,20 @@ def test_count_gives_the_counters_of_a_row_by_row_sum_on_every_gallery_trace():
             for key, total in expected.items()
         }, name
         assert list(found) == sorted(found)
+
+
+@pytest.mark.parametrize(
+    ("space", "metadata", "lacking"),
+    [
+        (Space.SHARED, {"listing": False}, True),
+        (Space.SHARED, {"listing": True, "opcodes": {"0x40": "LDSM.16.M88.4"}}, False),
+        (Space.SHARED, {}, False),
+        (Space.GLOBAL, {"listing": False}, False),
+    ],
+)
+def test_a_trace_without_its_listing_counts_its_shared_accesses_without_the_opcode_rules(
+    space, metadata, lacking
+):
+    rows = tuple(16 * lane for lane in range(WARP_SIZE))
+    trace = Trace.from_accesses([Access(0x40, space, Kind.LOAD, 16, rows)], metadata)
+    assert counters.lacks_opcode_rules(trace) is lacking

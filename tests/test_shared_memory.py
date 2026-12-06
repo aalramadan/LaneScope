@@ -413,6 +413,57 @@ def test_a_copy_on_the_rtx_5070_writes_its_zero_lanes_with_its_data(zeros):
     assert (result.wavefronts, result.ideal) == (4, 4)
 
 
+# Global layouts of a copy in 16-byte units: contiguous, reversed within each line, lane
+# pairs swapped, one line per lane, and four lines 4096 bytes apart.
+COPY_LAYOUTS = {
+    "contiguous": list(range(WARP_SIZE)),
+    "reversed": [8 * (lane // 8) + 7 - lane % 8 for lane in range(WARP_SIZE)],
+    "pairs-swapped": [lane ^ 1 for lane in range(WARP_SIZE)],
+    "stride-128": [8 * lane for lane in range(WARP_SIZE)],
+    "tile": [256 * (lane // 8) + lane % 8 for lane in range(WARP_SIZE)],
+}
+
+
+@pytest.mark.parametrize(
+    ("layout", "zeros", "wavefronts"),
+    [
+        ("contiguous", [0], 4),
+        ("contiguous", list(range(0, WARP_SIZE, 2)), 4),
+        ("reversed", [0, 1, 2, 3], 4),
+        ("reversed", list(range(24, 32)), 4),
+        ("pairs-swapped", [0], 4),
+        ("stride-128", list(range(0, WARP_SIZE, 2)), 32),
+        ("tile", [lane for lane in range(WARP_SIZE) if lane % 8 >= 6], 4),
+    ],
+)
+def test_a_copy_on_the_rtx_5070_writes_a_zero_lane_where_the_layout_of_its_data_lanes_puts_it(
+    layout, zeros, wavefronts
+):
+    # Nsight Compute counts these wavefronts when each zero lane gets the address of the layout.
+    sources = [
+        None if lane in zeros else (1 << 40) + 16 * unit
+        for lane, unit in enumerate(COPY_LAYOUTS[layout])
+    ]
+    result = shared_memory.analyze(
+        [16 * lane for lane in range(WARP_SIZE)],
+        16,
+        store=True,
+        arch="sm_120",
+        opcode="LDGSTS.E.BYPASS.128",
+        sources=sources,
+    )
+    assert (result.wavefronts, result.ideal) == (wavefronts, 4)
+
+
+def test_only_the_rtx_5070_places_the_zero_lanes_of_a_bypassing_copy_by_its_data_lanes():
+    sources = [None if lane == 0 else (1 << 40) + 16 * lane for lane in range(WARP_SIZE)]
+    copy = {"store": True, "opcode": "LDGSTS.E.BYPASS.128", "sources": sources}
+    rows = [16 * lane for lane in range(WARP_SIZE)]
+    # The RTX 4060 writes every lane in a pass of zeros before the data lanes.
+    assert shared_memory.analyze(rows, 16, arch="sm_89", **copy).wavefronts == 9
+    assert shared_memory.analyze(rows, 16, arch="sm_120", **copy).wavefronts == 4
+
+
 # The shared rows of the copies of a cuDNN convolution, in 16-byte units.
 CONVOLUTION_ROWS = [0, 1, 2, 3, 4, 5, 6, 7, 81, 80, 83, 82, 85, 84, 87, 86]
 CONVOLUTION_ROWS += [162, 163, 160, 161, 166, 167, 164, 165, 243, 242, 241, 240, 247, 246, 245, 244]

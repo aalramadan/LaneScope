@@ -67,3 +67,30 @@ def test_each_global_line_and_each_shared_line_take_wavefronts_of_their_own():
 def test_lanes_that_read_separate_global_sectors_write_one_row_per_wavefront():
     apart = [32 * lane for lane in range(WARP_SIZE)]
     assert wavefronts(first_group(range(8)), apart) == 8
+
+
+def test_a_zero_lane_takes_the_stride_of_the_data_lanes():
+    sources = [None if lane in (0, 5) else 1000 + 128 * lane for lane in range(WARP_SIZE)]
+    found = async_copy.layout_sources(sources, [16 * lane for lane in range(WARP_SIZE)])
+    assert found[0] == 1000 and found[5] == 1000 + 128 * 5
+
+
+def test_a_zero_group_takes_the_spacing_of_the_other_groups_of_eight():
+    reversed_lines = [4096 + 128 * (lane // 8) + 16 * (7 - lane % 8) for lane in range(WARP_SIZE)]
+    sources = [None if lane >= 24 else address for lane, address in enumerate(reversed_lines)]
+    found = async_copy.layout_sources(sources, [16 * lane for lane in range(WARP_SIZE)])
+    assert list(found) == reversed_lines
+
+
+def test_a_zero_lane_without_a_partner_continues_the_nearest_data_lane_of_its_eight():
+    swapped = [4096 + 16 * (lane ^ 1) for lane in range(WARP_SIZE)]
+    sources = [None if lane % 2 == 0 else address for lane, address in enumerate(swapped)]
+    found = async_copy.layout_sources(sources, [16 * lane for lane in range(WARP_SIZE)])
+    assert found[:4] == (4080, 4096, 4112, 4128)
+
+
+def test_idle_lanes_and_copies_without_data_lanes_keep_no_source():
+    rows = [16 * lane if lane < 8 else None for lane in range(WARP_SIZE)]
+    assert async_copy.layout_sources([None] * WARP_SIZE, rows) == (None,) * WARP_SIZE
+    found = async_copy.layout_sources([0] + [None] * (WARP_SIZE - 1), rows)
+    assert found[:8] == tuple(16 * lane for lane in range(8)) and found[8:] == (None,) * 24

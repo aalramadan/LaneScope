@@ -180,19 +180,61 @@ def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
 
 # Nsight Compute 2026.4.0.10 counts of stmatrix and of the 64-bit shared exchange and
 # compare-and-swap on an RTX 5070 Laptop GPU (sm_120), from fixed and random lane patterns,
-# and of probes of 16-byte cp.async through L1 whose lanes fill zeros, with None as the
-# source of each such lane as the recorder sees it. The loads of the compare-and-swap loops
-# that build the other 64-bit atomics stay out, since the number of their turns changes from
-# run to run.
+# and of probes of 16-byte cp.async through L1 and past it whose lanes fill zeros, with
+# None as the source of each such lane as the recorder sees it. The loads of the
+# compare-and-swap loops that build the other 64-bit atomics stay out, since the number of
+# their turns changes from run to run.
 RTX_5070 = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
 )
 
 # Copies through L1 whose groups of eight lanes read parts of separate global lines.
-RTX_5070_KNOWN_MISSES = {
+RTX_5070_PARTIAL_LINE_MISSES = {
     "probe-5/copyl1l2-d-contig-rows-alternate-halves",
     "probe-5/copyl1l2-d-contig-rows-three-quarters",
 }
+# Copies that bypass L1 whose zero lanes read a global address that the recorder never sees,
+# since Compute Sanitizer reports none for them. The model places such a lane by the layout
+# of the data lanes, while these copies give it an address far away, clamped to the start of
+# the buffer, or within a permuted line where no other group of eight shows its place.
+RTX_5070_HIDDEN_ADDRESS_MISSES = {
+    "probe-1/a-contig-far-lane-0",
+    "probe-1/a-contig-far-lanes-0-3",
+    "probe-1/a-contig-far-even",
+    "probe-1/a-contig-far-lane-7",
+    "probe-1/a-contig-far-lanes-8-15",
+    "probe-1/a-global-reversed-even",
+    "probe-1/a-global-pairs-swapped-even",
+    "probe-2/a2-reversed-column-tail",
+    "probe-2/a2-reversed-column-head",
+    "probe-2/a2-contig-rows-24-31-clamped",
+    "probe-2/a2-tile-rows-24-31-clamped",
+    "probe-2/a2-contig-column-tail-clamped",
+    "probe-2/a2-tile-column-tail-clamped",
+    "probe-2/a2-contig-lane-31-clamped",
+    "probe-2/a2-tile-lane-31-clamped",
+    "probe-2/a2-random-8-reversed",
+    "probe-2/a2-random-14-swapped",
+    "probe-2/a2-random-16-swapped",
+    "probe-2/a2-random-19-swapped",
+    "probe-2/a2-random-20-reversed",
+    "probe-2/a2-random-24-reversed",
+    "probe-2/a2-random-27-swapped",
+    "probe-3/c-contig-column-tail-clamped-zeros",
+    "probe-3/c-contig-rows-24-31-clamped-zeros",
+    "probe-3/c-tile-column-tail-clamped-zeros",
+    "probe-3/c-tile-rows-24-31-clamped-zeros",
+    "probe-5/copyl2-a-contig-far-even",
+}
+# Copies that bypass L1 whose eight lanes read the same 16 bytes as lane 0, with data in
+# every lane, which take two wavefronts more than the model gives.
+RTX_5070_REPEATED_SOURCE_MISSES = {
+    "probe-3/c-contig-column-tail-clamped-data",
+    "probe-3/c-tile-column-tail-clamped-data",
+}
+RTX_5070_KNOWN_MISSES = (
+    RTX_5070_PARTIAL_LINE_MISSES | RTX_5070_HIDDEN_ADDRESS_MISSES | RTX_5070_REPEATED_SOURCE_MISSES
+)
 
 
 def rtx_5070_cases():

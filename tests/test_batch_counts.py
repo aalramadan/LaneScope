@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from lanescope import demos
-from lanescope.model import batch_counts, global_memory
+from lanescope.model import batch_counts, counters, global_memory
 from lanescope.model.counters import count_instructions, count_row, instruction_key
 from lanescope.trace import WARP_SIZE, WIDTHS, Access, Kind, Space, Trace
 
@@ -231,6 +231,16 @@ def test_generated_traces_hold_every_rule_of_the_model(trace):
     assert (trace.addr[trace.active()] >= np.uint64(1 << 63)).any()
     copies = {(int(trace.cta[row]), int(trace.warp[row])) for row in trace.copy_partners}
     assert len(copies) > 1
+    if trace.metadata.get("arch") == "sm_120":
+        guessed = counters.guessed_source_instructions(trace)
+        mixed = [
+            row
+            for row, sources in trace.copy_sources.items()
+            if instruction_key(trace, row) in guessed
+            and None in sources
+            and any(source is not None for source in sources)
+        ]
+        assert len(mixed) > 20
 
 
 def test_instruction_counts_equal_the_scalar_model_summed_over_their_rows(trace):

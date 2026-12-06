@@ -109,6 +109,25 @@ def lacks_opcode_rules(trace: Trace) -> bool:
     return trace.listing is False and bool((trace.space == Space.SHARED).any())
 
 
+def guessed_source_instructions(trace: Trace) -> set[InstructionKey]:
+    """Return the instructions whose counts rest on a guessed global address of a zero lane."""
+    arch = str(trace.metadata.get("arch", ""))
+    guessing: dict[InstructionKey, bool] = {}
+    found: set[InstructionKey] = set()
+    for row, sources in trace.copy_sources.items():
+        key = instruction_key(trace, row)
+        if key not in guessing:
+            guessing[key] = shared_memory.guesses_zero_sources(trace.opcode(key[0]), key[3], arch)
+        if key in found or not guessing[key]:
+            continue
+        lanes = trace.lane_addresses(row)
+        if any(
+            lane is not None and source is None for lane, source in zip(lanes, sources, strict=True)
+        ):
+            found.add(key)
+    return found
+
+
 def row_keys(trace: Trace) -> np.ndarray:
     """Return a key per row. Rows with equal keys belong to one instruction and count alike."""
     active = trace.active()

@@ -146,6 +146,14 @@ def analyze_row(trace: Trace, row: int) -> SharedAccess:
     )
 
 
+def guesses_zero_sources(opcode: str, width: int, arch: str) -> bool:
+    """Return whether the count of a cp.async rests on a guessed address for its zero lanes."""
+    # Only a 16-byte copy that bypasses L1 without a zero pass writes such a lane where its
+    # unrecorded global address puts it.
+    bypass = opcode.split(".")[0] == _ASYNC_COPY_OPCODE and "BYPASS" in opcode
+    return bypass and width == async_copy.ROW_BYTES and not _zero_pass(arch)
+
+
 def words(address: int, width: int) -> range:
     """Return the indices of the 4-byte words that one lane's access covers."""
     return range(address // WORD_BYTES, (address + width - 1) // WORD_BYTES + 1)
@@ -239,7 +247,10 @@ def _async_copy_rows(
     addresses: tuple[int | None, ...], sources: tuple[int | None, ...], zero_pass: bool
 ) -> SharedAccess:
     active = _active(addresses, _ALL_LANES)
-    # Without a zero pass, a lane that fills zeros writes its row like a lane with data.
+    # Without a zero pass, a lane that fills zeros writes its row like a lane with data, at
+    # the global address that the layout of the data lanes gives it.
+    if not zero_pass:
+        sources = async_copy.layout_sources(sources, addresses)
     zeros = {lane for lane in active if sources[lane] is None} if zero_pass else set()
     first: dict[int | None, int] = {}
     for lane in active:

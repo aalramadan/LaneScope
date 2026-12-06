@@ -221,3 +221,36 @@ def test_a_trace_without_its_listing_counts_its_shared_accesses_without_the_opco
     rows = tuple(16 * lane for lane in range(WARP_SIZE))
     trace = Trace.from_accesses([Access(0x40, space, Kind.LOAD, 16, rows)], metadata)
     assert counters.lacks_opcode_rules(trace) is lacking
+
+
+def copy_trace(arch, opcode, reads):
+    """Return the global and shared rows of one 16-byte cp.async into consecutive rows."""
+    rows = tuple(16 * lane for lane in range(WARP_SIZE))
+    accesses = [Access(0x40, Space.SHARED, Kind.STORE, 16, rows)]
+    if reads is not None:
+        accesses.insert(0, Access(0x40, Space.GLOBAL, Kind.LOAD, 16, reads))
+    return Trace.from_accesses(accesses, {"arch": arch, "opcodes": {"0x40": opcode}})
+
+
+DATA_LANES = tuple(4096 + 16 * lane for lane in range(WARP_SIZE))
+ZERO_LANE_0 = (None, *DATA_LANES[1:])
+
+
+@pytest.mark.parametrize(
+    ("arch", "opcode", "reads", "guessed"),
+    [
+        ("sm_120", "LDGSTS.E.BYPASS.128", ZERO_LANE_0, True),
+        ("sm_120", "LDGSTS.E.BYPASS.LTC128B.128", ZERO_LANE_0, True),
+        ("sm_120", "LDGSTS.E.BYPASS.128", None, True),
+        ("sm_120", "LDGSTS.E.BYPASS.128", DATA_LANES, False),
+        ("sm_120", "LDGSTS.E.128", ZERO_LANE_0, False),
+        ("sm_89", "LDGSTS.E.BYPASS.128", ZERO_LANE_0, False),
+    ],
+)
+def test_the_counts_of_a_copy_rest_on_a_guess_where_the_rtx_5070_hides_a_zero_lane_address(
+    arch, opcode, reads, guessed
+):
+    trace = copy_trace(arch, opcode, reads)
+    found = counters.guessed_source_instructions(trace)
+    shared = (0x40, int(Space.SHARED), int(Kind.STORE), 16)
+    assert found == ({shared} if guessed else set())

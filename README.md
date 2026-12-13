@@ -13,7 +13,7 @@
 
 </div>
 
-LaneScope records the memory accesses of a running CUDA program, shows which threads collide in shared memory, and ranks the padding or swizzle that removes each conflict.
+LaneScope records the memory accesses of a running CUDA program, shows which threads collide in shared memory, and ranks the padding or swizzle that removes each conflict. For Tensor Processing Units (TPUs), `lanescope tpu` reports the estimated cycles, spills, and memory use of a Pallas kernel on a machine without a TPU and ranks its block sizes.
 
 ## 🌐 Live Demo
 
@@ -47,6 +47,7 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | 🚦 Launch check | For each fix, whether the kernel still launches with as many thread blocks per streaming multiprocessor (SM), from its shared memory, threads, and registers |
 | ⚖️ Before and after | Two recordings side by side, with the passes and the time of each kernel before and after a fix |
 | ⏱️ Kernel times | The time of each kernel in a run without the recorder, beside its conflicts |
+| 🧮 TPU mode | The estimated cycles, spills, on-chip memory, and busiest source lines of a Pallas kernel for a TPU, compiled without a TPU, with its block sizes ranked |
 | 🔌 No rebuild | Any CUDA program, including the Triton kernels that PyTorch compiles |
 | 🖥️ Three interfaces | A browser GUI, a command line, and a Model Context Protocol (MCP) server for coding agents |
 | 🎮 Tested GPUs | Counts checked against Nsight Compute on an RTX 4060 and an RTX 5070 Laptop GPU |
@@ -68,6 +69,7 @@ cd LaneScope
 pip install .                # analysis, command line, and GUI
 pip install ".[gpu]"         # recording and timing on an NVIDIA GPU
 pip install ".[gpu-cuda13]"  # the same with the CUDA 13 tools, as on RTX 50 GPUs
+pip install ".[tpu]"         # the TPU mode, with JAX and the TPU compiler
 ```
 
 > [!TIP]
@@ -231,6 +233,70 @@ The padding removes every extra pass of the transpose and makes it 1.20 times fa
 > [!TIP]
 > Time the two recordings in one `lanescope time` call, which runs them in turns. Kernel times depend on the clock frequency of the GPU. A laptop lowers that frequency to save power. In such a state of the same laptop, the transpose took 2.75 ms before the padding and 1.85 ms after, 1.49 times faster. Times from two separate calls therefore do not compare.
 
+### 🧮 Tune a TPU Kernel
+
+A TPU has no warps. Instead, its compiler schedules every instruction ahead of time. The cost of a TPU kernel comes from the number of bundles, the groups of instructions that the TPU issues in one cycle, from the vector registers that spill to memory, and from the size of the blocks in the on-chip vector memory (VMEM). `lanescope tpu` compiles the Pallas kernels of a JAX function for a chosen TPU through libtpu, the TPU compiler of JAX, and reads the files that the compiler writes. The compile needs no TPU and takes one to three seconds per setting. `--chip` takes v4, v5e, v5p, v6e, or tpu7x, with v5e as the default.
+
+The file of a kernel defines the function `kernel` and the list `inputs` with the shape and data type of each argument. Each keyword argument with a default, such as the block sizes `bm`, `bk`, and `bn` of `examples/tpu_matmul.py`, is a setting that `--set` fixes and `--try` varies. The command `lanescope tpu check` shows the current setting, the defaults of the function with the `--set` values.
+
+```console
+$ lanescope tpu check examples/tpu_matmul.py --chip v5e
+examples/tpu_matmul.py:kernel for TPU v5e, compiled without a TPU in 1.3 s
+
+kernel.1
+  cycles     320,297 in 801 bundles, as the compiler estimates
+  registers  70 vector registers at the peak, 19 spill stores, 19 fills
+  units      MATMUL 49.7%, VSTORE 22.3%, VPOP 20.0%, VLOAD 17.5%, VALU 15.0% of their slots
+  VMEM       1.54 of 16.00 MiB (9.6%)
+    input 0            bf16[256,512]    0.50 MiB, 2 blocks
+    input 1            bf16[512,256]    0.50 MiB, 2 blocks
+    output 0           bf16[256,256]    0.25 MiB, 2 blocks
+    scratch            f32[256,256]     0.25 MiB
+    internal scratch                    0.04 MiB
+  lines      share of the bundles, instructions, and source line
+     69.2%  1,168  examples/tpu_matmul.py:14  total_ref[...] += jnp.dot(x_ref[...], y_ref[...…  vld 272, vadd 256, vpop 256
+      8.2%    128  examples/tpu_matmul.py:18  out_ref[...] = jnp.tanh(total_ref[...]).astype(…  vpop 64, vpack 32, vst 32
+      8.0%     64  examples/tpu_matmul.py:12  total_ref[...] = jnp.zeros_like(total_ref)  vst 64
+      0.2%      2  examples/tpu_matmul.py:10  @pl.when(pl.program_id(2) == 0)  sbr 1, scmp 1
+      0.2%      2  examples/tpu_matmul.py:16  @pl.when(pl.program_id(2) == pl.num_programs(2)…  sbr 1, scmp 1
+    417 instructions come from no source line
+  A line counts once in the compiled code, also in a branch that runs on some grid steps only.
+```
+
+The input and output blocks take two copies each, since Pallas loads the next block while the kernel computes on the current one. In the example, the line with `jnp.dot` has an instruction in 554 of the 801 bundles (69.2%). The compiler also adds 19 spill stores and 19 fills of vector registers.
+
+The command `lanescope tpu suggest` compiles every combination of the `--try` values, four at a time by default, and ranks the settings by their estimated cycles. The table always keeps the current setting. A setting whose blocks exceed the VMEM limit of the chip appears below the table.
+
+```console
+$ lanescope tpu suggest examples/tpu_matmul.py --try bm=256,512,1024 --try bk=512,2048 --try bn=256,512
+12 settings of examples/tpu_matmul.py:kernel for TPU v5e, compiled without a TPU in 9 s, 4 at a time
+
+rank    bm    bk   bn   cycles  vs current  spills  VMEM MiB
+   1   512  2048  512  141,975       2.26x   2,768     10.04
+   2  1024  2048  256  147,446       2.17x   3,304     12.04
+   3   512  2048  256  148,528       2.16x   1,386      7.04
+   4  1024   512  512  154,231       2.08x     856      7.04
+   5   256  2048  512  161,179       1.99x   1,095      7.04
+   6   512   512  512  161,261       1.99x     344      4.04
+   7   256  2048  256  180,849       1.77x     530      4.54
+   8  1024   512  256  186,570       1.72x     422      4.54
+   9   512   512  256  229,364       1.40x     166      2.54
+  10   256   512  512  230,772       1.39x      88      2.54
+  11   256   512  256  320,297     current      38      1.54
+1 setting exceeds the VMEM limit of 16.00 MiB: bm=1024 bk=2048 bn=512
+
+Fewest cycles: bm=512 bk=2048 bn=512, 2.26x the current setting by the estimate
+
+The cycles are estimates of the compiler's model, not timed runs. spills counts the stores and loads of the vector registers that the compiler moves to memory, and a setting with many of them may run slower than its estimate. vs current divides the cycles of the current setting by those of the row.
+Time the best settings on a TPU with lanescope tpu time.
+```
+
+The estimate of the compiler may favor settings that spill, since a spill can cost more on the chip than its model counts. In the example, the three settings with the fewest cycles hold between 1,386 and 3,304 spills, compared with 38 for the current setting. A spill may cost more on the chip than the model counts. Therefore, `lanescope tpu time` runs the settings on a machine with a TPU, with random inputs of the given shapes, and ranks them by their median time.
+
+```bash
+lanescope tpu time examples/tpu_matmul.py --try bm=256,512 --try bk=512,2048 --try bn=256,512
+```
+
 ### 🤖 Use with Coding Agents
 
 ```bash
@@ -269,6 +335,7 @@ Two projects merged a fix for conflicts that LaneScope found in their kernels.
 | `demo` | Writes the trace of a demo kernel |
 | `bench` | Runs the built-in test kernels and their timings |
 | `mcp` | Serves the analyses to coding agents |
+| `tpu` | Compiles the Pallas kernels of a JAX function for a TPU without a TPU, ranks their block sizes, and times them on a TPU |
 
 Run `lanescope <command> --help` for the options of each command.
 
@@ -290,6 +357,7 @@ On the RTX 4060, the swizzle that LaneScope ranks first makes its built-in trans
 - Linux or WSL2 with Python 3.11 or later
 - For recording and timing, `g++` and an NVIDIA GPU with a driver for CUDA 12.4 or later
 - Counts validated on an RTX 4060 and an RTX 5070 Laptop GPU. `lanescope validate` checks them on any other GPU.
+- For the TPU mode, the `tpu` extra. Only `lanescope tpu time` needs a TPU.
 
 ## 🗂️ Code Layout
 
@@ -303,6 +371,7 @@ These modules carry out the steps of How It Works.
 | 4 | `fixes/` | Tries paddings, swizzles, and column layouts on the recorded addresses, ranks them, and checks each against the launch limits |
 | 5 | `gui/`, `commands/`, `mcp_server.py` | Show the results |
 | 6 | `nsight/` | Checks the counts against Nsight Compute |
+| TPU | `tpu/` | Compiles Pallas kernels for a TPU without the chip, reads the cycles, spills, VMEM buffers, and source lines from the compiler files, and times the settings on a TPU |
 
 ## 🧑‍💻 Development
 

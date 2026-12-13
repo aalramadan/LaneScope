@@ -1,0 +1,7 @@
+hlo_op_estimate {
+  hlo_op_name: "kernel.1"
+  estimated_cycles: 320297
+  num_equivalent_hlos: 1
+  dma_instruction_type: DMA_INSTRUCTION_TYPE_LOCAL
+  scalar_inputs: 0
+}

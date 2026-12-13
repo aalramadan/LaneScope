@@ -1,0 +1,102 @@
+import importlib.util
+import json
+import pathlib
+import tempfile
+
+import pytest
+
+from lanescope import cli
+from lanescope.tpu import variant_runs
+
+EXAMPLE = str(pathlib.Path(__file__).parents[1] / "examples" / "tpu_matmul.py")
+needs_tpu_compiler = pytest.mark.skipif(
+    any(importlib.util.find_spec(name) is None for name in ("jax", "libtpu")),
+    reason="needs JAX and the TPU compiler, pip install 'lanescope[tpu]'",
+)
+
+
+def _leftover_folders():
+    return set(pathlib.Path(tempfile.gettempdir()).glob("lanescope-tpu-*"))
+
+
+def test_tpu_without_an_action_prints_its_help(capsys):
+    assert cli.main(["tpu"]) == 0
+    assert "check" in capsys.readouterr().out
+
+
+def test_suggest_needs_a_try(capsys):
+    assert cli.main(["tpu", "suggest", EXAMPLE]) == 2
+    assert "needs at least one --try" in capsys.readouterr().err
+
+
+def test_a_name_takes_set_or_try(capsys):
+    assert cli.main(["tpu", "suggest", EXAMPLE, "--set", "bm=128", "--try", "bm=256"]) == 2
+    assert "bm takes --set or --try, not both" in capsys.readouterr().err
+
+
+def test_a_malformed_try_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm"])
+    assert "bm is no NAME=VALUE" in capsys.readouterr().err
+
+
+def test_a_missing_tpu_compiler_names_the_install(monkeypatch, capsys):
+    monkeypatch.setattr(variant_runs.importlib.util, "find_spec", lambda name: None)
+
+    assert cli.main(["tpu", "check", EXAMPLE]) == 2
+    assert "pip install 'lanescope[tpu]'" in capsys.readouterr().err
+
+
+@needs_tpu_compiler
+def test_check_compiles_the_example_and_shows_its_buffers_and_lines(capsys, tmp_path):
+    before = _leftover_folders()
+
+    status = cli.main(
+        ["tpu", "check", EXAMPLE, "--chip", "v6e", "--json", str(tmp_path / "r.json")]
+    )
+
+    text = capsys.readouterr().out
+    assert status == 0
+    assert "for TPU v6e, compiled without a TPU" in text
+    assert "VMEM       1.5" in text and "of 32.00 MiB" in text
+    assert "input 0            bf16[256,512]" in text
+    assert "tpu_matmul.py:14" in text
+    result = json.loads((tmp_path / "r.json").read_text())
+    assert result["current"]["params"] == {"bm": 256, "bk": 512, "bn": 256}
+    assert result["current"]["kernels"][0]["cycles"] > 0
+    assert _leftover_folders() == before
+
+
+@needs_tpu_compiler
+def test_suggest_ranks_the_settings_and_names_those_that_exceed_vmem(capsys):
+    status = cli.main(
+        [
+            "tpu",
+            "suggest",
+            EXAMPLE,
+            "--try",
+            "bm=256,1024",
+            "--try",
+            "bk=512,2048",
+            "--set",
+            "bn=1024",
+        ]
+    )
+
+    text = capsys.readouterr().out
+    assert status == 0
+    assert "4 settings of" in text
+    assert "current" in text
+    assert "1 setting exceeds the VMEM limit of 16.00 MiB: bm=1024 bk=2048" in text
+
+
+@needs_tpu_compiler
+def test_a_keyword_that_the_function_lacks_is_an_error(capsys):
+    assert cli.main(["tpu", "suggest", EXAMPLE, "--try", "block=1,2"]) == 2
+    assert "takes no keyword block" in capsys.readouterr().err
+
+
+@needs_tpu_compiler
+def test_time_needs_a_tpu(capsys):
+    assert cli.main(["tpu", "time", EXAMPLE]) == 2
+    assert "this machine has no TPU" in capsys.readouterr().err

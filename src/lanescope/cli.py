@@ -14,6 +14,7 @@ from lanescope.commands import (
     record_program,
     servers,
     time_program,
+    tpu_kernels,
     trace_views,
     transpose_demo,
     write_html_report,
@@ -65,6 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     record_program.add_parsers(commands)
     time_program.add_parsers(commands)
     compare_recordings.add_parsers(commands)
+    tpu_kernels.add_parsers(commands)
     calibration_bench.add_parsers(commands)
     nsight_check.add_parsers(commands)
     environment_check.add_parsers(commands)

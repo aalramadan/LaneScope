@@ -217,6 +217,25 @@ def test_recorder_loads_from_folders_whose_paths_hold_spaces(tmp_path):
     assert sorted((out / "loaded.txt").read_text().split()) == ["recorder", "sanitizer"]
 
 
+@needs_compiler
+def test_recorder_loads_into_a_child_whose_parent_replaces_the_library_path(tmp_path):
+    source = tmp_path / "probe.cpp"
+    source.write_text(PROBE_LIBRARY)
+    library = tmp_path / "build" / "liblanescope_recorder.so"
+    sanitizer = tmp_path / "sanitizer" / "libsanitizer-public.so"
+    build_probe(source, library, "recorder")
+    build_probe(source, sanitizer, "sanitizer")
+    out = tmp_path / "record"
+    build = RecorderBuild(library, library.parent / "patches.cubin", sanitizer)
+    child = (
+        "import os, subprocess, sys; subprocess.run([sys.executable, '-c', ''], "
+        "env=dict(os.environ, LD_LIBRARY_PATH='/opt/none'), check=True)"
+    )
+    assert capture.record_command([sys.executable, "-c", child], build, out) == 0
+    loaded = sorted((out / "loaded.txt").read_text().split())
+    assert loaded == ["recorder", "recorder", "sanitizer", "sanitizer"]
+
+
 @pytest.mark.parametrize("folder", ["a:b", "a;b"])
 def test_environment_refuses_a_library_folder_that_the_search_path_would_split(tmp_path, folder):
     build = RecorderBuild(
@@ -259,7 +278,8 @@ def test_environment_preloads_the_recorder_before_other_libraries(tmp_path):
     )
     base = {"LD_PRELOAD": "other.so", "LD_LIBRARY_PATH": "/opt/lib"}
     env = capture.environment(build, tmp_path / "out", ctas=(4, 8), kernel="gemm", base=base)
-    assert env["LD_PRELOAD"] == "lib.so:libsan.so:other.so"
+    library, sanitizer = tmp_path.resolve() / "lib.so", (tmp_path / "san").resolve() / "libsan.so"
+    assert env["LD_PRELOAD"] == f"{library}:{sanitizer}:other.so"
     assert env["LD_LIBRARY_PATH"] == f"{tmp_path.resolve()}:{(tmp_path / 'san').resolve()}:/opt/lib"
     assert (env["LANESCOPE_CTAS"], env["LANESCOPE_KERNEL"]) == ("4:8", "gemm")
 

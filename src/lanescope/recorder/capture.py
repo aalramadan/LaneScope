@@ -99,9 +99,11 @@ def environment(
 ) -> dict[str, str]:
     """Return the environment that loads the recorder into a child process.
 
-    The loader splits LD_PRELOAD at spaces as well as colons, so the libraries go
-    in by name, with their folders on LD_LIBRARY_PATH, which splits only at colons
-    and semicolons. A folder whose path holds either raises ValueError.
+    The loader splits LD_PRELOAD at spaces as well as colons. A library goes in by its
+    path, which also reaches the processes of a program that replaces LD_LIBRARY_PATH,
+    and a library whose path holds a space goes in by name. Their folders go on
+    LD_LIBRARY_PATH, which splits only at colons and semicolons. A folder whose path
+    holds either raises ValueError.
     """
     env = dict(os.environ if base is None else base)
     libraries = (build.library, build.sanitizer_library)
@@ -116,7 +118,10 @@ def environment(
     env["LD_LIBRARY_PATH"] = (
         f"{search}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else search
     )
-    preload = ":".join(library.name for library in libraries)
+    preload = ":".join(
+        library.name if " " in str(library.resolve()) else str(library.resolve())
+        for library in libraries
+    )
     env["LD_PRELOAD"] = f"{preload}:{env['LD_PRELOAD']}" if env.get("LD_PRELOAD") else preload
     env["LANESCOPE_OUT"] = str(out_dir)
     env["LANESCOPE_PATCHES"] = str(build.patches)

@@ -254,4 +254,12 @@ def _build_patches(out_dir: pathlib.Path, arch: str, number: str, tools: Toolcha
 def _run(command: Sequence[str]) -> None:
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise BuildError(f"{command[0]} failed:\n{result.stderr or result.stdout}")
+        output = result.stderr or result.stdout
+        hint = ""
+        if re.search(r"unsupported (GNU|clang|Microsoft Visual Studio) version", output):
+            hint = (
+                "\nThis nvcc refuses the version of the host compiler. Set "
+                "NVCC_APPEND_FLAGS=-allow-unsupported-compiler to try it anyway, "
+                "or set CUDA_HOME to a newer CUDA toolkit."
+            )
+        raise BuildError(f"{command[0]} failed:\n{output}{hint}")

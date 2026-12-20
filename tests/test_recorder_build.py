@@ -2,6 +2,7 @@ import dataclasses
 import os
 import re
 import shutil
+import subprocess
 
 import pytest
 
@@ -497,3 +498,39 @@ def test_find_takes_nvdisasm_from_the_wheel_before_a_toolkit(tmp_path, monkeypat
     assert toolchain.find_toolchain(environ).nvdisasm == tmp_path / "toolkit" / "bin" / "nvdisasm"
     (tmp_path / "toolkit" / "bin" / "nvdisasm").chmod(0o644)
     assert toolchain.find_toolchain(environ).disassemblers == ()
+
+
+@pytest.mark.parametrize("wheel", ["nvidia.cu13", "nvidia.cuda_cupti"])
+def test_find_takes_cupti_from_its_wheel_when_the_toolkit_has_none(tmp_path, monkeypatch, wheel):
+    make_toolkit(tmp_path / "toolkit")
+    cupti = tmp_path / "cupti"
+    for part in ("include/cupti.h", "lib/libcupti.so.13"):
+        (cupti / part).parent.mkdir(parents=True, exist_ok=True)
+        (cupti / part).write_text("")
+    monkeypatch.setattr(
+        toolchain, "_wheel_dirs", lambda package: [cupti] if package == wheel else []
+    )
+    found = toolchain.find_toolchain({"CUDA_HOME": str(tmp_path / "toolkit"), "PATH": ""})
+    assert found.nvcc == tmp_path / "toolkit" / "bin" / "nvcc"
+    assert found.cupti_include == cupti / "include"
+    assert found.cupti_lib == cupti / "lib" / "libcupti.so.13"
+
+
+def test_missing_cupti_names_the_toolkit_that_lacks_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(toolchain, "_wheel_dirs", lambda package: [])
+    make_toolkit(tmp_path)
+    found = toolchain.find_toolchain({"CUDA_HOME": str(tmp_path), "PATH": ""})
+    with pytest.raises(toolchain.ToolchainError) as error:
+        found.require("cupti_include", "cupti_lib")
+    assert f"The CUDA toolkit at {tmp_path} has no CUPTI" in str(error.value)
+
+
+def test_a_host_compiler_that_nvcc_refuses_gets_the_override_in_the_error(monkeypatch):
+    refused = subprocess.CompletedProcess(
+        ["nvcc"], 1, "", "host_config.h:83:2: error: #error -- unsupported GNU version!"
+    )
+    monkeypatch.setattr(build.subprocess, "run", lambda *args, **kwargs: refused)
+    with pytest.raises(build.BuildError) as error:
+        build._run(["nvcc", "-c", "patches.cu"])
+    assert "NVCC_APPEND_FLAGS=-allow-unsupported-compiler" in str(error.value)
+    assert "CUDA_HOME" in str(error.value)

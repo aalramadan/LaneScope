@@ -36,6 +36,8 @@ class Toolchain:
     # The folder of crt/host_defines.h, which the runtime headers of CUPTI include. The
     # wheels for CUDA 12 keep it with the compiler, apart from cuda.h.
     crt_include: Path | None = None
+    # The CUDA toolkit that the tools come from, or None for the NVIDIA wheels.
+    root: Path | None = None
 
     def require(self, *names: str) -> None:
         """Raise ToolchainError naming every listed tool that is missing.
@@ -50,6 +52,11 @@ class Toolchain:
             problems.append(
                 f"missing CUDA tools: {', '.join(cuda)}. Install a CUDA toolkit, "
                 f"or run {install_extras.gpu_install_command()} for every tool but ncu."
+            )
+        if self.root is not None and {"cupti_include", "cupti_lib"} & set(cuda):
+            problems.append(
+                f"The CUDA toolkit at {self.root} has no CUPTI in include/ or extras/CUPTI/, "
+                "and the nvidia-cuda-cupti wheel is not installed."
             )
         if "compiler" in missing:
             problems.append(
@@ -93,7 +100,9 @@ def find_toolchain(environ: Mapping[str, str] | None = None) -> Toolchain:
     # The CUDA 13 wheels share one folder laid out like a toolkit.
     root = root or next((d for d in _wheel_dirs("nvidia.cu13") if _complete(d)), None)
     if root is not None:
-        cupti_include, cupti_lib = _cupti([root, root / "extras" / "CUPTI"])
+        # A toolkit without CUPTI, such as one installed without its extras, takes the wheel.
+        wheels = [*_wheel_dirs("nvidia.cu13"), *_wheel_dirs("nvidia.cuda_cupti")]
+        cupti_include, cupti_lib = _cupti([root, root / "extras" / "CUPTI", *wheels])
         return Toolchain(
             sanitizer_include=root / "compute-sanitizer" / "include",
             sanitizer_lib=root / "compute-sanitizer",
@@ -114,6 +123,7 @@ def find_toolchain(environ: Mapping[str, str] | None = None) -> Toolchain:
             cupti_include=cupti_include,
             cupti_lib=cupti_lib,
             crt_include=_first_dir([root / "include"], CRT_HEADER),
+            root=root,
         )
     sanitizer = _wheel_dirs("nvidia.cuda_sanitizer_api")
     cupti_include, cupti_lib = _cupti(_wheel_dirs("nvidia.cuda_cupti"))

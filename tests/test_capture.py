@@ -1099,10 +1099,13 @@ driver.close()
 
 
 @needs_gpu
-def test_recorder_records_the_replays_of_a_one_kernel_graph_and_counts_the_others(tmp_path):
+def test_recorder_records_the_replays_of_a_one_kernel_graph_and_counts_the_others(tmp_path, capfd):
     traces, out_dir = record_script(tmp_path, GRAPH_LAUNCH)
     assert record_counts(traces) == [count_records(10)] * 3 + [count_records(3)]
     assert recording_manifest(out_dir)["graph_not_recorded"] == 4
+    err = capfd.readouterr().err
+    assert "4 launches have no launch files, since they ran in CUDA graphs" in err
+    assert "Turn the graphs off in the program to record their kernels" in err
 
 
 CHILD_PROCESS_LAUNCH = (

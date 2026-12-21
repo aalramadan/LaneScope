@@ -1175,7 +1175,10 @@ private:
         if (report.counts.graph_not_recorded > 0) {
             Warn(launches(report.counts.graph_not_recorded) +
                  " no launch files, since they ran in CUDA graphs with more than one kernel, which the recorder "
-                 "cannot tell apart. It records graphs of one kernel and kernels launched outside graphs");
+                 "cannot tell apart. It records graphs of one kernel and kernels launched outside graphs. Turn the "
+                 "graphs off in the program to record their kernels, such as with MLX_USE_CUDA_GRAPHS=0 for MLX, "
+                 "XLA_FLAGS=\"--xla_gpu_enable_command_buffer=''\" for JAX, or torch.compile without "
+                 "mode=\"reduce-overhead\" for PyTorch");
         }
     }
 

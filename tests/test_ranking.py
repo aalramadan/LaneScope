@@ -380,6 +380,44 @@ def test_search_of_a_byte_tile_with_rows_of_33_bytes_finds_the_pitch_of_36_bytes
     assert (pitch.excessive_before, pitch.excessive_after) == (24, 0)
 
 
+def small_screen(monkeypatch):
+    """Screen buffers of more than 32 distinct accesses on 64 rows and count the best 4."""
+    monkeypatch.setattr(ranking, "EXACT_FIXED_ROWS", 32)
+    monkeypatch.setattr(ranking, "FIXED_SAMPLE_ROWS", 64)
+    monkeypatch.setattr(ranking, "FIXED_COUNTED", 4)
+
+
+def test_search_of_many_distinct_accesses_counts_the_best_estimates_in_full(monkeypatch):
+    trace = demos.transpose_trace()
+    full = {item.change: item for item in ranking.search(trace, TILE_BUFFER).suggestions}
+    small_screen(monkeypatch)
+    found = ranking.search(trace, TILE_BUFFER)
+    assert found.screen == ranking.Screen(sample=64, distinct=64, counted=4)
+    assert found.suggestions == tuple(full[item.change] for item in found.suggestions)
+    assert [item.change for item in found.suggestions[:2]] == [
+        layouts.XorSwizzle(5, 2, 5),
+        layouts.Padding(128, 4),
+    ]
+
+
+def test_search_without_an_estimate_below_the_layout_counts_only_the_surest_in_full(
+    monkeypatch,
+):
+    trace = demos.transpose_trace()
+    stores = trace.select((trace.space == Space.SHARED) & (trace.kind == Kind.STORE))
+    small_screen(monkeypatch)
+    monkeypatch.setattr(ranking, "EXACT_FIXED_ROWS", 16)
+    monkeypatch.setattr(ranking, "FIXED_SURE", 2)
+    found = ranking.search(stores, TILE_BUFFER)
+    assert (found.screen.counted, found.suggestions) == (2, ())
+
+
+def test_search_of_few_distinct_accesses_counts_every_change_in_full():
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER)
+    assert found.screen is None
+    assert len(found.suggestions) == 143
+
+
 def test_candidates_reach_swizzle_base_7_and_shift_10_and_skip_swizzles_that_move_nothing():
     found = [
         c

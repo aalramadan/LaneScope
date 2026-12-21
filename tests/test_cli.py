@@ -19,6 +19,7 @@ from lanescope import demos, mcp_server, summary
 from lanescope.cli import main
 from lanescope.commands import calibration_bench, nsight_check, record_program
 from lanescope.cuda import toolchain
+from lanescope.fixes import ranking
 from lanescope.gui import server as gui
 from lanescope.nsight import calibration
 from lanescope.recorder import capture
@@ -93,6 +94,21 @@ def test_whatif_keeps_the_kind_of_an_atomic_apart_from_its_unit(tmp_path, capsys
     Trace.from_accesses([Access(0x10, Space.SHARED, Kind.ATOMIC, 4, lanes)]).save(path)
     assert main(["whatif", str(path), "--buffer", "0:4096", "--pad", "128:4"]) == 0
     assert "shared atomic wavefronts" in " ".join(capsys.readouterr().out.split())
+
+
+def test_suggest_names_the_sample_of_a_search_of_many_distinct_accesses(
+    tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "transpose.npz"
+    demos.transpose_trace().save(path)
+    monkeypatch.setattr(ranking, "EXACT_FIXED_ROWS", 32)
+    monkeypatch.setattr(ranking, "FIXED_SAMPLE_ROWS", 64)
+    monkeypatch.setattr(ranking, "FIXED_COUNTED", 4)
+    assert main(["suggest", str(path)]) == 0
+    assert (
+        "With 64 distinct accesses in the buffer, the search estimated each of the 407 changes "
+        "on a sample of 64 accesses and counted the best 4 in full."
+    ) in capsys.readouterr().out
 
 
 def test_suggest_and_whatif_name_the_accesses_that_a_change_needs_split(

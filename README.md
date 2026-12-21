@@ -149,6 +149,8 @@ Some layouts move the parts of a wide access apart, such as a swizzle of 4-byte 
 
 A split issues more instructions. Therefore, at equal counts, a layout that keeps every access whole ranks first. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
 
+A buffer with more than 32,768 distinct accesses, such as the bins of a histogram, would take minutes to count under each of a thousand layouts. Therefore, LaneScope estimates each layout on a sample of 8,192 accesses and counts up to 48 of the best estimates in full. The output names the sample. Every count that it lists is exact. On the histogram kernel of CatBoost, with one million distinct accesses, the search takes 27 seconds in place of eight minutes.
+
 ### ⏺️ Record Your Own Program
 
 Recording runs your program under LaneScope and saves the memory address of every thread at each memory access. The GUI and the other commands read these traces.

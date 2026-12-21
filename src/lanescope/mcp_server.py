@@ -158,6 +158,9 @@ def suggest(
     warps_with_excess warps whose excess it lowers, each null otherwise. split_pcs names the
     instructions with lanes inside and outside the buffer. tried counts the changes that fit
     the buffer, and with no change found, note says that none of them lowers the excess.
+    screened, for a buffer of more distinct accesses than a full count of every change
+    takes, gives the sample on which each change was estimated, the distinct accesses, and
+    the best estimates that were counted in full and alone are listed; null otherwise.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
     whatif does, and in split_accesses the plain loads and stores that it needs split, as
     whatif does. Among changes of equal counts, one that keeps every access whole ranks

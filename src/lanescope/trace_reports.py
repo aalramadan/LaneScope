@@ -1,3 +1,4 @@
+import dataclasses
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -312,6 +313,7 @@ def suggest(
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
         "found": len(chosen.suggestions),
         "tried": chosen.tried,
+        "screened": dataclasses.asdict(chosen.screen) if chosen.screen else None,
         "removed": chosen.removed,
         "note": None if chosen.suggestions else _nothing_lowers(chosen),
         "launch": launch,

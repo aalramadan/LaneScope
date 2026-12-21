@@ -245,18 +245,27 @@ def _rounded(ranges: dict[int, tuple[int, int, int]], start: int, end: int) -> B
 
 
 def _shared_ranges(trace: Trace) -> dict[int, tuple[int, int, int]]:
+    """Return the first byte, the end, and the widest access of the shared lanes of each PC."""
     shared = (trace.space == Space.SHARED)[:, None] & trace.active()
-    ends = trace.addr + trace.width[:, None].astype(np.uint64)
-    ranges: dict[int, tuple[int, int, int]] = {}
-    for pc in np.unique(trace.pc[shared.any(axis=1)]).tolist():
-        rows = (trace.pc == pc) & shared.any(axis=1)
-        lanes = shared & rows[:, None]
-        ranges[int(pc)] = (
-            int(trace.addr[lanes].min()),
-            int(ends[lanes].max()),
-            int(trace.width[rows].max()),
+    rows = shared.any(axis=1)
+    lanes = shared[rows]
+    addr = trace.addr[rows]
+    width = trace.width[rows]
+    lows = np.where(lanes, addr, np.iinfo(np.uint64).max).min(axis=1)
+    highs = np.where(lanes, addr + width[:, None].astype(np.uint64), 0).max(axis=1)
+    pcs, groups = np.unique(trace.pc[rows], return_inverse=True)
+    first = np.full(len(pcs), np.iinfo(np.uint64).max, dtype=np.uint64)
+    end = np.zeros(len(pcs), dtype=np.uint64)
+    widest = np.zeros(len(pcs), dtype=width.dtype)
+    np.minimum.at(first, groups, lows)
+    np.maximum.at(end, groups, highs)
+    np.maximum.at(widest, groups, width)
+    return {
+        int(pc): (int(low), int(high), int(wide))
+        for pc, low, high, wide in zip(
+            pcs.tolist(), first.tolist(), end.tolist(), widest.tolist(), strict=True
         )
-    return ranges
+    }
 
 
 def later_shift(buffer: Buffer, change: Change) -> int:

@@ -228,6 +228,12 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
     if data["split_pcs"]:
         notes.append(_split_note(data["split_pcs"]))
     notes += _dependence_lines(data)
+    if screened := data["screened"]:
+        notes.append(
+            f"With {screened['distinct']:,} distinct accesses in the buffer, the search estimated "
+            f"each of the {data['tried']} changes on a sample of {screened['sample']:,} accesses "
+            f"and counted the best {screened['counted']} in full."
+        )
     if data["found"] == 0:
         notes.append(data["note"])
         if data["data_dependent"] and _no_layout_helps(data):

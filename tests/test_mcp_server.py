@@ -296,6 +296,7 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
     for key in (
         "note",
         "tried",
+        "screened",
         "passed_over",
         "split_pcs",
         "split_accesses",

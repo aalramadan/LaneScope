@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from lanescope import demos, trace_reports
-from lanescope.fixes import layouts
+from lanescope.fixes import layouts, ranking
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 TRANSPOSE = demos.transpose_trace()
@@ -169,6 +169,15 @@ def test_suggest_names_the_accesses_that_a_change_needs_split(vector_filled_tran
     assert changes[0]["split_accesses"] == {"pcs": ["0x10"], "into_bytes": 4}
     whole = [change for change in changes if change["split_accesses"] is None]
     assert whole[0]["change"] == "XOR swizzle Swizzle<3,4,3> on byte offsets"
+
+
+def test_suggest_names_the_sample_of_a_search_of_many_distinct_accesses(monkeypatch):
+    assert trace_reports.suggest(demos.transpose_trace())["screened"] is None
+    monkeypatch.setattr(ranking, "EXACT_FIXED_ROWS", 32)
+    monkeypatch.setattr(ranking, "FIXED_SAMPLE_ROWS", 64)
+    monkeypatch.setattr(ranking, "FIXED_COUNTED", 4)
+    data = trace_reports.suggest(demos.transpose_trace())
+    assert data["screened"] == {"sample": 64, "distinct": 64, "counted": 4}
 
 
 def test_suggest_gives_the_excess_global_sectors_of_each_change():

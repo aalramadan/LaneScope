@@ -62,6 +62,13 @@ FIXED_SHORTLIST = 2
 # CHANCE. Each warp reads values of its own, while a layout acts alike in every warp.
 MEANINGFUL_SHARE = 10
 CHANCE = 100
+# Past EXACT_FIXED_ROWS distinct rows, as in a histogram, the other instructions count each
+# change on FIXED_SAMPLE_ROWS of their rows. Up to FIXED_COUNTED changes count in full: the
+# FIXED_SURE best estimates and every other estimate below the layout as it lies.
+EXACT_FIXED_ROWS = 1 << 15
+FIXED_SAMPLE_ROWS = 1 << 13
+FIXED_COUNTED = 48
+FIXED_SURE = 8
 # The counts of no rows, for a search without rows of one kind.
 _NOTHING = (np.zeros(1), np.zeros(1))
 
@@ -182,6 +189,19 @@ class DependentInstruction:
 
 
 @dataclasses.dataclass(frozen=True)
+class Screen:
+    """How a search of many distinct accesses estimated each change before it counted the best.
+
+    `sample` rows of the `distinct` accesses of the buffer gave an estimate of each change,
+    and the `counted` best estimates counted in full, which alone the search lists.
+    """
+
+    sample: int
+    distinct: int
+    counted: int
+
+
+@dataclasses.dataclass(frozen=True)
 class LayoutSearch:
     """The ranked changes of one buffer and the instructions that the ranking leaves out.
 
@@ -206,6 +226,7 @@ class LayoutSearch:
     wavefronts_before: int = 0
     excessive_before: int = 0
     excessive_sectors_before: int = 0
+    screen: Screen | None = None
 
     def fewest_dependent(self, pcs: Collection[int]) -> tuple[int, int, Change | None]:
         """Return the excess of the instructions in `dependent` at the PCs, and their least.
@@ -430,10 +451,19 @@ def _search(
         candidates = layout_candidates(buffer, int(trace.width[on_buffer].max()))
     changes: list[Change | None] = [None, *candidates]
     fixed_counts = None
-    if fixed.any() and not ranks_dependent:
-        fixed_counts = _CandidateCounts(trace.select(fixed), buffer)
     nothing = [_NOTHING] * len(changes)
-    counted = fixed_counts.counted(changes) if fixed_counts else nothing
+    counted: list[tuple[np.ndarray, ...] | None] = nothing
+    screen = None
+    exact_places: set[int] | None = None
+    if fixed.any() and not ranks_dependent:
+        fixed_rows = trace.select(fixed)
+        fixed_counts = _CandidateCounts(fixed_rows, buffer)
+        if len(fixed_counts.accesses) > EXACT_FIXED_ROWS and len(fixed_rows) > FIXED_SAMPLE_ROWS:
+            counted, exact_places, screen = _screened_counts(
+                fixed_counts, fixed_rows, buffer, launch, changes
+            )
+        else:
+            counted = fixed_counts.counted(changes)
     found_values = None
     if dependent.any():
         rows = on_buffer if ranks_dependent else dependent
@@ -457,7 +487,11 @@ def _search(
         totals = {place: _total(found) for place, found in exact.items()}
         sectors_from = found_values.full
     else:
-        totals = {place: _total(counted[place]) for place in (0, *fitting)}
+        totals = {
+            place: _total(counted[place])
+            for place in (0, *fitting)
+            if exact_places is None or place in exact_places
+        }
         sectors_from = fixed_counts
     assert sectors_from is not None
     shifted = _counts_above(trace, buffer, on_buffer, changes, list(totals))
@@ -511,6 +545,7 @@ def _search(
         wavefronts_before=wavefronts_before,
         excessive_before=excessive_before,
         excessive_sectors_before=sectors[0],
+        screen=screen,
     )
 
 
@@ -707,22 +742,70 @@ def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     and a smaller shift first, and a padding or a column layout of a larger row first,
     since a padding of the declared row changes one declaration and no index.
     """
-    change = suggestion.change
-    if isinstance(change, XorSwizzle):
-        detail = (change.bits, change.shift, change.base)
-    elif isinstance(change, ColumnMajor):
-        detail = (change.element_bytes, -change.row_bytes, 0)
-    else:
-        detail = (-change.row_bytes, change.pad_bytes, 0)
     return (
         suggestion.excessive_after,
         suggestion.excessive_sectors_after,
         suggestion.split is not None,
         LAUNCH_ORDER[suggestion.launch.outcome] if suggestion.launch else 0,
         suggestion.extra_bytes,
-        KIND_ORDER[type(change)],
-        *detail,
+        *_change_order(suggestion.change),
     )
+
+
+def _change_order(change: Change) -> tuple[int, ...]:
+    """Return the order of a change among changes of equal counts, launch, and bytes."""
+    if isinstance(change, XorSwizzle):
+        detail = (change.bits, change.shift, change.base)
+    elif isinstance(change, ColumnMajor):
+        detail = (change.element_bytes, -change.row_bytes, 0)
+    else:
+        detail = (-change.row_bytes, change.pad_bytes, 0)
+    return (KIND_ORDER[type(change)], *detail)
+
+
+def _screened_counts(
+    full: "_CandidateCounts",
+    rows: Trace,
+    buffer: Buffer,
+    launch: LaunchCheck | None,
+    changes: Sequence[Change | None],
+) -> tuple[list[tuple[np.ndarray, ...] | None], set[int], Screen]:
+    """Return the counts of each change on a sample of the rows, the best of them in full.
+
+    The places of the changes counted in full follow, with the screen that names them. A
+    change keeps an estimate where it fits the sample and is not counted in full, and the
+    order of equal estimates follows that of the suggestions.
+    """
+    # A fixed seed gives the same search on every run.
+    picked = np.sort(np.random.default_rng(0).choice(len(rows), FIXED_SAMPLE_ROWS, replace=False))
+    sample = _CandidateCounts(rows.select(picked), buffer, weight=len(rows) / FIXED_SAMPLE_ROWS)
+    estimates = sample.counted(changes)
+
+    def order(place: int) -> tuple[float, ...]:
+        change = changes[place]
+        assert change is not None and estimates[place] is not None
+        extra = change.extra_bytes(buffer)
+        outcome = launch.verdict(extra, buffer).outcome if launch else None
+        return (
+            float(estimates[place][1].sum()),
+            LAUNCH_ORDER[outcome] if outcome else 0,
+            extra,
+            *_change_order(change),
+        )
+
+    fitting = sorted(
+        (place for place in range(1, len(changes)) if estimates[place] is not None), key=order
+    )
+    lie = float(estimates[0][1].sum())  # type: ignore[index]
+    lower = sum(1 for place in fitting if order(place)[0] < lie)
+    best = fitting[: min(max(FIXED_SURE, lower), FIXED_COUNTED)]
+    chosen = [0, *best]
+    found = list(estimates)
+    for place, counts in zip(
+        chosen, full.counted([changes[place] for place in chosen]), strict=True
+    ):
+        found[place] = counts
+    return found, set(chosen), Screen(FIXED_SAMPLE_ROWS, len(full.accesses), len(best))
 
 
 def _without_wider_pads(found: list[Suggestion]) -> list[Suggestion]:

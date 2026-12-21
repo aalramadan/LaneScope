@@ -14,8 +14,9 @@ MAX_OFFSET = 1 << MAX_OFFSET_BITS
 # Later buffers keep the alignment of the widest access, 16 bytes.
 ALIGNMENT = 16
 _MASK_BITS = 4
-# The narrowest access that a split of a wider one issues, one word.
-MIN_PIECE = 4
+# The bytes of one bank, which is the narrowest access that a split of a wider one issues.
+WORD_BYTES = 4
+MIN_PIECE = WORD_BYTES
 
 
 @dataclasses.dataclass(frozen=True)
@@ -197,8 +198,10 @@ def infer_buffer(trace: Trace, pc: int | None = None) -> Buffer:
 
     The range of one PC takes in the range of every other shared instruction that
     overlaps it, until none does. A load that reads part of a tile thus gets the whole
-    tile that its stores fill. The range rounds only to the widest access in it, since a
-    wider rounding would pull in the last bytes of the array before it.
+    tile that its stores fill. The range starts on the widest access in it, since a wider
+    rounding would pull in the last bytes of the array before it. It ends on the widest
+    access or on a whole word, as the pad byte of a tile of int8 rows, which no access
+    touches, needs, unless another instruction reaches into that word.
     """
     ranges = _shared_ranges(trace)
     if pc is None:
@@ -234,7 +237,11 @@ def buffer_choices(trace: Trace, pc: int) -> list[Buffer]:
 def _rounded(ranges: dict[int, tuple[int, int, int]], start: int, end: int) -> Buffer:
     widest = max(width for low, high, width in ranges.values() if low < end and start < high)
     first = start // widest * widest
-    return Buffer(first, -(-end // widest) * widest - first)
+    last = -(-end // widest) * widest
+    word = -(-last // WORD_BYTES) * WORD_BYTES
+    if not any(last <= low < word for low, _, _ in ranges.values()):
+        last = word
+    return Buffer(first, last - first)
 
 
 def _shared_ranges(trace: Trace) -> dict[int, tuple[int, int, int]]:

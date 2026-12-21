@@ -341,7 +341,7 @@ def layout_candidates(buffer: Buffer, widest: int) -> list[Change]:
     cut the buffer into two or more, since a pad after the only row moves nothing inside
     the buffer. The swizzles and column layouts add no bytes.
     """
-    unit = max(widest, 4)
+    unit = widest
     rows = divisors(buffer.size)[:-1]
     found: list[Change] = [
         Padding(row, pad)

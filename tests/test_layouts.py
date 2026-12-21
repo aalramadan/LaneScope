@@ -299,6 +299,16 @@ def test_infer_buffer_of_wide_accesses_rounds_to_their_width():
     assert layouts.infer_buffer(trace, 0x10) == layouts.Buffer(0, 512)
 
 
+def test_infer_buffer_of_byte_accesses_ends_on_a_whole_word(byte_transpose):
+    assert layouts.infer_buffer(byte_transpose, 0x20) == layouts.Buffer(0x400, 1056)
+
+
+def test_infer_buffer_of_byte_accesses_stops_before_a_neighbor_in_its_last_word(byte_transpose):
+    flag = Access(0x30, Space.SHARED, Kind.STORE, 1, (0x400 + 1055,) + (None,) * (WARP_SIZE - 1))
+    trace = Trace.from_accesses([*map(byte_transpose.access, range(len(byte_transpose))), flag])
+    assert layouts.infer_buffer(trace, 0x20) == layouts.Buffer(0x400, 1055)
+
+
 def test_buffer_choices_give_the_range_of_the_pc_and_the_range_grown_through_an_init_loop():
     cleared = [
         (0x60, 4, [4 * (32 * step + lane) for lane in range(WARP_SIZE)]) for step in range(35)

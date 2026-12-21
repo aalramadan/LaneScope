@@ -368,6 +368,18 @@ def test_candidates_pad_by_every_multiple_of_the_access_width_up_to_124_bytes():
     assert pads == set(range(8, 125, 8))
 
 
+def test_candidates_of_byte_accesses_pad_rows_of_any_length_by_every_byte_up_to_124():
+    found = ranking.layout_candidates(layouts.Buffer(0, 1056), 1)
+    pads = {c.pad_bytes for c in found if isinstance(c, layouts.Padding) and c.row_bytes == 33}
+    assert pads == set(range(1, 125))
+
+
+def test_search_of_a_byte_tile_with_rows_of_33_bytes_finds_the_pitch_of_36_bytes(byte_transpose):
+    found = ranking.search(byte_transpose, layouts.infer_buffer(byte_transpose, 0x20))
+    pitch = next(item for item in found.suggestions if item.change == layouts.Padding(33, 3))
+    assert (pitch.excessive_before, pitch.excessive_after) == (24, 0)
+
+
 def test_candidates_reach_swizzle_base_7_and_shift_10_and_skip_swizzles_that_move_nothing():
     found = [
         c

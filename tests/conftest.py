@@ -49,6 +49,23 @@ def vector_filled_transpose():
 
 
 @pytest.fixture
+def byte_transpose():
+    """Return a tile of 32 rows of 33 bytes at 0x400 that byte stores fill and byte loads read.
+
+    The stores fill the rows and the loads read the columns, as a transpose of int8 values
+    does, and no access touches the pad byte at the end of the tile.
+    """
+    accesses = []
+    for row in range(32):
+        lanes = tuple(0x400 + 33 * row + lane for lane in range(32))
+        accesses.append(Access(0x10, Space.SHARED, Kind.STORE, 1, lanes, 0, row % 8))
+    for column in range(32):
+        lanes = tuple(0x400 + 33 * lane + column for lane in range(32))
+        accesses.append(Access(0x20, Space.SHARED, Kind.LOAD, 1, lanes, 0, column % 8))
+    return Trace.from_accesses(accesses, {"arch": "sm_89"})
+
+
+@pytest.fixture
 def inlined_transpose():
     """Return the transpose with its conflicted load inlined from line 3 of a header."""
     trace = demos.transpose_trace()

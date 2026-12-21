@@ -367,21 +367,55 @@ def test_a_dynamic_padding_past_48_kb_fits_when_the_kernel_raised_its_limit():
 
 def test_a_dynamic_padding_past_the_limit_that_the_kernel_set_needs_a_higher_limit():
     verdict = layout_verdict(
-        exact(60000),
+        exact(50000),
         2048,
         128,
         LIMITS,
         32,
         static_bytes=0,
-        dynamic_limit=60000,
+        dynamic_limit=51000,
         static_buffer=False,
     )
     assert verdict.outcome is Outcome.OVER_LIMIT
     assert verdict.sentence == (
-        "Shared memory per block grows from 60,000 to 62,048 bytes, which passes the 60,000 "
+        "Shared memory per block grows from 50,000 to 52,048 bytes, which passes the 51,000 "
         "bytes of dynamic shared memory that the kernel allows; the kernel must raise that limit "
         "with cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize."
     )
+
+
+def test_a_dynamic_padding_past_a_limit_set_to_the_size_of_the_launch_names_the_call():
+    # gsplat sets the limit of its rasterizer to the dynamic shared memory of each launch.
+    verdict = layout_verdict(
+        exact(39936),
+        944,
+        256,
+        LIMITS,
+        32,
+        static_bytes=0,
+        dynamic_limit=39936,
+        static_buffer=False,
+    )
+    assert verdict.outcome is Outcome.FITS
+    assert verdict.sentence == (
+        "Shared memory per block grows from 39,936 to 40,880 bytes; the SM still holds 2 blocks. "
+        "The program sets the dynamic shared memory limit of the kernel to the 39,936 bytes of "
+        "the launch with cudaFuncSetAttribute, and that call must ask for the new size."
+    )
+
+
+def test_a_dynamic_padding_past_a_default_limit_that_equals_the_launch_needs_the_attribute():
+    verdict = layout_verdict(
+        exact(49152),
+        2048,
+        128,
+        LIMITS,
+        32,
+        static_bytes=0,
+        dynamic_limit=49152,
+        static_buffer=False,
+    )
+    assert verdict.outcome is Outcome.OVER_LIMIT
 
 
 def test_a_dynamic_padding_past_the_default_limit_of_a_kernel_needs_the_attribute():

@@ -132,6 +132,19 @@ class LayoutVerdict:
         )
 
     @property
+    def limit_follows_launch(self) -> bool:
+        """Return whether the program set the dynamic limit to the dynamic memory of the launch.
+
+        Such a limit, unlike the default of the device, suggests a program that sets it with
+        cudaFuncSetAttribute from the size of each launch, as gsplat does.
+        """
+        if self.lower_bound or self.static_bytes is None or self.dynamic_limit is None:
+            return False
+        default = self.shared_bytes_per_block - self.static_bytes
+        launch = self.bytes_before - self.static_bytes
+        return self.dynamic_limit == launch and self.dynamic_limit != default
+
+    @property
     def upper_bound(self) -> bool:
         """Return whether the blocks per SM are an upper bound, without a register limit."""
         return self.lower_bound or self.blocks_before.by_registers is None
@@ -146,7 +159,9 @@ class LayoutVerdict:
         if self.static_buffer is None or self.static_bytes is None:
             if self.limit_before is SharedLimit.DEFAULT and self.limit_after is SharedLimit.OPTIN:
                 return Outcome.OVER_LIMIT
-        elif self.passes_static_limit or self.passes_dynamic_limit:
+        elif self.passes_static_limit or (
+            self.passes_dynamic_limit and not self.limit_follows_launch
+        ):
             return Outcome.OVER_LIMIT
         if self.blocks_after.blocks < self.blocks_before.blocks:
             return Outcome.FEWER_BLOCKS
@@ -181,7 +196,7 @@ class LayoutVerdict:
                 "__shared__ and raise its limit with cudaFuncSetAttribute and "
                 "cudaFuncAttributeMaxDynamicSharedMemorySize."
             )
-        if self.passes_dynamic_limit:
+        if self.passes_dynamic_limit and not self.limit_follows_launch:
             return (
                 f"{grows}, which passes the {self.dynamic_limit:,} bytes of dynamic shared memory "
                 "that the kernel allows; the kernel must raise that limit with "
@@ -194,9 +209,16 @@ class LayoutVerdict:
                 "shared memory needs cudaFuncSetAttribute with "
                 "cudaFuncAttributeMaxDynamicSharedMemorySize."
             )
+        call = (
+            f" The program sets the dynamic shared memory limit of the kernel to the "
+            f"{self.dynamic_limit:,} bytes of the launch with cudaFuncSetAttribute, and that "
+            "call must ask for the new size."
+            if self.passes_dynamic_limit
+            else ""
+        )
         if outcome is Outcome.FEWER_BLOCKS:
-            return f"{grows}; the SM holds {most}{_blocks(after)} in place of {before}."
-        return f"{grows}; the SM still holds {most}{_blocks(after)}."
+            return f"{grows}; the SM holds {most}{_blocks(after)} in place of {before}.{call}"
+        return f"{grows}; the SM still holds {most}{_blocks(after)}.{call}"
 
 
 def device_limits(metadata: Mapping[str, Any]) -> DeviceLimits | None:

@@ -1,5 +1,6 @@
 import dataclasses
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -534,3 +535,45 @@ def test_a_host_compiler_that_nvcc_refuses_gets_the_override_in_the_error(monkey
         build._run(["nvcc", "-c", "patches.cu"])
     assert "NVCC_APPEND_FLAGS=-allow-unsupported-compiler" in str(error.value)
     assert "CUDA_HOME" in str(error.value)
+
+
+REFUSAL = (
+    "host_config.h:137:2: error: #error -- unsupported GNU version! gcc versions later than 15 "
+    "are not supported! The nvcc flag '-allow-unsupported-compiler' can be used to override "
+    "this version check"
+)
+
+
+def test_a_host_compiler_that_nvcc_refuses_leaves_the_patches_to_nvrtc_and_ptxas(
+    tmp_path, monkeypatch, capsys
+):
+    tools = dataclasses.replace(
+        stand_in_tools(tmp_path),
+        nvcc=tmp_path / "nvcc",
+        nvrtc=tmp_path / "nvrtc",
+        ptxas=tmp_path / "ptxas",
+    )
+
+    def run(command):
+        if command[0] == str(tools.nvcc):
+            raise build.BuildError(f"{command[0]} failed:\n{REFUSAL}")
+        pathlib.Path(command[command.index("-o") + 1]).write_text("cubin")
+
+    monkeypatch.setattr(build, "_run", run)
+    monkeypatch.setattr(build.nvrtc, "compile_cuda", lambda *args: nvrtc.Program(b"ptx", None, ""))
+    patches = build._build_patches(tmp_path, "sm_89", "89", tools)
+    assert patches == tmp_path / "patches-sm_89.cubin"
+    assert "refuses the host compiler. NVRTC with ptxas builds" in capsys.readouterr().err
+
+
+def test_patches_that_nvrtc_built_in_the_cache_serve_a_toolchain_with_nvcc(tmp_path, monkeypatch):
+    tools = dataclasses.replace(stand_in_tools(tmp_path), nvcc=tmp_path / "nvcc")
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(build, "_compile_recorder_files", stand_in_compile("first"))
+    build.build_recorder(tmp_path / "one", "sm_89", tools, cache=cache)
+    monkeypatch.setattr(
+        build, "_compile_recorder_files", lambda *args: pytest.fail("the build ran again")
+    )
+    result = build.build_recorder(tmp_path / "two", "sm_89", tools, cache=cache)
+    assert result.patches == tmp_path / "two" / "patches-sm_89.cubin"
+    assert result.patches.read_text() == "first"

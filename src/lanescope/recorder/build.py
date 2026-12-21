@@ -5,6 +5,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 
@@ -18,6 +19,13 @@ SANITIZER_LIBRARY = "libsanitizer-public.so"
 SOURCES = ("recorder.cpp", "record.h", "cubin.h", "launch_facts.h", "patches.cu", "build.py")
 TIMER_LIBRARY = "liblanescope_kernel_timer.so"
 TIMER_SOURCES = ("kernel_timer.cpp", "cubin.h", "build.py")
+# The error of nvcc for a host compiler whose version it does not support, such as gcc 16.
+REFUSED_COMPILER = re.compile(r"#error -- unsupported [\w .+]*?(version|compiler)!")
+REFUSED_COMPILER_FIX = (
+    "This nvcc does not support the version of the host compiler. Set CUDA_HOME to a newer "
+    "CUDA toolkit, or set NVCC_APPEND_FLAGS=-allow-unsupported-compiler to try the compiler "
+    "anyway."
+)
 
 
 class BuildError(RuntimeError):
@@ -61,7 +69,7 @@ def build_recorder(
         return _compile_recorder_files(out_dir, arch, number, tools)
     entry = cache / "recorder" / _build_key(arch, tools)
     try:
-        _build_cache_entry(entry, arch, number, tools)
+        patches = _build_cache_entry(entry, arch, number, tools)
         for path in entry.iterdir():
             # A new file in place of the old one spares a program that still maps the library.
             staged = out_dir / f".{path.name}.part"
@@ -71,8 +79,8 @@ def build_recorder(
         # A cache that cannot serve the build, such as one on a full disk, leaves the
         # compile to out_dir, where a real compiler error shows again.
         return _compile_recorder_files(out_dir, arch, number, tools)
-    patches = out_dir / _patches_name(arch, tools)
-    return RecorderBuild(out_dir / LIBRARY_NAME, patches, tools.sanitizer_lib / SANITIZER_LIBRARY)
+    library = out_dir / LIBRARY_NAME
+    return RecorderBuild(library, out_dir / patches, tools.sanitizer_lib / SANITIZER_LIBRARY)
 
 
 def build_kernel_timer(
@@ -163,10 +171,11 @@ def _add_files(digest, paths: Sequence[pathlib.Path | None]) -> None:
             digest.update(f"{path.resolve()} {info.st_size} {info.st_mtime_ns}".encode())
 
 
-def _build_cache_entry(entry: pathlib.Path, arch: str, number: str, tools: Toolchain) -> None:
-    built = (entry / LIBRARY_NAME, entry / _patches_name(arch, tools))
-    if all(path.is_file() and path.stat().st_size > 0 for path in built):
-        return
+def _build_cache_entry(entry: pathlib.Path, arch: str, number: str, tools: Toolchain) -> str:
+    """Build the cache entry unless it is complete, and return the name of its patches."""
+    patches = _entry_patches(entry, arch)
+    if patches is not None:
+        return patches
     # An entry that a crash left empty or half written gets built again.
     shutil.rmtree(entry, ignore_errors=True)
     entry.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +183,7 @@ def _build_cache_entry(entry: pathlib.Path, arch: str, number: str, tools: Toolc
     # recording sees half of one.
     staging = pathlib.Path(tempfile.mkdtemp(prefix=".build-", dir=entry.parent))
     try:
-        _compile_recorder_files(staging, arch, number, tools)
+        built = _compile_recorder_files(staging, arch, number, tools)
         for path in (*staging.iterdir(), staging):
             descriptor = os.open(path, os.O_RDONLY)
             try:
@@ -185,10 +194,26 @@ def _build_cache_entry(entry: pathlib.Path, arch: str, number: str, tools: Toolc
             staging.rename(entry)
         except OSError:
             # Another recording filled the entry first.
-            if not all(path.is_file() for path in built):
+            patches = _entry_patches(entry, arch)
+            if patches is None:
                 raise
+            return patches
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    return built.patches.name
+
+
+def _entry_patches(entry: pathlib.Path, arch: str) -> str | None:
+    """Return the name of the patches of a complete cache entry, or None."""
+    if not _filled(entry / LIBRARY_NAME):
+        return None
+    # The patches come from nvcc, or from NVRTC where nvcc is missing or refuses the compiler.
+    names = (f"patches-{arch}.fatbin", f"patches-{arch}.cubin")
+    return next((name for name in names if _filled(entry / name)), None)
+
+
+def _filled(path: pathlib.Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
 
 
 def _compile_recorder_files(
@@ -208,20 +233,27 @@ def _compile_recorder_files(
     return RecorderBuild(library, patches, tools.sanitizer_lib / SANITIZER_LIBRARY)
 
 
-def _patches_name(arch: str, tools: Toolchain) -> str:
-    return f"patches-{arch}.fatbin" if tools.nvcc is not None else f"patches-{arch}.cubin"
-
-
 def _build_patches(out_dir: pathlib.Path, arch: str, number: str, tools: Toolchain) -> pathlib.Path:
     source = RECORDER_DIR / "patches.cu"
-    patches = out_dir / _patches_name(arch, tools)
     if tools.nvcc is not None:
-        _run([
-            str(tools.nvcc), "--fatbin", "--compile-as-tools-patch",
-            f"-gencode=arch=compute_{number},code={arch}", f"-I{RECORDER_DIR}",
-            "-o", str(patches), "-c", str(source),
-        ])  # fmt: skip
-        return patches
+        patches = out_dir / f"patches-{arch}.fatbin"
+        try:
+            _run([
+                str(tools.nvcc), "--fatbin", "--compile-as-tools-patch",
+                f"-gencode=arch=compute_{number},code={arch}", f"-I{RECORDER_DIR}",
+                "-o", str(patches), "-c", str(source),
+            ])  # fmt: skip
+            return patches
+        except BuildError as error:
+            if not (REFUSED_COMPILER.search(str(error)) and tools.nvrtc and tools.ptxas):
+                raise
+        # NVRTC compiles without a host compiler.
+        print(
+            f"lanescope: {tools.nvcc} refuses the host compiler. NVRTC with ptxas builds the "
+            "patches of the recorder in its place.",
+            file=sys.stderr,
+        )
+    patches = out_dir / f"patches-{arch}.cubin"
     tools.require("nvrtc", "ptxas")
     assert tools.nvrtc and tools.ptxas
     program = nvrtc.compile_cuda(
@@ -255,11 +287,5 @@ def _run(command: Sequence[str]) -> None:
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         output = result.stderr or result.stdout
-        hint = ""
-        if re.search(r"unsupported (GNU|clang|Microsoft Visual Studio) version", output):
-            hint = (
-                "\nThis nvcc refuses the version of the host compiler. Set "
-                "NVCC_APPEND_FLAGS=-allow-unsupported-compiler to try it anyway, "
-                "or set CUDA_HOME to a newer CUDA toolkit."
-            )
+        hint = f"\n{REFUSED_COMPILER_FIX}" if REFUSED_COMPILER.search(output) else ""
         raise BuildError(f"{command[0]} failed:\n{output}{hint}")

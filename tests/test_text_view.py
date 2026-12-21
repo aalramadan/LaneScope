@@ -52,6 +52,18 @@ def test_paired_access_is_noted():
     assert "lane pairs read identical addresses" in text
 
 
+def test_an_access_with_more_phases_than_its_bytes_need_names_the_phases_as_the_excess():
+    addresses = [8 * lane if lane % 2 == 0 else None for lane in range(WARP_SIZE)]
+    result = shared_memory.analyze(addresses, 8, store=True)
+    assert (result.wavefronts, result.ideal, result.conflicts) == (2, 1, 0)
+    text = text_view.bank_grid(result, tuple(addresses))
+    assert text.splitlines()[0] == "2 wavefronts against an ideal of 1, 0 bank conflicts"
+    assert text.splitlines()[1] == (
+        "the banks serve the access in 2 phases, while its 16 active lanes move 128 bytes, "
+        "which fit 1 wavefront. The phases take 1 extra wavefront, not a bank conflict"
+    )
+
+
 def test_sector_table_lists_the_lanes_of_each_sector():
     result = global_memory.analyze([4096 + 8 * lane for lane in range(WARP_SIZE)], 4)
     text = text_view.sector_table(result)

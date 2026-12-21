@@ -1,3 +1,4 @@
+import math
 import pathlib
 import string
 
@@ -82,6 +83,8 @@ def bank_grid(result: shared_memory.SharedAccess, addresses: tuple[int | None, .
         f"{plural(result.wavefronts, 'wavefront')} against an ideal of {result.ideal}, "
         f"{plural(result.conflicts, 'bank conflict')}"
     ]
+    if note := phases_note(result):
+        lines.append(note)
     if result.paired:
         lines.append(
             "lane pairs read identical addresses, therefore the access runs in fewer groups"
@@ -105,6 +108,25 @@ def bank_grid(result: shared_memory.SharedAccess, addresses: tuple[int | None, .
             lines.append(f"lane {lane:2d} {''.join(cells)}  offset {address:#x}")
         lines.append("words   " + "".join(_count_symbol(len(words)) for words in phase.bank_words))
     return "\n".join(lines)
+
+
+def phases_note(result: shared_memory.SharedAccess) -> str:
+    """Return the note on an access with more phases than its bytes need, or "".
+
+    Each phase takes a wavefront even when its lanes fill only part of one, such as the two
+    half-warps of an 8-byte store by every second lane.
+    """
+    extra = len(result.phases) - result.ideal
+    if extra <= 0:
+        return ""
+    cause = "not a bank conflict" if extra == 1 else "not bank conflicts"
+    moved = result.active * result.width
+    fit = math.ceil(moved / shared_memory.WAVEFRONT_BYTES)
+    return (
+        f"the banks serve the access in {plural(len(result.phases), 'phase')}, while its "
+        f"{result.active} active lanes move {moved:,} bytes, which fit "
+        f"{plural(fit, 'wavefront')}. The phases take {plural(extra, 'extra wavefront')}, {cause}"
+    )
 
 
 def sector_table(result: global_memory.GlobalAccess) -> str:

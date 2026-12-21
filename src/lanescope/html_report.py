@@ -184,9 +184,11 @@ def _instruction_section(
         parts.append(f'<p class="sub">{html.escape(origin)}</p>')
     if access.space == Space.SHARED:
         result = shared_memory.analyze_row(trace, counter.worst_row)
+        note = text_view.phases_note(result)
         parts.append(
             f"<p>Warp {access.warp} of CTA {access.cta} takes {result.wavefronts} wavefronts "
-            f"against an ideal of {result.ideal}, with {result.conflicts} bank conflicts.</p>"
+            f"against an ideal of {result.ideal}, with {result.conflicts} bank conflicts."
+            f"{f' {note[0].upper()}{note[1:]}.' if note else ''}</p>"
         )
         for number, phase in enumerate(result.phases, start=1):
             parts.append(

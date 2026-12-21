@@ -3,6 +3,8 @@ import dataclasses
 import importlib.util
 import json
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
@@ -17,7 +19,7 @@ from lanescope.cuda.nvrtc import CompileError
 from lanescope.cuda.toolchain import Toolchain, cache_folder, find_toolchain
 from lanescope.model.counters import count_instructions
 from lanescope.recorder import capture
-from lanescope.recorder.build import BuildError, build_recorder
+from lanescope.recorder.build import REFUSED_COMPILER, BuildError, build_recorder
 from lanescope.trace import Trace
 
 OK, MISSING, WARNING = "ok", "missing", "warning"
@@ -167,6 +169,8 @@ def environment_checks(
         checks.append(
             Check("nvcc", OK, "not found, and NVRTC with ptxas builds the recorder in its place")
         )
+    elif tools.nvcc is not None and (error := nvcc_error(tools)) is not None:
+        checks.append(_failed_nvcc(tools, error, cuda_fix))
     else:
         checks.append(_path_check("nvcc", tools.nvcc, MISSING, cuda_fix))
     checks += [
@@ -183,6 +187,52 @@ def environment_checks(
         _module_check("MCP SDK", "mcp", WARNING, install_command("mcp")),
     ]
     return checks
+
+
+def nvcc_error(tools: Toolchain) -> str | None:
+    """Compile an empty kernel with nvcc and return its error, such as a refused host compiler."""
+    assert tools.nvcc
+    with tempfile.TemporaryDirectory(prefix="lanescope-nvcc-") as folder:
+        source = pathlib.Path(folder) / "empty.cu"
+        source.write_text("__global__ void empty() {}\n")
+        command = [
+            str(tools.nvcc),
+            "--fatbin",
+            "-o",
+            str(source.with_suffix(".fatbin")),
+            str(source),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=120
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return str(error)
+    if result.returncode == 0:
+        return None
+    return result.stderr or result.stdout or f"exit status {result.returncode}"
+
+
+def _failed_nvcc(tools: Toolchain, error: str, cuda_fix: str) -> Check:
+    refused = REFUSED_COMPILER.search(error)
+    if refused is None:
+        lines = [line.strip() for line in error.splitlines() if line.strip()]
+        first = next((line for line in lines if "error" in line.lower()), lines[0] if lines else "")
+        return Check("nvcc", MISSING, f"{tools.nvcc} fails on an empty kernel: {first}", cuda_fix)
+    # The words after the error name the versions that nvcc supports.
+    detail = re.split(r"!| The nvcc flag", error[refused.end() :], maxsplit=1)[0].strip(" .")
+    found = f"{tools.nvcc} refuses the host compiler" + (f", {detail}" if detail else "")
+    fix = "set CUDA_HOME to a newer CUDA toolkit"
+    if tools.nvrtc is not None and tools.ptxas is not None:
+        return Check(
+            "nvcc", WARNING, f"{found}, and NVRTC with ptxas builds the recorder in its place", fix
+        )
+    return Check(
+        "nvcc",
+        MISSING,
+        found,
+        f"{fix}, or NVCC_APPEND_FLAGS=-allow-unsupported-compiler to try the compiler anyway",
+    )
 
 
 def ready_steps(checks: list[Check]) -> dict[str, bool]:

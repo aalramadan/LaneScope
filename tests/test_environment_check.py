@@ -37,6 +37,7 @@ def machine(monkeypatch, tmp_path):
         )
         monkeypatch.setattr(environment_check, "read_driver", lambda: driver)
         monkeypatch.setattr(environment_check, "cuda_tools_version", lambda found: version)
+        monkeypatch.setattr(environment_check, "nvcc_error", lambda found: None)
 
     return install
 
@@ -105,6 +106,47 @@ def test_doctor_names_get_ncu_for_validate_and_the_extra_for_missing_cuda_tools(
     assert out.splitlines()[-1] == (
         "This machine can run lanescope record and gui. It cannot run lanescope time and validate "
         "until the gaps above are fixed."
+    )
+
+
+REFUSAL = (
+    "host_config.h:137:2: error: #error -- unsupported GNU version! gcc versions later than 15 "
+    "are not supported! The nvcc flag '-allow-unsupported-compiler' can be used to override "
+    "this version check"
+)
+
+
+def test_doctor_names_a_host_compiler_that_nvcc_refuses_and_records_through_nvrtc(
+    machine, monkeypatch, capsys
+):
+    machine()
+    monkeypatch.setattr(environment_check, "nvcc_error", lambda found: REFUSAL)
+    assert main(["doctor"]) == 0
+    state, found = lines_by_item(capsys.readouterr().out)["nvcc"]
+    assert state == "warning"
+    assert "refuses the host compiler, gcc versions later than 15 are not supported" in found
+    assert "NVRTC with ptxas builds the recorder in its place" in found
+
+
+def test_doctor_without_nvrtc_cannot_record_where_nvcc_refuses_the_host_compiler(
+    machine, monkeypatch, tmp_path, capsys
+):
+    machine(full_tools(tmp_path, nvrtc=None))
+    monkeypatch.setattr(environment_check, "nvcc_error", lambda found: REFUSAL)
+    assert main(["doctor"]) == 1
+    state, found = lines_by_item(capsys.readouterr().out)["nvcc"]
+    assert state == "missing"
+    assert "CUDA_HOME" in found
+
+
+def test_nvcc_error_is_none_for_an_nvcc_that_compiles_and_names_a_failure(tmp_path):
+    nvcc = tmp_path / "nvcc"
+    nvcc.write_text("#!/bin/sh\nexit 0\n")
+    nvcc.chmod(0o755)
+    assert environment_check.nvcc_error(full_tools(tmp_path, nvcc=nvcc)) is None
+    nvcc.write_text("#!/bin/sh\necho 'error: #error -- unsupported GNU version!' >&2\nexit 1\n")
+    assert "unsupported GNU version" in environment_check.nvcc_error(
+        full_tools(tmp_path, nvcc=nvcc)
     )
 
 

@@ -131,7 +131,7 @@ def test_files_without_a_trace_and_launches_with_lost_records_count_apart():
     data = summary.summarize([("bad.npz", "bad.npz", None), ("l.npz", "l.npz", lossy)])
     assert data["unreadable"] == 1
     assert data["traces"] == 1
-    assert data["dropped"] == {"traces": 1, "records": 12}
+    assert data["dropped"] == {"traces": 1, "records": 12, "capacity": None}
 
 
 def test_a_summary_keeps_only_the_worst_lines_of_each_unit(monkeypatch):
@@ -234,6 +234,23 @@ def test_the_header_of_a_summary_with_lost_records_says_the_counts_are_partial()
         "Partial recording: a full record buffer left out 5 accesses of 1 launch. Their counts "
         "are low. Record again with a larger --capacity or with fewer thread blocks, such as "
         "--ctas 0:8."
+    )
+
+
+def test_lost_records_give_the_capacity_that_the_largest_of_their_launches_needs():
+    base = facts(demos.transpose_trace())
+    items = [
+        ("r/a.npz", "r", dataclasses.replace(base, records=1000, dropped=300)),
+        ("r/b.npz", "r", dataclasses.replace(base, records=1200, dropped=50)),
+        ("r/c.npz", "r", dataclasses.replace(base, records=4000)),
+    ]
+    data = summary.summarize(items)
+    assert data["dropped"] == {"traces": 2, "records": 350, "capacity": 1300}
+    text = summary_text.render_summary_text(data)
+    assert text.splitlines()[1] == (
+        "Partial recording: a full record buffer left out 350 accesses of 2 launches. Their "
+        "counts are low. Record again with --capacity 1300 or with fewer thread blocks, such "
+        "as --ctas 0:8."
     )
 
 

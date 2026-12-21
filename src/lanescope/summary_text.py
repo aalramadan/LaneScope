@@ -377,7 +377,7 @@ def partial_recording_lines(data: dict) -> list[Sentence]:
                 f"{plural(dropped['traces'], 'launch')}",
             )
         )
-    remedy = (DROPPED_REMEDY,) if lost else ()
+    remedy = (_dropped_remedy(dropped.get("capacity")),) if lost else ()
     if len(data["runs"]) > 1:
         lines: list[Sentence] = [
             (
@@ -449,6 +449,16 @@ def _scope_clauses(scope: dict) -> list[Sentence]:
         (f"{plural(scope[name], 'launch')} {words}",) for name, words in counted if scope[name]
     ]
     return clauses
+
+
+def _dropped_remedy(capacity: int | None) -> str:
+    """Return the remedy for lost records, with the capacity that every launch needed if known."""
+    if capacity is None:
+        return DROPPED_REMEDY
+    return (
+        f" Their counts are low. Record again with --capacity {capacity} or with fewer thread "
+        "blocks, such as --ctas 0:8."
+    )
 
 
 def _first(count: int, noun: str) -> str:

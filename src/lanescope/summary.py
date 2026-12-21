@@ -98,6 +98,8 @@ class TraceFacts:
     instructions: tuple[Instruction, ...]
     # The thread blocks of the launch, or 0 for a trace that keeps no grid.
     blocks: int = 0
+    # The records that the buffer kept, or 0 for a trace older than this count.
+    records: int = 0
 
 
 def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
@@ -346,6 +348,7 @@ def trace_facts(trace: Trace) -> TraceFacts:
         has_lines=bool(metadata.get("lines")),
         instructions=tuple(instructions),
         blocks=math.prod(int(size) for size in grid) if isinstance(grid, list) and grid else 0,
+        records=int(metadata.get("records", 0)),
     )
 
 
@@ -369,6 +372,8 @@ def summarize(
     times = times or {}
     blocks: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
     traces = unreadable = without_lines = dropped_traces = dropped = 0
+    # A launch needs one record for every access it made, kept or left out.
+    capacity = None
     runs: dict[str, None] = {}
     kernels: dict[tuple[str, str], dict] = {}
     lines: dict[tuple, dict] = {}
@@ -383,6 +388,8 @@ def summarize(
         if facts.dropped:
             dropped_traces += 1
             dropped += facts.dropped
+            if facts.records:
+                capacity = max(capacity or 0, facts.records + facts.dropped)
         kernel = kernels.setdefault((run, facts.kernel), _kernel_entry(run, facts.kernel))
         kernel["launches"] += 1
         for item in facts.instructions:
@@ -431,7 +438,7 @@ def summarize(
         "runs": list(runs),
         "totals": totals,
         "without_lines": without_lines,
-        "dropped": {"traces": dropped_traces, "records": dropped},
+        "dropped": {"traces": dropped_traces, "records": dropped, "capacity": capacity},
         "times": [_run_time(run, times[run]) for run in runs if run in times],
         "unreadable_times": list(unreadable_times),
         "kernels": sorted(templates.values(), key=_kernel_order),

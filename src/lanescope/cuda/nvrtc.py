@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import dataclasses
 import pathlib
@@ -67,7 +68,23 @@ def _load(library: pathlib.Path) -> ctypes.CDLL:
     except OSError as error:
         raise CompileError(f"cannot load NVRTC from {library}: {error}") from error
     nvrtc.nvrtcGetErrorString.restype = ctypes.c_char_p
+    _load_builtins(nvrtc, library)
     return nvrtc
+
+
+def _load_builtins(nvrtc: ctypes.CDLL, library: pathlib.Path) -> None:
+    """Load the builtins library beside NVRTC, which NVRTC opens by name at its first compile.
+
+    The loader finds that name only where the folder is on its search path, which a toolkit
+    outside /usr/local/cuda often is not.
+    """
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    if nvrtc.nvrtcVersion(ctypes.byref(major), ctypes.byref(minor)) != _SUCCESS:
+        return
+    builtins = library.parent / f"libnvrtc-builtins.so.{major.value}.{minor.value}"
+    if builtins.is_file():
+        with contextlib.suppress(OSError):
+            ctypes.CDLL(str(builtins))
 
 
 def _check(nvrtc: ctypes.CDLL, status: int) -> None:

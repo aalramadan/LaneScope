@@ -198,7 +198,7 @@ A program built on a template library, such as CUB, launches one kernel per temp
 
 ### ⚖️ Check a Fix
 
-A fix counts only when its kernel runs faster. `lanescope time` runs each recorded program again without the recorder, which slows the kernels down, and stores the time of each kernel. It takes five rounds by default, each round with every given recording once. `lanescope summary` then also shows the time of each kernel and its part of the kernel time of the run, while `lanescope compare` sets the passes and the median kernel times of two recordings side by side. In the example, `--width 4096` sets the side of the transposed matrix. The option `--padded` pads each row of the tile of the transpose by one float.
+A fix counts only when its kernel runs faster. `lanescope time` runs each recorded program again without the recorder, which slows the kernels down, and stores the time of each kernel. Each program runs in the environment of the `lanescope time` call. A recorded kernel that runs in no round gets a warning, as for a library that builds its kernels only where it finds the CUDA toolkit. It takes five rounds by default, each round with every given recording once. `lanescope summary` then also shows the time of each kernel and its part of the kernel time of the run, while `lanescope compare` sets the passes and the median kernel times of two recordings side by side. In the example, `--width 4096` sets the side of the transposed matrix. The option `--padded` pads each row of the tile of the transpose by one float.
 
 ```console
 $ lanescope record --out before -- python examples/conflict_kinds.py --width 4096

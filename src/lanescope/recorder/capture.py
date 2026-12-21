@@ -211,12 +211,22 @@ def process_folders(out_dir: pathlib.Path) -> list[pathlib.Path]:
     return [path for *_, path in sorted(found, key=lambda item: item[:3])]
 
 
+def seen_kernels(out_dir: pathlib.Path) -> list[str]:
+    """Return the kernel names that recording.json lists, the first 100 of each process."""
+    names = _json_object(out_dir / MANIFEST).get("kernels", [])
+    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+
+
 def _process_manifest(folder: pathlib.Path) -> dict:
+    return _json_object(folder / PROCESS_MANIFEST)
+
+
+def _json_object(path: pathlib.Path) -> dict:
     try:
-        manifest = json.loads((folder / PROCESS_MANIFEST).read_text())
+        found = json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
-    return manifest if isinstance(manifest, dict) else {}
+    return found if isinstance(found, dict) else {}
 
 
 def recording_manifest(out_dir: pathlib.Path) -> dict | None:

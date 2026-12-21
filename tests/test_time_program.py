@@ -224,6 +224,37 @@ def test_time_warns_when_the_launches_of_a_kernel_differ_between_rounds(
     assert f"the launches of k in {folder} differ between rounds (1, 2, 1)" in err
 
 
+def recorded(folder, kernels):
+    (folder / "recording.json").write_text(json.dumps({"format": 1, "kernels": kernels}))
+    return folder
+
+
+def test_time_warns_when_kernels_of_the_recording_ran_in_no_round(tmp_path, no_timer_build, capsys):
+    folder = stored_folder(tmp_path, "run", [{"gemm": kernel(1, 10)}])
+    recorded(folder, ["gemm", "rasterize_bwd", "rasterize_fwd"])
+    assert main(["time", str(folder), "--rounds", "2"]) == 0
+    assert (
+        f"lanescope: 2 of the 3 kernels that {folder / 'recording.json'} names ran in no round "
+        "of the timing, such as rasterize_bwd. The timing runs the stored command in the "
+        "current environment, which may differ from that of the recording."
+    ) in capsys.readouterr().err
+
+
+def test_time_names_the_only_kernel_of_the_recording_when_it_ran_in_no_round(
+    tmp_path, no_timer_build, capsys
+):
+    folder = recorded(stored_folder(tmp_path, "run", [{"gemm": kernel(1, 10)}]), ["scale"])
+    assert main(["time", str(folder), "--rounds", "1"]) == 0
+    err = capsys.readouterr().err
+    assert f"lanescope: the kernel scale that {folder / 'recording.json'} names ran in no " in err
+
+
+def test_time_of_a_recording_whose_kernels_all_ran_warns_of_none(tmp_path, no_timer_build, capsys):
+    folder = stored_folder(tmp_path, "run", [{"gemm": kernel(1, 10), "scale": kernel(1, 5)}])
+    assert main(["time", str(recorded(folder, ["gemm"])), "--rounds", "1"]) == 0
+    assert "ran in no round" not in capsys.readouterr().err
+
+
 def test_time_without_cupti_names_the_missing_tools(tmp_path, monkeypatch, capsys):
     folder = stored_folder(tmp_path, "run", [{"k": kernel(1, 10)}])
     empty = toolchain.Toolchain(*[None] * 9, disassemblers=())

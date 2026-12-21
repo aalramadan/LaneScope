@@ -6,6 +6,7 @@ import tempfile
 from lanescope import kernel_names, kernel_times
 from lanescope.commands import argument_types
 from lanescope.cuda.toolchain import cache_folder
+from lanescope.recorder import capture
 from lanescope.recorder.build import build_kernel_timer
 from lanescope.summary_text import (
     MODULES_MARK,
@@ -138,6 +139,7 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
             "which its times leave out.",
             file=sys.stderr,
         )
+    _warn_of_recorded_kernels_without_time(folder, result)
     if unfinished := sum(result.get("unfinished_processes", [])):
         print(
             f"lanescope: {plural(unfinished, 'process')} in the "
@@ -146,6 +148,32 @@ def _print_kernel_times(folder: pathlib.Path, result: dict) -> None:
             f"at the last flush of the timer, which runs every {kernel_times.FLUSH_SECONDS:g} s.",
             file=sys.stderr,
         )
+
+
+def _warn_of_recorded_kernels_without_time(folder: pathlib.Path, result: dict) -> None:
+    """Warn of the kernels of the recording in a folder that ran in no round of its timing.
+
+    A program that the timing runs in another environment, such as one without the build of
+    a library, may launch other kernels than those that the recorder saw.
+    """
+    seen = capture.seen_kernels(folder)
+    missing = [name for name in seen if name not in result["kernels"]]
+    if not missing:
+        return
+    manifest = printable(folder / capture.MANIFEST)
+    first = printable(kernel_names.short_name(kernel_names.readable(missing[:1])[missing[0]]))
+    if len(seen) == 1:
+        lead = f"the kernel {first} that {manifest} names ran in no round of the timing."
+    else:
+        lead = (
+            f"{len(missing)} of the {len(seen)} kernels that {manifest} names ran in no round "
+            f"of the timing, such as {first}."
+        )
+    print(
+        f"lanescope: {lead} The timing runs the stored command in the current environment, "
+        "which may differ from that of the recording.",
+        file=sys.stderr,
+    )
 
 
 def _rounds_range(kernel: kernel_times.KernelTime) -> str:

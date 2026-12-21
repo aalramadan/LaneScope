@@ -186,7 +186,7 @@ Worst line: lanescope suggest run1/trace-3.npz --pc 0x1b0 ranks its fixes, and l
 
 The column `of kernel` gives the extra passes of a line as a part of all the passes of its kernel. A fix of the line cuts the passes of the kernel by this part. A star marks a line whose banks follow the values that the kernel reads, such as the bins of a histogram. A layout change removes such conflicts in part at most. `lanescope suggest` ranks each change on the recorded values. `lanescope gui run1` opens on the same ranking. A click on a line opens the launch where the line wastes the most passes.
 
-A program built on a template library, such as CUB, launches one kernel per template instance. The summary adds these instances up in one row per template. `lanescope summary --instances` lists every instance, while a row of the GUI opens into its instances.
+A program built on a template library, such as CUB, launches one kernel per template instance. The summary adds these instances up in one row per template. The generic kernels of CUTLASS, such as the GEMM kernels of cuBLAS, keep one row per instance, since each instance runs the code of another operator. `lanescope summary --instances` lists every instance, while a row of the GUI opens into its instances.
 
 ### ⚖️ Check a Fix
 

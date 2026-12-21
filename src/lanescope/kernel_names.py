@@ -15,6 +15,9 @@ ELLIPSIS = "…"
 _PLAIN_ARGUMENT = re.compile(r"[\w.+-]{1,24}")
 _OPENING = "<({["
 _CLOSING = ">)}]"
+# Generic kernels of CUTLASS run the operator of their template argument. Each of their
+# instances is then a kernel of its own, such as one cuBLAS GEMM.
+_GENERIC_KERNELS = frozenset({"cutlass::Kernel", "cutlass::Kernel2", "cutlass::device_kernel"})
 # The symbols of operators such as operator< or operator(), and the arrow, hold brackets
 # that pair with nothing. A bracket scan reads them, and a space before a template
 # argument list of an operator, as plain characters.
@@ -82,7 +85,8 @@ def demangler(tools: Toolchain | None = None) -> pathlib.Path | None:
 def template_name(full: str) -> str:
     """Return the template of a kernel: its qualified name without types, parameters, or arguments.
 
-    A name that c++filt could not demangle stays as it is.
+    A name that c++filt could not demangle stays as it is. An instance of a generic kernel of
+    CUTLASS keeps its arguments, which name the operator it runs.
     """
     name = full.strip()
     if name.startswith("_Z"):
@@ -101,7 +105,8 @@ def template_name(full: str) -> str:
         elif current in _CLOSING:
             depth = max(depth - 1, 0)
             arguments &= depth > 0
-    return "".join(kept).strip()
+    template = "".join(kept).strip()
+    return text.strip() if template in _GENERIC_KERNELS else template
 
 
 def short_name(name: str, length: int = SHORT_LENGTH, parts: int = 1) -> str:

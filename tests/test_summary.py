@@ -334,6 +334,20 @@ def test_the_instances_of_a_template_add_up_in_one_entry_that_lists_them():
     }
 
 
+def test_the_instances_of_a_generic_kernel_of_cutlass_stay_apart():
+    gemms = [
+        f"void cutlass::Kernel2<{operator}>({operator}::Params)"
+        for operator in (
+            "cutlass_80_tensorop_s1688gemm_64x64_32x6_nn_align4",
+            "cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_128x2_tn_align8",
+        )
+    ]
+    trace = demos.transpose_trace()
+    data = summary.summarize([(f"{name}.npz", "r", instance(trace, name)) for name in gemms])
+    assert sorted(entry["full_name"] for entry in data["kernels"]) == sorted(gemms)
+    assert all(len(entry["instances"]) == 1 for entry in data["kernels"])
+
+
 def test_an_entry_of_one_instance_keeps_the_names_of_its_kernel():
     data = summary.summarize([("t.npz", "t.npz", instance(demos.transpose_trace(), TILE_4))])
     (entry,) = data["kernels"]

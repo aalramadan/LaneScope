@@ -111,6 +111,13 @@ def test_the_template_of_a_kernel_keeps_its_namespaces_and_drops_every_argument_
     assert kernel_names.template_name(name) == template
 
 
+@pytest.mark.parametrize("wrapper", ["Kernel", "Kernel2", "device_kernel"])
+def test_each_instance_of_a_generic_kernel_of_cutlass_is_a_template_of_its_own(wrapper):
+    name = f"void cutlass::{wrapper}<cutlass_80_tensorop_s1688gemm_64x64_nn>(Params)"
+    expected = f"cutlass::{wrapper}<cutlass_80_tensorop_s1688gemm_64x64_nn>"
+    assert kernel_names.template_name(name) == expected
+
+
 def test_short_names_keep_the_plain_arguments_after_an_operator_argument():
     types = ", ".join(f"ns::T{index}<int>" for index in range(6))
     name = f"void ns::apply<4, &ns::Cmp::operator<, {types}, 8>(int)"

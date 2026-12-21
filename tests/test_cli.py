@@ -95,6 +95,22 @@ def test_whatif_keeps_the_kind_of_an_atomic_apart_from_its_unit(tmp_path, capsys
     assert "shared atomic wavefronts" in " ".join(capsys.readouterr().out.split())
 
 
+def test_suggest_and_whatif_name_the_accesses_that_a_change_needs_split(
+    tmp_path, capsys, vector_filled_transpose
+):
+    path = tmp_path / "filled.npz"
+    vector_filled_transpose.save(path)
+    note = (
+        "the change needs the accesses of pc 0x10 split into 4-byte accesses, since it moves "
+        "their 4-byte parts apart"
+    )
+    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[lines.index("1. XOR swizzle Swizzle<5,2,5> on byte offsets") + 2] == f"   {note}"
+    assert main(["whatif", str(path), "--buffer", "0:4096", "--swizzle", "5,2,5"]) == 0
+    assert capsys.readouterr().out.splitlines()[1] == note
+
+
 def test_suggest_names_the_global_sectors_only_of_a_change_that_alters_them(tmp_path, capsys):
     path = tmp_path / "matmul_tile.npz"
     demos.matmul_tile_trace().save(path)

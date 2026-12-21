@@ -88,7 +88,10 @@ def whatif(
     and swizzle_shift for the CuTe Swizzle<bits, base, shift> on byte offsets, or
     columns_row_bytes and columns_element_bytes to store the rows of the buffer by columns
     of elements. Give exactly one of the three. split_pcs names the instructions with lanes
-    inside and outside the buffer, of which the change moves only the lanes inside. launch
+    inside and outside the buffer, of which the change moves only the lanes inside.
+    split_accesses gives the pcs of the plain loads and stores that the change needs split
+    into accesses of into_bytes bytes, since it moves their parts apart, or null; the
+    counters after count them split. launch
     says what the extra bytes do to the launch of the kernel: the outcome (same launch,
     fits, fewer blocks, or over the limit), the shared memory of a block before and after in
     bytes_before and bytes_after, whether it is a lower bound, the blocks per SM in
@@ -156,7 +159,9 @@ def suggest(
     instructions with lanes inside and outside the buffer. tried counts the changes that fit
     the buffer, and with no change found, note says that none of them lowers the excess.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
-    whatif does. Among changes of equal counts, one that keeps the launch ranks first. The
+    whatif does, and in split_accesses the plain loads and stores that it needs split, as
+    whatif does. Among changes of equal counts, one that keeps every access whole ranks
+    first, then one that keeps the launch. The
     top-level launch gives the recorded launch as explain does, with limited_by naming the
     limits of shared memory, threads, the device, or registers that set its blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that

@@ -135,6 +135,12 @@ function renderSuggestions() {
     }
     extra.textContent = notes.join(", ");
     button.append(what, after, extra);
+    if (item.split_accesses) {
+      const split = document.createElement("span");
+      split.className = "split";
+      split.textContent = format.splitNote(item.split_accesses);
+      button.append(split);
+    }
     if (item.launch) {
       const launch = document.createElement("span");
       launch.className = format.launchClass(item.launch);

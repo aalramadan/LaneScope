@@ -164,6 +164,13 @@ def test_suggest_and_whatif_give_the_parameters_of_each_change():
     assert data["params"] == {"kind": "padding", "row_bytes": 128, "pad_bytes": 4}
 
 
+def test_suggest_names_the_accesses_that_a_change_needs_split(vector_filled_transpose):
+    changes = trace_reports.suggest(vector_filled_transpose, limit=50)["changes"]
+    assert changes[0]["split_accesses"] == {"pcs": ["0x10"], "into_bytes": 4}
+    whole = [change for change in changes if change["split_accesses"] is None]
+    assert whole[0]["change"] == "XOR swizzle Swizzle<3,4,3> on byte offsets"
+
+
 def test_suggest_gives_the_excess_global_sectors_of_each_change():
     data = trace_reports.suggest(demos.matmul_tile_trace(), limit=50)
     padding = next(c for c in data["changes"] if c["change"] == "pad each 128-byte row by 16 bytes")

@@ -128,6 +128,7 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
         "warps_lowered": None,
         "warps_with_excess": None,
         "launch": None,
+        "split_accesses": None,
     }
     found = {
         "buffer": {"start": 0, "size": 8192},
@@ -199,6 +200,14 @@ def test_suggestions_with_measured_launch_resources_say_the_exact_launch(crowded
     assert (
         '<tr class="launch warn"><td colspan="4">Shared memory per block grows from 16,000 to '
         "16,128 bytes; the SM holds 5 blocks in place of 6.</td></tr>"
+    ) in page
+
+
+def test_suggestions_name_the_accesses_that_a_change_needs_split(vector_filled_transpose):
+    page = html_report.render_trace_report(vector_filled_transpose)
+    assert (
+        '<tr class="split"><td colspan="4">The change needs the accesses of pc 0x10 split into '
+        "4-byte accesses, since it moves their 4-byte parts apart.</td></tr>"
     ) in page
 
 

@@ -177,6 +177,26 @@ def test_candidates_keep_16_byte_accesses_whole():
             assert change.pad_bytes % 16 == 0
 
 
+def test_search_lists_a_layout_that_needs_the_wide_accesses_split_when_it_removes_more(
+    vector_filled_transpose,
+):
+    found = ranking.search(vector_filled_transpose, TILE_BUFFER).suggestions
+    best = found[0]
+    assert best.change == layouts.XorSwizzle(5, 2, 5)
+    assert best.split == ranking.AccessSplit(4, (0x10,))
+    assert (best.excessive_before, best.excessive_after) == (992, 0)
+    whole = next(item for item in found if item.split is None)
+    assert (whole.change, whole.excessive_after) == (layouts.XorSwizzle(3, 4, 3), 96)
+
+
+def test_search_splits_no_ldmatrix_and_no_access_of_unknown_opcode(vector_filled_transpose):
+    trace = vector_filled_transpose
+    for opcodes in ({"0x10": "LDSM.16.M88.4", "0x20": "LDS"}, {}):
+        changed = dataclasses.replace(trace, metadata={"arch": "sm_89", "opcodes": opcodes})
+        found = ranking.search(changed, TILE_BUFFER).suggestions
+        assert all(item.split is None for item in found)
+
+
 def test_buffer_without_shared_accesses_is_rejected():
     trace = Trace.from_accesses(
         [Access(0x10, Space.GLOBAL, Kind.LOAD, 4, tuple(4 * lane for lane in range(WARP_SIZE)))]

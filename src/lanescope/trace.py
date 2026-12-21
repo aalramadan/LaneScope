@@ -146,8 +146,8 @@ class Trace:
             warp=int(self.warp[row]),
         )
 
-    def with_addresses(self, addr: np.ndarray) -> "Trace":
-        """Return a copy of the trace with new lane addresses.
+    def with_addresses(self, addr: np.ndarray, width: np.ndarray | None = None) -> "Trace":
+        """Return a copy of the trace with new lane addresses, and new access widths if given.
 
         The copy keeps the global addresses of each cp.async, which a move of shared
         addresses leaves as they are, and takes the shared side of each copy from the new
@@ -160,6 +160,8 @@ class Trace:
         for field in dataclasses.fields(self):
             object.__setattr__(changed, field.name, getattr(self, field.name))
         object.__setattr__(changed, "addr", _column("addr", addr, np.uint64))
+        if width is not None:
+            object.__setattr__(changed, "width", _column("width", width, np.uint8))
         _check_trace_columns(changed)
         changed.__dict__["copy_sources"] = self.copy_sources
         destinations = self.copy_destinations

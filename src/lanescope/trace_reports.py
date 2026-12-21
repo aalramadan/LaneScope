@@ -6,14 +6,18 @@ import numpy as np
 from lanescope import kernel_names, text_view
 from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import (
+    AccessSplit,
     Buffer,
     Change,
     ColumnMajor,
     Padding,
     XorSwizzle,
+    apply_layout_change,
     compare_layout_counters,
     lanes_inside,
     later_shift,
+    needed_split,
+    split_accesses,
     split_pcs,
 )
 from lanescope.model import global_memory, launch_limits, shared_memory
@@ -170,6 +174,18 @@ def access(trace: Trace, row: int) -> dict:
     return data | _global_lanes(trace, row)
 
 
+def access_after(trace: Trace, buffer: Buffer, change: Change, row: int) -> dict:
+    """Return one row as access gives it after a layout change.
+
+    A row that the change needs issued as narrower accesses shows the first of them.
+    """
+    if not 0 <= row < len(trace):
+        raise ValueError(f"the trace has no row {row}")
+    narrow, origin = split_accesses(trace, needed_split(trace, buffer, change))
+    first = int(np.searchsorted(origin, row))
+    return access(apply_layout_change(narrow, buffer, change), first) | {"row": row}
+
+
 def whatif(
     trace: Trace,
     buffer: Buffer,
@@ -179,10 +195,12 @@ def whatif(
     """Return the counters before and after a layout change of every instruction it affects.
 
     `split_pcs` names the instructions with lanes inside and outside the buffer, or below
-    and above it, of which the change moves only some. `launch` says what the extra bytes do to the
-    launch, or is None without device facts.
+    and above it, of which the change moves only some. `split_accesses` names the plain
+    accesses that the change needs issued as narrower ones, which the counts after assume.
+    `launch` says what the extra bytes do to the launch, or is None without device facts.
     """
-    comparisons = compare_layout_counters(trace, buffer, change)
+    split = needed_split(trace, buffer, change)
+    comparisons = compare_layout_counters(trace, buffer, change, split)
     if not comparisons:
         raise ValueError("no shared access of the trace falls inside the buffer")
     check = ranking.launch_check(trace, launch_resources)
@@ -194,6 +212,7 @@ def whatif(
         "launch": launch_record(check.verdict(extra, buffer)) if check else None,
         "later_shift": later_shift(buffer, change),
         "split_pcs": [f"{pc:#x}" for pc in split_pcs(trace, buffer)],
+        "split_accesses": _split_record(split),
         "instructions": [
             {"before": as_record(trace, item.before), "after": as_record(trace, item.after)}
             for item in comparisons
@@ -311,11 +330,23 @@ def suggest(
                 "extra_bytes": item.extra_bytes,
                 **_warp_counts(item.warps),
                 "launch": launch_record(item.launch) if item.launch else None,
-                "forms": codegen.layout_change_code(chosen.buffer, item.change, element),
+                "split_accesses": _split_record(item.split),
+                "forms": codegen.layout_change_code(
+                    chosen.buffer,
+                    item.change,
+                    min(element, item.split.piece) if item.split else element,
+                ),
             }
             for item in listed[:limit]
         ],
     }
+
+
+def _split_record(split: AccessSplit | None) -> dict | None:
+    """Return the accesses that a change needs issued as narrower ones, or None."""
+    if split is None:
+        return None
+    return {"pcs": [f"{pc:#x}" for pc in split.pcs], "into_bytes": split.piece}
 
 
 def _fewest_record(

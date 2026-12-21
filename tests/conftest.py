@@ -35,6 +35,20 @@ def served(paths, host="127.0.0.1", allowed_hosts=()):
 
 
 @pytest.fixture
+def vector_filled_transpose():
+    """Return a tile that 16-byte stores fill by rows and 4-byte loads read by columns."""
+    accesses = []
+    for warp in range(8):
+        lanes = tuple(4 * ((4 * warp + lane // 8) * 32 + lane % 8 * 4) for lane in range(32))
+        accesses.append(Access(0x10, Space.SHARED, Kind.STORE, 16, lanes, 0, warp))
+    for column in range(32):
+        lanes = tuple(4 * (lane * 32 + column) for lane in range(32))
+        accesses.append(Access(0x20, Space.SHARED, Kind.LOAD, 4, lanes, 0, column))
+    opcodes = {"0x10": "STS.128", "0x20": "LDS"}
+    return Trace.from_accesses(accesses, {"arch": "sm_89", "opcodes": opcodes})
+
+
+@pytest.fixture
 def inlined_transpose():
     """Return the transpose with its conflicted load inlined from line 3 of a header."""
     trace = demos.transpose_trace()

@@ -46,6 +46,19 @@ def listed(items: list[str]) -> str:
     return f"{', '.join(items[:-1])}, and {items[-1]}"
 
 
+def pc_names(pcs: list[str]) -> str:
+    """Return PCs in words, such as pc 0x10, or pcs 0x10 and 0x20."""
+    return f"pc {pcs[0]}" if len(pcs) == 1 else f"pcs {listed(pcs)}"
+
+
+def split_accesses_note(pcs: list[str], piece: int) -> str:
+    """Return the sentence on the accesses that a layout change needs split into narrower ones."""
+    return (
+        f"the change needs the accesses of {pc_names(pcs)} split into {piece}-byte accesses, "
+        f"since it moves their {piece}-byte parts apart"
+    )
+
+
 def printable(value: object) -> str:
     """Return text with each control character replaced by a question mark."""
     # Trace files are untrusted, and control characters would reach the terminal.

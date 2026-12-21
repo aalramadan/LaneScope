@@ -141,6 +141,14 @@ For a recorded kernel, each fix also says what it costs at launch.
 
 A padding makes its buffer larger. A larger buffer can lower the number of thread blocks that an SM holds or exceed the 48 KB of shared memory that a kernel gets without asking. LaneScope checks each fix against these limits with the shared memory, the threads, and the registers of the recorded launch. `lanescope suggest --same-launch` lists only the fixes that keep the launch as it is.
 
+Some layouts move the parts of a wide access apart, such as a swizzle of 4-byte words under 16-byte loads. LaneScope counts such a layout with each wide plain load and store split into narrower accesses. The fix then names the accesses to split. `lanescope whatif` counts such a layout in the same way.
+
+```text
+   the change needs the accesses of pc 0x2e0 split into 4-byte accesses, since it moves their 4-byte parts apart
+```
+
+A split issues more instructions. Therefore, at equal counts, a layout that keeps every access whole ranks first. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
+
 ### ⏺️ Record Your Own Program
 
 Recording runs your program under LaneScope and saves the memory address of every thread at each memory access. The GUI and the other commands read these traces.

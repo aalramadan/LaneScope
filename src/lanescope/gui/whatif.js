@@ -99,6 +99,9 @@ function renderWhatifResult() {
   if (result.later_shift) {
     notes.push(`Shared buffers above it move up by ${format.bytes(result.later_shift)}.`);
   }
+  if (result.split_accesses) {
+    notes.push(format.splitNote(result.split_accesses));
+  }
   const note = document.createElement("p");
   note.className = "note";
   note.textContent = notes.join(" ");

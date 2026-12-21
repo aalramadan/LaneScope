@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 
 from lanescope.fixes.layouts import (
+    AccessSplit,
     Buffer,
     BufferLanes,
     Change,
@@ -15,7 +16,10 @@ from lanescope.fixes.layouts import (
     buffer_choices,
     lanes_inside,
     later_shift,
+    smallest_piece,
+    split_accesses,
     split_pcs,
+    splittable,
 )
 from lanescope.model import batch_counts, launch_limits
 from lanescope.model.counters import InstructionKey, count_instructions, row_classes
@@ -41,8 +45,8 @@ LAUNCH_ORDER = {
     launch_limits.Outcome.OVER_LIMIT: 2,
 }
 KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
-# The metadata of a trace that the counts of its accesses read.
-COUNTED_METADATA = ("arch", "opcodes")
+# The metadata of a trace that the counts of its accesses and their splits read.
+COUNTED_METADATA = ("arch", "opcodes", "listing")
 # The most rows that one count of many candidate changes stacks, which bounds its memory.
 STACKED_ROWS = 1 << 15
 # Past this many distinct rows, the instructions that follow the input values count each
@@ -106,6 +110,8 @@ class Suggestion:
     launch: launch_limits.LayoutVerdict | None = None
     # In a search ranked on the recorded values, the warps whose excess it lowers.
     warps: WarpSpread | None = None
+    # The accesses that the change splits, or None for a change that keeps every access whole.
+    split: AccessSplit | None = None
 
     @property
     def keeps_launch(self) -> bool:
@@ -193,8 +199,13 @@ class LayoutSearch:
     tried: int
     dependent: tuple[DependentInstruction, ...]
     ranks_dependent: bool
-    split_pcs: tuple[int, ...]
     value_counts: tuple[tuple[Change, tuple[int, ...]], ...] = ()
+    # The instructions with lanes inside and outside the buffer, which SearchCache.search names.
+    split_pcs: tuple[int, ...] = ()
+    # The counts of the buffer as it lies, on the instructions that the ranking counts.
+    wavefronts_before: int = 0
+    excessive_before: int = 0
+    excessive_sectors_before: int = 0
 
     def fewest_dependent(self, pcs: Collection[int]) -> tuple[int, int, Change | None]:
         """Return the excess of the instructions in `dependent` at the PCs, and their least.
@@ -284,7 +295,15 @@ class SearchCache:
         if (buffer, values) not in self._searches:
             try:
                 launch = launch_check(trace, launch_resources)
-                self._searches[buffer, values] = _search(shared, buffer, launch, values, self)
+                on_buffer = lanes_inside(shared, buffer).any(axis=1)
+                follows = self.dependent_rows(on_buffer)
+                found = _search(shared, buffer, launch, values, on_buffer, follows)
+                found = _with_split_layouts(
+                    found, shared, buffer, launch, values, on_buffer, follows
+                )
+                self._searches[buffer, values] = dataclasses.replace(
+                    found, split_pcs=tuple(split_pcs(shared, buffer))
+                )
             except ValueError as error:
                 self._searches[buffer, values] = error
         found = self._searches[buffer, values]
@@ -390,24 +409,26 @@ def _search(
     buffer: Buffer,
     launch: LaunchCheck | None,
     values: bool,
-    searches: SearchCache,
+    on_buffer: np.ndarray,
+    follows: np.ndarray,
+    candidates: list[Change] | None = None,
 ) -> LayoutSearch:
     """Return the search of a buffer in the shared rows of a trace.
 
     `values` ranks the changes on the recorded values of the instructions that follow the
     input values as well. Otherwise the ranking counts the other instructions alone.
-    `searches` judges the instructions of these rows, which it holds.
+    `on_buffer` marks the rows with lanes inside the buffer and `follows` the rows of the
+    instructions that follow the input values. `candidates` replaces the changes that keep
+    the widest access of the buffer whole.
     """
-    on_buffer = lanes_inside(trace, buffer).any(axis=1)
     if not on_buffer.any():
         raise ValueError("no shared access of the trace falls inside the buffer")
-    dependent = on_buffer & searches.dependent_rows(on_buffer)
+    dependent = on_buffer & follows
     fixed = on_buffer & ~dependent
     ranks_dependent = values or not fixed.any()
-    changes: list[Change | None] = [
-        None,
-        *layout_candidates(buffer, int(trace.width[on_buffer].max())),
-    ]
+    if candidates is None:
+        candidates = layout_candidates(buffer, int(trace.width[on_buffer].max()))
+    changes: list[Change | None] = [None, *candidates]
     fixed_counts = None
     if fixed.any() and not ranks_dependent:
         fixed_counts = _CandidateCounts(trace.select(fixed), buffer)
@@ -482,12 +503,86 @@ def _search(
         tried=len(fitting),
         dependent=tuple(instructions),
         ranks_dependent=ranks_dependent,
-        split_pcs=tuple(split_pcs(trace, buffer)),
         value_counts=tuple(
             (change, tuple(exact[place][1][found_values.dependent_groups].tolist()))
             for place, change in enumerate(changes)
             if change is not None and place in exact and found_values is not None
         ),
+        wavefronts_before=wavefronts_before,
+        excessive_before=excessive_before,
+        excessive_sectors_before=sectors[0],
+    )
+
+
+def _with_split_layouts(
+    search: LayoutSearch,
+    trace: Trace,
+    buffer: Buffer,
+    launch: LaunchCheck | None,
+    values: bool,
+    on_buffer: np.ndarray,
+    follows: np.ndarray,
+) -> LayoutSearch:
+    """Add the changes that need the wide plain accesses of the buffer issued as narrower ones.
+
+    Each change that keeps only narrower accesses whole is tried on the trace with every wider
+    plain load and store of the buffer issued as accesses of that width in turn. It joins the
+    search when it leaves less excess than the buffer has on the same instructions. A search
+    ranked on the recorded values judges each change by warps against the trace as it lies,
+    which a split changes, and gets no such changes.
+    """
+    if search.ranks_dependent:
+        return search
+    widest = int(trace.width[on_buffer].max())
+    # Rows below the buffer move under no change.
+    shared = (trace.space == Space.SHARED)[:, None] & trace.active()
+    moving = on_buffer | (shared & (trace.addr >= buffer.end)).any(axis=1)
+    rows = trace if moving.all() else trace.select(moving)
+    found, tried = list(search.suggestions), search.tried
+    dependent = {item.pc: item for item in search.dependent}
+    after_split: dict[AccessSplit, LayoutSearch] = {}
+    piece = smallest_piece(trace, on_buffer)
+    while piece < widest:
+        pcs = tuple(np.unique(trace.pc[on_buffer & (trace.width > piece)]).tolist())
+        wider = set(layout_candidates(buffer, 2 * piece))
+        fresh = [change for change in layout_candidates(buffer, piece) if change not in wider]
+        if fresh and all(splittable(trace, pc) for pc in pcs):
+            split = AccessSplit(piece, pcs)
+            narrow, origin = split_accesses(rows, split)
+            # Each part of a split access lies inside the buffer and follows the input as the
+            # whole access does.
+            other = _search(
+                narrow,
+                buffer,
+                launch,
+                values,
+                on_buffer[moving][origin],
+                follows[moving][origin],
+                fresh,
+            )
+            tried += other.tried
+            after_split[split] = other
+            found += [
+                dataclasses.replace(
+                    item,
+                    wavefronts_before=search.wavefronts_before,
+                    excessive_before=search.excessive_before,
+                    excessive_sectors_before=search.excessive_sectors_before,
+                    split=split,
+                )
+                for item in other.suggestions
+                if item.excessive_after < search.excessive_before
+            ]
+        piece *= 2
+    better = tuple(sorted(found, key=suggestion_sort_key))
+    # The instructions that follow the input give their excess under the first change.
+    if better and better[0].split is not None:
+        dependent |= {
+            item.pc: dataclasses.replace(dependent[item.pc], excessive_after=item.excessive_after)
+            for item in after_split[better[0].split].dependent
+        }
+    return dataclasses.replace(
+        search, suggestions=better, tried=tried, dependent=tuple(dependent.values())
     )
 
 
@@ -605,7 +700,8 @@ def search_instruction(
 def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     """Return the order of a suggestion: fewest excess wavefronts and sectors first.
 
-    Among equal counts, a change that keeps the launch comes before one that lowers the
+    Among equal counts, a change that keeps every access whole comes before one that splits
+    accesses. Then a change that keeps the launch comes before one that lowers the
     blocks per SM, and that one before one over a shared memory limit; then fewer bytes
     first. Among equals, a column layout comes before a swizzle, a swizzle with fewer bits
     and a smaller shift first, and a padding or a column layout of a larger row first,
@@ -621,6 +717,7 @@ def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     return (
         suggestion.excessive_after,
         suggestion.excessive_sectors_after,
+        suggestion.split is not None,
         LAUNCH_ORDER[suggestion.launch.outcome] if suggestion.launch else 0,
         suggestion.extra_bytes,
         KIND_ORDER[type(change)],

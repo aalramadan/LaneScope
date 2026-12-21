@@ -176,6 +176,25 @@ def test_whatif_route_predicts_the_swizzled_read_with_its_code(server):
     assert {"label": "CuTe", "code": "Swizzle<5, 0, 5>"} in result["forms"]
 
 
+def test_whatif_route_counts_a_change_that_splits_wide_stores_and_shows_the_first_part(
+    tmp_path, serve, vector_filled_transpose
+):
+    vector_filled_transpose.save(tmp_path / "filled.npz")
+    with serve([tmp_path]) as instance:
+        body = {
+            "id": trace_id(instance, "filled.npz"),
+            "buffer": {"start": 0, "size": 4096},
+            "change": {"kind": "swizzle", "bits": 5, "base": 2, "shift": 5},
+            "row": 0,
+        }
+        response, data = request(instance, "/api/whatif", "POST", body)
+    assert response.status == 200, data
+    result = json.loads(data)
+    assert result["split_accesses"] == {"pcs": ["0x10"], "into_bytes": 4}
+    assert result["totals"]["wavefronts"]["excessive"] == {"before": 992, "after": 0}
+    assert (result["access"]["row"], result["access"]["width"]) == (0, 4)
+
+
 def test_whatif_route_counts_the_padding_of_wide_accesses_by_their_width(server):
     body = {
         "id": trace_id(server, "wide.npz"),

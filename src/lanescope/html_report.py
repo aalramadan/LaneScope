@@ -245,6 +245,7 @@ def _suggestions(
             else ""
         )
         + f'<td class="num">{item["extra_bytes"]}</td></tr>'
+        + _split_row(item["split_accesses"], 5 if sectors else 4)
         + _launch_row(item["launch"], 5 if sectors else 4)
         for item in data["changes"]
     )
@@ -270,6 +271,15 @@ def _recorded_values(item: dict) -> str:
         f", on the recorded input lower in {item['warps_lowered']} of "
         f"{item['warps_with_excess']} warps"
     )
+
+
+def _split_row(split: dict | None, columns: int) -> str:
+    """Return the row under a change that names the accesses it needs split, or nothing."""
+    if split is None:
+        return ""
+    note = text_view.split_accesses_note(split["pcs"], split["into_bytes"])
+    sentence = html.escape(f"{note[0].upper()}{note[1:]}.")
+    return f'<tr class="split"><td colspan="{columns}">{sentence}</td></tr>'
 
 
 def _launch_row(launch: dict | None, columns: int) -> str:
@@ -436,7 +446,7 @@ def _css() -> str:
         f"th,td{{border-bottom:1px solid {LIGHT['grid']};padding:4px 8px;text-align:left;"
         "white-space:nowrap}"
         ".num{text-align:right}code{font-size:12px}"
-        f".launch td{{white-space:normal;color:{LIGHT['ink2']}}}"
+        f".launch td,.split td{{white-space:normal;color:{LIGHT['ink2']}}}"
         f".warn td{{color:{LIGHT['warning']}}}"
         ".key{display:inline-flex;align-items:center;gap:4px;margin-left:12px}"
         "rect.cell:hover,path.bar:hover{opacity:.75}"

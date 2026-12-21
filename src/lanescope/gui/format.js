@@ -344,6 +344,17 @@ export function recordedValues(item) {
   return `On the recorded input, lower in ${count(item.warps_lowered)} of ${count(item.warps_with_excess)} warps; other inputs can give other counts.`;
 }
 
+// The accesses that a change needs split, such as "the accesses of the instruction at 0x10
+// split into 4-byte accesses".
+function splitAccesses(split) {
+  return `the accesses of ${instructionNames(split.pcs)} split into ${split.into_bytes}-byte accesses`;
+}
+
+// The sentence under a change that needs the wide accesses of a buffer split.
+export function splitNote(split) {
+  return sentence(`The change needs ${splitAccesses(split)}, since it moves their ${split.into_bytes}-byte parts apart`);
+}
+
 // What the top-ranked change does, such as "removes all 3,968 extra passes on this buffer".
 export function fixEffect(item) {
   const before = item.excessive_before;
@@ -360,7 +371,10 @@ export function fixEffect(item) {
   if (sectors > 0) {
     parts.push(`adds ${count(sectors)} excess sectors of global memory`);
   }
-  return parts.length === 3 ? `${parts[0]}, ${parts[1]}, and ${parts[2]}` : parts.join(" and ");
+  if (item.split_accesses) {
+    parts.push(`needs ${splitAccesses(item.split_accesses)}`);
+  }
+  return parts.length < 3 ? parts.join(" and ") : `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
 }
 
 // The launch outcomes of a change that the page shows in the warning style.

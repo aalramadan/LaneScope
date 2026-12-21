@@ -1210,7 +1210,8 @@ input[type="range"] {
   color: var(--muted);
 }
 
-.suggestion-list .launch {
+.suggestion-list .launch,
+.suggestion-list .split {
   grid-column: 1 / -1;
   font-size: 12px;
   color: var(--ink-2);

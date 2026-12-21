@@ -150,6 +150,26 @@ test("a ranked fix reads as the object of a sentence with its effect", () => {
   );
 });
 
+test("a change that needs wide accesses split names them and the width of their parts", () => {
+  const split = { pcs: ["0x10", "0x20"], into_bytes: 4 };
+  assert.equal(
+    format.splitNote(split),
+    "The change needs the accesses of the instructions at 0x10 and 0x20 split into 4-byte accesses, since it moves their 4-byte parts apart.",
+  );
+  const item = {
+    excessive_before: 992,
+    excessive_after: 0,
+    extra_bytes: 128,
+    excessive_sectors_before: 0,
+    excessive_sectors_after: 0,
+    split_accesses: { pcs: ["0x10"], into_bytes: 8 },
+  };
+  assert.equal(
+    format.fixEffect(item),
+    "removes all 992 extra passes on this buffer, adds 128 B of shared memory, and needs the accesses of the instruction at 0x10 split into 8-byte accesses",
+  );
+});
+
 test("a duration keeps three significant digits in the largest unit it fills", () => {
   const cases = [
     [768, "768 ns"],

@@ -298,11 +298,16 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "tried",
         "passed_over",
         "split_pcs",
+        "split_accesses",
         "dependent_instructions",
         "ranks_dependent",
         "forms",
     ):
         assert key in description
+
+
+def test_the_whatif_description_names_the_accesses_that_a_change_needs_split():
+    assert "split_accesses" in (mcp_server.whatif.__doc__ or "")
 
 
 def descriptions():

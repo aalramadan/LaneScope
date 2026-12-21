@@ -3,8 +3,9 @@ import functools
 
 import numpy as np
 
+from lanescope.cuda.line_info import RULE_OPCODES
 from lanescope.model.counters import InstructionCounters, count_instructions
-from lanescope.trace import Space, Trace
+from lanescope.trace import Kind, Space, Trace
 
 # Shared memory windows are far smaller than this limit, which keeps every
 # offset and size well inside the uint64 arithmetic of the traces.
@@ -13,6 +14,8 @@ MAX_OFFSET = 1 << MAX_OFFSET_BITS
 # Later buffers keep the alignment of the widest access, 16 bytes.
 ALIGNMENT = 16
 _MASK_BITS = 4
+# The narrowest access that a split of a wider one issues, one word.
+MIN_PIECE = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -284,6 +287,76 @@ def split_pcs(trace: Trace, buffer: Buffer) -> list[int]:
     return np.unique(trace.pc[split]).tolist()
 
 
+@dataclasses.dataclass(frozen=True)
+class AccessSplit:
+    """The shared accesses of some PCs, issued as accesses of `piece` bytes in turn."""
+
+    piece: int
+    pcs: tuple[int, ...]
+
+
+def splittable(trace: Trace, pc: int) -> bool:
+    """Return whether a program can issue the accesses of a PC as narrower ones in turn.
+
+    A plain load or store splits. An ldmatrix, a stmatrix, a cp.async, an atomic, and any
+    access of a trace without the instruction listing keep their width.
+    """
+    if (trace.kind[trace.pc == pc] == Kind.ATOMIC).any():
+        return False
+    # The listing keeps the opcodes of the instructions with rules of their own alone.
+    opcode = trace.opcode(pc)
+    return opcode.split(".")[0] not in RULE_OPCODES if opcode else bool(trace.listing)
+
+
+def needed_split(trace: Trace, buffer: Buffer, change: Change) -> AccessSplit | None:
+    """Return the accesses inside the buffer that the change needs issued as narrower ones.
+
+    None stands for a change that keeps every access whole, or for one that splits an access
+    that keeps its width or into pieces narrower than the narrowest access of the buffer.
+    """
+    inside = lanes_inside(trace, buffer).any(axis=1)
+    if not inside.any():
+        return None
+    piece, smallest = int(trace.width[inside].max()), smallest_piece(trace, inside)
+    while piece > smallest and not change.keeps_whole(piece):
+        piece //= 2
+    wide = inside & (trace.width > piece)
+    if not wide.any() or not change.keeps_whole(piece):
+        return None
+    pcs = tuple(np.unique(trace.pc[wide]).tolist())
+    return AccessSplit(piece, pcs) if all(splittable(trace, pc) for pc in pcs) else None
+
+
+def smallest_piece(trace: Trace, rows: np.ndarray) -> int:
+    """Return the narrowest access that a split of the rows may issue.
+
+    The narrowest access of the rows names their element, such as the float of a tile that
+    16-byte loads also read, and a split never cuts an element or a word.
+    """
+    return max(int(trace.width[rows].min()), MIN_PIECE)
+
+
+def split_accesses(trace: Trace, split: AccessSplit | None) -> tuple[Trace, np.ndarray]:
+    """Return the trace with the shared accesses of the split issued as narrower ones in turn.
+
+    The second value gives the row of the trace that each row comes from.
+    """
+    if split is None:
+        return trace, np.arange(len(trace))
+    rows = (
+        (trace.space == Space.SHARED) & np.isin(trace.pc, split.pcs) & (trace.width > split.piece)
+    )
+    parts = np.where(rows, trace.width.astype(np.int64) // split.piece, 1)
+    origin = np.repeat(np.arange(len(trace)), parts)
+    narrow = trace.select(origin)
+    # Part k of a split access starts k * piece bytes into the bytes of each lane.
+    part = np.arange(len(origin)) - np.repeat(np.cumsum(parts) - parts, parts)
+    split_rows = rows[origin]
+    offsets = np.where(split_rows, part * split.piece, 0).astype(np.uint64)
+    addresses = narrow.addr + offsets[:, None] * narrow.active()
+    return narrow.with_addresses(addresses, np.where(split_rows, split.piece, narrow.width)), origin
+
+
 def apply_layout_change(trace: Trace, buffer: Buffer, change: Change) -> Trace:
     """Return the trace with every shared access inside the buffer moved by the change."""
     return trace.with_addresses(BufferLanes(trace, buffer).moved(change))
@@ -343,24 +416,33 @@ class BufferLanes:
         )
 
 
-def compare_layout_counters(trace: Trace, buffer: Buffer, change: Change) -> list[Comparison]:
-    """Return the counters before and after the change of every instruction it affects."""
-    changed = apply_layout_change(trace, buffer, change)
-    active = trace.active()
-    shared = (trace.space == Space.SHARED)[:, None] & active
-    affected = ((changed.addr != trace.addr) & active).any(axis=1) | (
-        shared & buffer.contains(trace.addr)
+def compare_layout_counters(
+    trace: Trace, buffer: Buffer, change: Change, split: AccessSplit | None = None
+) -> list[Comparison]:
+    """Return the counters before and after the change of every instruction it affects.
+
+    After the change, the accesses of a split go as narrower ones in turn.
+    """
+    narrow, origin = split_accesses(trace, split)
+    changed = apply_layout_change(narrow, buffer, change)
+    active = narrow.active()
+    shared = (narrow.space == Space.SHARED)[:, None] & active
+    moved = ((changed.addr != narrow.addr) & active).any(axis=1) | (
+        shared & buffer.contains(narrow.addr)
     ).any(axis=1)
+    affected = np.zeros(len(trace), dtype=bool)
+    affected[origin[moved]] = True
     # The global side of a copy into the buffer counts its sectors from the rows it writes.
     partners = trace.copy_partners
     affected[[partners[row] for row in np.flatnonzero(affected).tolist() if row in partners]] = True
     rows = rows_of_instructions(trace, affected)
-    # Counting a subset numbers its rows from zero, so worst rows map back to the trace.
-    index = np.flatnonzero(rows)
+    narrow_rows = rows[origin]
     before = count_instructions(trace.select(rows))
-    after = count_instructions(changed.select(rows))
+    after = count_instructions(changed.select(narrow_rows))
+    # Counting a subset numbers its rows from zero, so worst rows map back to the trace.
+    index, narrow_index = np.flatnonzero(rows), origin[narrow_rows]
     return [
-        Comparison(_in_trace(old, index), _in_trace(new, index))
+        Comparison(_in_trace(old, index), _in_trace(new, narrow_index))
         for old, new in zip(before, after, strict=True)
     ]
 

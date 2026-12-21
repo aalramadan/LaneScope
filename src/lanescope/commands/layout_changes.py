@@ -83,6 +83,8 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
         print(f"shared addresses above the buffer move up by {data['later_shift']} bytes")
     if data["split_pcs"]:
         print(_split_note(data["split_pcs"]))
+    if split := data["split_accesses"]:
+        print(text_view.split_accesses_note(split["pcs"], split["into_bytes"]))
     print(
         f"{'pc':8}{'line':>5}  {'space':7}{'kind':7}{'unit':11}{'before':>8}{'after':>8}"
         f"{'ideal':>7}{'excessive before':>18}{'after':>7}"
@@ -102,7 +104,8 @@ def _split_note(pcs: list[str]) -> str:
     """Return the line that names the instructions whose lanes a change moves in part."""
     verb = "has" if len(pcs) == 1 else "have"
     return (
-        f"{_pc_names(pcs)} {verb} lanes inside and outside the buffer, or below and above it. "
+        f"{text_view.pc_names(pcs)} {verb} lanes inside and outside the buffer, or below and "
+        "above it. "
         "A change moves the lanes inside and a padding those above, and leaves the others, a "
         "layout that no index expression gives."
     )
@@ -338,6 +341,8 @@ def _fix_lines(number: int, item: dict) -> list[str]:
         f"{indent}excessive wavefronts {item['excessive_before']} -> {item['excessive_after']}"
         f"{recorded}{sectors}, {item['extra_bytes']} extra bytes",
     ]
+    if split := item["split_accesses"]:
+        lines.append(f"{indent}{text_view.split_accesses_note(split['pcs'], split['into_bytes'])}")
     lines += [f"{indent}{line}" for line in _code_lines(item["forms"])]
     if item["launch"] is not None:
         lines.append(f"{indent}launch: {item['launch']['sentence']}")
@@ -404,11 +409,3 @@ def _code_lines(forms: list[dict]) -> list[str]:
         if name == "Declaration" or name.startswith("Rows of"):
             found += [line for line in code.splitlines() if not line.startswith("//")]
     return found
-
-
-def _pc_names(pcs: list[str]) -> str:
-    if len(pcs) == 1:
-        return f"pc {pcs[0]}"
-    if len(pcs) == 2:
-        return f"pcs {pcs[0]} and {pcs[1]}"
-    return f"pcs {', '.join(pcs[:-1])}, and {pcs[-1]}"

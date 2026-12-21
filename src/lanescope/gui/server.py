@@ -20,7 +20,7 @@ import numpy as np
 
 from lanescope import __version__, kernel_names, kernel_times, summary, summary_text, trace_reports
 from lanescope.fixes import codegen, ranking
-from lanescope.fixes.layouts import Buffer, apply_layout_change, infer_buffer, lanes_inside
+from lanescope.fixes.layouts import Buffer, infer_buffer, lanes_inside
 from lanescope.nsight import validate
 from lanescope.trace import Space, Trace, read_metadata
 
@@ -634,7 +634,7 @@ def _whatif(loaded: LoadedTrace, buffer: Buffer, body: dict) -> dict:
     if row is not None:
         if not isinstance(row, int) or isinstance(row, bool):
             raise ValueError("row must be an integer")
-        data["access"] = trace_reports.access(apply_layout_change(trace, buffer, change), row)
+        data["access"] = trace_reports.access_after(trace, buffer, change, row)
     return data
 
 

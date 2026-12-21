@@ -26,6 +26,76 @@ def shared_trace(*accesses):
     )
 
 
+def test_split_accesses_turn_a_16_byte_access_into_four_of_4_bytes_in_turn():
+    lanes = tuple(16 * lane if lane % 2 == 0 else None for lane in range(WARP_SIZE))
+    others = tuple(4 * lane for lane in range(WARP_SIZE))
+    trace = Trace.from_accesses(
+        [
+            Access(0x10, Space.SHARED, Kind.STORE, 16, lanes),
+            Access(0x20, Space.SHARED, Kind.LOAD, 4, others),
+        ]
+    )
+    split, origin = layouts.split_accesses(trace, layouts.AccessSplit(4, (0x10,)))
+    assert split.pc.tolist() == [0x10] * 4 + [0x20]
+    assert split.width.tolist() == [4, 4, 4, 4, 4]
+    assert origin.tolist() == [0, 0, 0, 0, 1]
+    for part in range(4):
+        moved = tuple(None if lane is None else lane + 4 * part for lane in lanes)
+        assert split.lane_addresses(part) == moved
+    assert split.lane_addresses(4) == others
+
+
+def one_access(opcodes=None, listing=None, kind=Kind.STORE):
+    metadata = {"opcodes": opcodes} if opcodes is not None else {}
+    if listing is not None:
+        metadata["listing"] = listing
+    lanes = tuple(16 * lane for lane in range(WARP_SIZE))
+    return Trace.from_accesses([Access(0x10, Space.SHARED, kind, 16, lanes)], metadata)
+
+
+@pytest.mark.parametrize(
+    ("trace", "splits"),
+    [
+        (one_access({"0x10": "STS.128"}), True),
+        (one_access(listing=True), True),
+        (one_access({"0x10": "LDSM.16.M88.4"}, listing=True), False),
+        (one_access({"0x10": "LDGSTS.E.BYPASS.128"}, listing=True), False),
+        (one_access(listing=True, kind=Kind.ATOMIC), False),
+        (one_access(listing=False), False),
+        (one_access(), False),
+    ],
+)
+def test_only_plain_loads_and_stores_of_a_listed_kernel_split(trace, splits):
+    assert layouts.splittable(trace, 0x10) is splits
+
+
+def test_a_change_needs_the_wide_plain_accesses_that_it_would_split_issued_as_narrower_ones(
+    vector_filled_transpose,
+):
+    trace, buffer = vector_filled_transpose, TILE_BUFFER
+    assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(5, 2, 5)) == layouts.AccessSplit(
+        4, (0x10,)
+    )
+    assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(4, 3, 4)) == layouts.AccessSplit(
+        8, (0x10,)
+    )
+    assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(3, 4, 3)) is None
+    assert layouts.needed_split(trace, buffer, layouts.Padding(128, 2)) is None
+
+
+def test_comparison_counts_the_split_accesses_after_the_change_and_the_wide_ones_before(
+    vector_filled_transpose,
+):
+    trace, change = vector_filled_transpose, layouts.XorSwizzle(5, 2, 5)
+    split = layouts.needed_split(trace, TILE_BUFFER, change)
+    found = layouts.compare_layout_counters(trace, TILE_BUFFER, change, split)
+    store = next(item for item in found if item.before.pc == 0x10)
+    assert (store.before.width, store.after.width) == (16, 4)
+    assert store.after.excessive == 0
+    assert int(trace.pc[store.after.worst_row]) == 0x10
+    assert sum(item.after.excessive for item in found) == 0
+
+
 def test_padding_one_float_per_row_removes_the_column_conflicts():
     result = after_change(layouts.Padding(ROW_BYTES, 4))
     assert result[demos.PC_LOAD_TILE].before.excessive == 3968

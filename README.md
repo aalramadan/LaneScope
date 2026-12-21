@@ -160,7 +160,7 @@ lanescope gui run1
 ```
 
 > [!TIP]
-> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
+> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. Kernels of one name in two modules count apart, such as the fused kernels that JAX compiles for each program. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
 
 ### 📊 Rank Every Launch
 

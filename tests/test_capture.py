@@ -1276,6 +1276,29 @@ def test_recorder_records_only_the_first_launches_of_a_kernel_up_to_its_limit(tm
     assert (manifest["seen"], manifest["saved"], manifest["beyond_limit"]) == (5, 2, 3)
 
 
+# A JIT compiler, such as XLA, gives kernels of the same name to the modules of many programs.
+TWO_MODULES_OF_ONE_NAME = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+first = count_kernel(driver, "scale_rows")
+second = count_kernel(driver, "scale_rows")
+out = driver.alloc(4 * 64)
+for kernel in (first, second, first, second, first, second):
+    launch(driver, kernel, out, 1)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_recorder_counts_the_launch_limit_apart_for_kernels_of_one_name_in_two_modules(tmp_path):
+    _, out_dir = record_script(tmp_path, TWO_MODULES_OF_ONE_NAME, launches=2)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["saved"], manifest["beyond_limit"]) == (6, 4, 2)
+
+
 @needs_gpu
 def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
     traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")

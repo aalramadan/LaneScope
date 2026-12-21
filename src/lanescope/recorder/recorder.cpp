@@ -705,7 +705,8 @@ private:
                 ++counts_.outside_ctas;
                 return {};
             }
-            if (settings_.launch_limit > 0 && ++kernel_launches_[kernel] > settings_.launch_limit) {
+            if (settings_.launch_limit > 0 &&
+                ++kernel_launches_[{data.module, kernel}] > settings_.launch_limit) {
                 ++counts_.beyond_limit;
                 return {};
             }
@@ -1223,7 +1224,8 @@ private:
     std::map<CUdevice, std::string> device_facts_;
     std::map<std::string, bool> filter_matches_;
     std::map<std::thread::id, GraphLaunch> graph_launches_;
-    std::map<std::string, u64> kernel_launches_;
+    // Kernels of one name in two modules, as a JIT compiler such as XLA makes them, count apart.
+    std::map<std::pair<CUmodule, std::string>, u64> kernel_launches_;
     std::set<std::string> kernel_names_;
     std::string allocation_error_;
     std::vector<std::string> unfinished_;

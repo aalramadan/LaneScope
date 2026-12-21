@@ -68,7 +68,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--launches",
         type=argument_types.positive_count,
         metavar="N",
-        help="record only the first N launches of each kernel",
+        help="record only the first N launches of each kernel of each module",
     )
     run.add_argument(
         "--progress",

@@ -223,7 +223,7 @@ time before  range over rounds   time after  range over rounds        speedup  k
      768 ns         736-832 ns       768 ns         767-800 ns  within spread  scale
     1.35 ms       1.34-1.36 ms      1.13 ms       1.12-1.13 ms          1.20x  all kernels
 
-within spread: the rounds of the two sides lie apart by less than the larger of their spreads, the slowest round of a side minus its fastest. The difference can then come from the noise of the rounds, and it counts as neither a speedup nor a slowdown.
+within spread: the rounds of the two sides lie apart by less than the larger of their spreads, the slowest round of a side minus its fastest, and a rank test of the rounds, the Mann-Whitney U test, finds no difference at the 5% level. The difference can then come from the noise of the rounds, and it counts as neither a speedup nor a slowdown. More rounds let the test find a smaller difference. lanescope time --rounds 15 before after times the two sides again.
 ```
 
 The padding removes every extra pass of the transpose and makes it 1.20 times faster on an RTX 5070 Laptop GPU. It leaves the three other kernels unchanged, with equal passes in the two recordings. Their speedup column reads `within spread`, a difference smaller than the variation between the rounds, which counts as no change.

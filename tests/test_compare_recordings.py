@@ -80,7 +80,11 @@ def test_compare_prints_the_passes_and_the_times_of_each_kernel_before_and_after
         "1.65", "ms", "1.60-1.70", "ms", "410", "us", "400-420", "us", "4.02x", "transpose"
     ]  # fmt: skip
     assert times[2].split()[-3:] == ["within", "spread", "histogram"]
-    assert any(line.startswith("within spread: the rounds of the two sides") for line in out)
+    (footnote,) = [line for line in out if line.startswith("within spread: the rounds")]
+    assert "a rank test of the rounds, the Mann-Whitney U test, finds no difference" in footnote
+    assert footnote.endswith(
+        f"lanescope time --rounds 15 {before} {after} times the two sides again."
+    )
     alone = out[out.index("Kernels of one side alone") + 2]
     assert alone.split() == ["before", "only", "1", "1,792", "10.0", "us", "row_sums"]
     assert not any(line.startswith("Next step") for line in out)

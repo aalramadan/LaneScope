@@ -229,7 +229,8 @@ def compare(before_path: str, after_path: str) -> dict:
     time_ns over the rounds of lanescope time of each side, with time_range_ns over the
     rounds and the speedup, before over after. within_spread is true where the ranges of
     the rounds lie apart by less than the larger spread of the two sides, its slowest round
-    minus its fastest, which makes no speedup claim. matched_instances is all where both
+    minus its fastest, and a Mann-Whitney U test of the rounds finds no difference at the 5%
+    level, which makes no speedup claim. matched_instances is all where both
     sides hold the same instances of the template, some where the row adds up only the
     shared ones, and none where the instances differ and the row adds up all of them.
     only_before and only_after list the templates of one side alone, and the instances of

@@ -28,6 +28,8 @@ WITHIN_SPREAD = "within spread"
 TOO_FEW_ROUNDS = "too few rounds"
 # The rounds that the next step proposes for a timing of too few rounds, as lanescope time takes.
 ROUNDS = 5
+# Enough rounds for the rank test to find a difference of a few percent.
+MANY_ROUNDS = 15
 # How a row names the instances it adds up, by its matched_instances.
 INSTANCE_MARKS = {"all": "", "some": "(shared instances)", "none": "(instances differ)"}
 # The longest command that the header of a side shows whole, and the most kernels that the
@@ -371,19 +373,20 @@ def _times_table(data: dict, limit: int, before: pathlib.Path, after: pathlib.Pa
     table.under += _hidden_kernels(len(rows) - limit)
     table.total = _times_row(data["total"], "all kernels")
     changes = [row["time"] for row in [*rows[:limit], data["total"]]]
+    folders = " ".join(quoted(recording_comparison.times_folder(path)) for path in (before, after))
     if any(change["within_spread"] and change["enough_rounds"] for change in changes):
         table.footnotes.append(
             (
                 f"{WITHIN_SPREAD}: the rounds of the two sides lie apart by less than the larger "
-                "of their spreads, the slowest round of a side minus its fastest. The difference "
-                "can then come from the noise of the rounds, and it counts as neither a speedup "
-                "nor a slowdown.",
+                "of their spreads, the slowest round of a side minus its fastest, and a rank test "
+                "of the rounds, the Mann-Whitney U test, finds no difference at the 5% level. The "
+                "difference can then come from the noise of the rounds, and it counts as neither "
+                "a speedup nor a slowdown. More rounds let the test find a smaller difference. ",
+                Code(f"lanescope time --rounds {MANY_ROUNDS} {folders}"),
+                " times the two sides again.",
             )
         )
     if any(change["enough_rounds"] is False for change in changes):
-        folders = " ".join(
-            quoted(recording_comparison.times_folder(path)) for path in (before, after)
-        )
         table.footnotes.append(
             (
                 f"{TOO_FEW_ROUNDS}: a side has kernel times of fewer than "

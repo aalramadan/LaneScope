@@ -1,4 +1,7 @@
+import collections
+import math
 import pathlib
+from collections.abc import Sequence
 
 from lanescope import kernel_names, summary, summary_text
 
@@ -7,6 +10,10 @@ COUNTS = ("achieved", "ideal", "excessive")
 # Times of fewer rounds than this on a side claim no speedup, since their spread says
 # nothing of the noise.
 MIN_ROUNDS = 3
+# A rank test of the rounds that gives at most this two-sided p-value finds a difference.
+SIGNIFICANCE = 0.05
+# The rank test takes its exact distribution for samples without ties up to this size.
+EXACT_ROUNDS = 25
 
 
 def read_side(path: pathlib.Path, processes: bool = False) -> dict:
@@ -161,6 +168,7 @@ def _unshared_instances(entry: dict, shared: set[str]) -> list[dict]:
 def _kernel_row(before: dict, after: dict, enough: bool) -> dict:
     """Return the row of one template or one instance, named as both sides name it."""
     first, second = _side_summary(before), _side_summary(after)
+    rounds = (before["round_ns"], after["round_ns"])
     same = before["full_name"] == after["full_name"]
     template = kernel_names.template_name(before["full_name"])
     return {
@@ -168,7 +176,7 @@ def _kernel_row(before: dict, after: dict, enough: bool) -> dict:
         "full_name": before["full_name"] if same else template,
         "before": first,
         "after": second,
-        "time": _time_change(first, second, enough),
+        "time": _time_change(first, second, enough, rounds),
     }
 
 
@@ -193,35 +201,83 @@ def _unmatched(entry: dict, template: str | None = None) -> dict:
     } | _side_summary(entry)
 
 
-def _time_change(before: dict, after: dict, enough: bool) -> dict:
+def _time_change(
+    before: dict,
+    after: dict,
+    enough: bool,
+    rounds: tuple[Sequence[float] | None, Sequence[float] | None],
+) -> dict:
     """Return the speedup of a row, whether it lies within the spread, and whether rounds suffice.
 
-    A difference counts as a change only when the ranges of the rounds lie apart by at
-    least the larger spread of the two sides, its slowest round minus its fastest.
+    A difference counts as a change when the ranges of the rounds lie apart by at least the
+    larger spread of the two sides, its slowest round minus its fastest, or when a rank test
+    of the rounds finds it. The test gains power with more rounds, which widen the ranges.
     """
     if before["time_ns"] is None or after["time_ns"] is None:
         return {"speedup": None, "within_spread": None, "enough_rounds": None}
     (low, high), (other_low, other_high) = before["time_range_ns"], after["time_range_ns"]
     gap = max(other_low - high, low - other_high)
+    apart = gap > 0 and gap >= max(high - low, other_high - other_low)
+    first, second = rounds
+    tested = bool(first and second) and rank_test_p(first, second) <= SIGNIFICANCE
     return {
         "speedup": before["time_ns"] / after["time_ns"] if after["time_ns"] else None,
-        "within_spread": gap <= 0 or gap < max(high - low, other_high - other_low),
+        "within_spread": not (apart or tested),
         "enough_rounds": enough,
     }
 
 
+def rank_test_p(first: Sequence[float], second: Sequence[float]) -> float:
+    """Return the two-sided p-value of the Mann-Whitney U test of two samples.
+
+    Samples without ties of up to EXACT_ROUNDS values take the exact distribution, and the
+    others the normal approximation with the corrections for ties and continuity.
+    """
+    n1, n2 = len(first), len(second)
+    u = sum((x > y) + 0.5 * (x == y) for x in first for y in second)
+    ties = [count for count in collections.Counter([*first, *second]).values() if count > 1]
+    if not ties and max(n1, n2) <= EXACT_ROUNDS:
+        counts = _u_counts(n1, n2)
+        below, above = sum(counts[: int(u) + 1]), sum(counts[int(u) :])
+        return min(1.0, 2 * min(below, above) / sum(counts))
+    n = n1 + n2
+    variance = n1 * n2 / 12 * (n + 1 - sum(tie**3 - tie for tie in ties) / (n * (n - 1)))
+    if variance <= 0:
+        return 1.0
+    z = max(abs(u - n1 * n2 / 2) - 0.5, 0.0) / math.sqrt(variance)
+    return math.erfc(z / math.sqrt(2))
+
+
+def _u_counts(n1: int, n2: int) -> list[int]:
+    """Return how many orders of two samples without ties give each value of U, from 0 up."""
+    # The counts are the coefficients of the Gaussian binomial coefficient (n1 + n2, n1),
+    # the product over i of (1 - q^(n2 + i)) / (1 - q^i).
+    counts = [1] + [0] * (n1 * n2)
+    for i in range(1, n1 + 1):
+        for k in range(len(counts) - 1, n2 + i - 1, -1):
+            counts[k] -= counts[k - n2 - i]
+        for k in range(i, len(counts)):
+            counts[k] += counts[k - i]
+    return counts
+
+
 def _total_row(before: dict, after: dict, enough: bool) -> dict:
     sides = {}
+    rounds_of = {}
     for name, data in (("before", before), ("after", after)):
         timed = data["times"][0] if data["times"] else None
         rounds = timed["round_ns"] if timed else None
+        rounds_of[name] = rounds
         sides[name] = {
             "launches": data["traces"],
             **{unit: {key: data["totals"][unit][key] for key in COUNTS} for unit in summary.UNITS},
             "time_ns": timed["total_ns"] if timed else None,
             "time_range_ns": [min(rounds), max(rounds)] if rounds else None,
         }
-    return sides | {"time": _time_change(sides["before"], sides["after"], enough)}
+    change = _time_change(
+        sides["before"], sides["after"], enough, (rounds_of["before"], rounds_of["after"])
+    )
+    return sides | {"time": change}
 
 
 def _timed_rounds(data: dict) -> int | None:

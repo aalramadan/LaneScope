@@ -80,6 +80,83 @@ def test_a_change_counts_only_when_the_ranges_lie_apart_by_the_larger_spread(
     assert data["total"]["time"]["within_spread"] is within
 
 
+def test_a_rank_test_of_many_rounds_finds_a_shift_whose_ranges_overlap():
+    rounds = [1_000 + 7 * index for index in range(15)]
+    before = side(
+        "a", [demos.transpose_trace()], timing(transpose=[50 + value for value in rounds])
+    )
+    after = side("b", [demos.transpose_trace()], timing(transpose=rounds))
+    data = recording_comparison.compare_summaries(before, after)
+    assert data["kernels"][0]["time"]["within_spread"] is False
+    assert data["kernels"][0]["time"]["speedup"] == 1_099 / 1_049
+
+
+def test_overlapping_rounds_of_five_lie_within_the_spread():
+    before = side(
+        "a", [demos.transpose_trace()], timing(transpose=[1_040, 1_070, 1_100, 1_130, 1_160])
+    )
+    after = side(
+        "b", [demos.transpose_trace()], timing(transpose=[1_000, 1_030, 1_060, 1_090, 1_120])
+    )
+    (row,) = recording_comparison.compare_summaries(before, after)["kernels"]
+    assert row["time"]["within_spread"] is True
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (
+            [1_000 + 7 * index for index in range(15)],
+            [1_050 + 7 * index for index in range(15)],
+            0.000215062747,
+        ),
+        ([1_000, 1_030, 1_060, 1_090, 1_120], [1_040, 1_070, 1_100, 1_130, 1_160], 0.222222222222),
+        ([1, 2, 3], [4, 5, 6], 0.1),
+        ([1, 2, 3, 4], [5, 6, 7, 8], 0.028571428571),
+        (
+            [
+                1_000,
+                1_000,
+                1_010,
+                1_020,
+                1_020,
+                1_030,
+                1_040,
+                1_040,
+                1_050,
+                1_050,
+                1_060,
+                1_060,
+                1_070,
+                1_080,
+                1_080,
+            ],
+            [
+                1_040,
+                1_040,
+                1_050,
+                1_060,
+                1_060,
+                1_070,
+                1_080,
+                1_080,
+                1_090,
+                1_090,
+                1_100,
+                1_100,
+                1_110,
+                1_120,
+                1_120,
+            ],
+            0.001242459599,
+        ),
+        ([1_000] * 3, [1_000] * 3, 1.0),
+    ],
+)
+def test_the_rank_test_gives_the_p_values_of_the_mann_whitney_u_test(first, second, expected):
+    assert recording_comparison.rank_test_p(first, second) == pytest.approx(expected, rel=1e-5)
+
+
 def test_a_side_without_times_gives_no_speedup():
     before = side("a", [demos.transpose_trace()], timing(transpose=[500]))
     after = side("b", [padded_transpose()])

@@ -274,11 +274,11 @@ def record(
     absolute, receives the traces. A recording into a folder that holds one replaces it.
     kernel records only the kernels whose C++ name holds the text, ctas takes FIRST:COUNT
     of the CTAs of each launch (0:64 by default), launches records the first launches of
-    each kernel, and capacity the records kept per launch. A program still running after
-    timeout_seconds is stopped. The answer gives the folder, its traces, recording with
-    the fate of the launches as recording.json gives it, run with the command and the
-    options that lanescope time and compare read, and messages with the notes of the
-    recorder, such as lost records. Then summary ranks the conflicts, time times the
+    each kernel in each module, and capacity the records kept per launch. A program still
+    running after timeout_seconds is stopped. The answer gives the folder, its traces,
+    recording with the fate of the launches as recording.json gives it, run with the
+    command and the options that lanescope time and compare read, and messages with the
+    notes of the recorder, such as lost records. Then summary ranks the conflicts, time times the
     kernels, and compare sets a recording after a fix against the one before.
     """
     if not command or not all(isinstance(part, str) and part for part in command):

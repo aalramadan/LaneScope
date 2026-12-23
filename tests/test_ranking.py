@@ -765,29 +765,9 @@ def test_launch_check_tells_a_static_buffer_from_a_dynamic_one(rtx_5070_launch):
     )
 
 
-GLOBAL_BASE = 0x7F0000000000
-
-
-def tile_with_a_copy_above(rows=36, tile=1024):
-    """Return a tile of floats read by columns, with a 16-byte cp.async into the array above."""
-    accesses = []
-    for warp in range(rows):
-        lanes = tuple(tile + 128 * warp + 4 * lane for lane in range(WARP_SIZE))
-        accesses.append(Access(0x100, Space.SHARED, Kind.STORE, 4, lanes, warp=warp))
-    for warp in range(WARP_SIZE):
-        lanes = tuple(tile + 4 * warp + 128 * lane for lane in range(WARP_SIZE))
-        accesses.append(Access(0x110, Space.SHARED, Kind.LOAD, 4, lanes, warp=warp))
-    above = tile + rows * 128
-    for warp in range(4):
-        sources = tuple(GLOBAL_BASE + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
-        targets = tuple(above + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
-        accesses.append(Access(0x200, Space.GLOBAL, Kind.LOAD, 16, sources, warp=warp))
-        accesses.append(Access(0x200, Space.SHARED, Kind.STORE, 16, targets, warp=warp))
-    metadata = {"arch": "sm_120", "opcodes": {"0x200": "LDGSTS.E.BYPASS.128"}}
-    return Trace.from_accesses(accesses, metadata)
-
-
-def test_the_counts_of_a_padding_cover_the_copy_above_the_buffer_that_it_moves():
+def test_the_counts_of_a_padding_cover_the_copy_above_the_buffer_that_it_moves(
+    tile_with_a_copy_above,
+):
     trace = tile_with_a_copy_above()
     buffer = layouts.Buffer(1024, 36 * 128)
     found = ranking.search(trace, buffer)
@@ -800,12 +780,15 @@ def test_the_counts_of_a_padding_cover_the_copy_above_the_buffer_that_it_moves()
         item.excessive for item in moved if item.space is Space.GLOBAL
     )
     assert padding.excessive_after == 32
+    assert found.counts_above
     assert found.suggestions[0].change == layouts.XorSwizzle(5, 2, 5)
     places = [item.change for item in found.suggestions]
     assert places.index(layouts.XorSwizzle(4, 3, 4)) < places.index(padding.change)
 
 
-def test_a_search_leaves_the_counts_of_arrays_above_alone_when_no_change_alters_them():
+def test_a_search_leaves_the_counts_of_arrays_above_alone_when_no_change_alters_them(
+    tile_with_a_copy_above,
+):
     trace = tile_with_a_copy_above(rows=32)
     found = ranking.search(trace, layouts.Buffer(1024, 32 * 128))
     assert found.suggestions[0].excessive_before == 992

@@ -312,6 +312,7 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "split_pcs",
         "split_accesses",
         "wide_accesses",
+        "counts_above",
         "dependent_instructions",
         "ranks_dependent",
         "forms",

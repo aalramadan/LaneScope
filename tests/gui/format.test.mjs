@@ -152,6 +152,7 @@ test("a ranked fix reads as the object of a sentence with its effect", () => {
   assert.equal(format.fixName({ kind: "swizzle", bits: 5, base: 2, shift: 5 }), "swizzling the byte offsets with Swizzle<5,2,5>");
   const item = { excessive_before: 192, excessive_after: 64, extra_bytes: 0, excessive_sectors_before: 0, excessive_sectors_after: 0 };
   assert.equal(format.fixEffect(item), "removes 128 of the 192 extra passes on this buffer");
+  assert.equal(format.fixEffect(item, true), "removes 128 of the 192 extra passes on this buffer and the arrays above it");
   const padded = { ...item, excessive_after: 0, extra_bytes: 128, excessive_sectors_after: 8 };
   assert.equal(
     format.fixEffect(padded),

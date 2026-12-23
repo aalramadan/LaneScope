@@ -343,6 +343,7 @@ def suggest(
         "tried": chosen.tried,
         "screened": dataclasses.asdict(chosen.screen) if chosen.screen else None,
         "removed": chosen.removed,
+        "counts_above": chosen.counts_above,
         "note": None if chosen.suggestions else _nothing_lowers(chosen),
         "launch": launch,
         "launch_left_out": len(chosen.suggestions) - len(listed),

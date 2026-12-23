@@ -1373,6 +1373,21 @@ def test_suggest_says_that_the_compiler_can_split_the_wide_accesses_of_narrow_el
     assert "The compiler can split" not in capsys.readouterr().out
 
 
+def test_suggest_says_that_its_counts_take_in_the_arrays_above_the_buffer(
+    tile_with_a_copy_above, trace_path, tmp_path, capsys
+):
+    path = tmp_path / "copy.npz"
+    tile_with_a_copy_above().save(path)
+    note = (
+        "These counts take in the accesses of the shared arrays above the buffer, since a "
+        "padding moves them."
+    )
+    assert main(["suggest", str(path), "--buffer", "1024:4608"]) == 0
+    assert note in capsys.readouterr().out.splitlines()
+    assert main(["suggest", str(trace_path)]) == 0
+    assert note not in capsys.readouterr().out
+
+
 def test_suggest_of_a_buffer_that_no_change_fits_says_so(trace_path, capsys):
     assert main(["suggest", str(trace_path), "--buffer", "0x400:4097"]) == 0
     out = capsys.readouterr().out

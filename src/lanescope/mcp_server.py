@@ -200,7 +200,8 @@ def suggest(
 ) -> dict:
     """Rank paddings, swizzles, and column layouts of a shared buffer.
 
-    Each change gives the excess wavefronts of the buffer and the excess global sectors of
+    Each change gives the excess wavefronts of the buffer, and with counts_above true also
+    those of the shared arrays above it, which some padding alters, and the excess global sectors of
     the cp.async copies that fill it, before and after the change, and its C++ forms in
     forms for elements of element_bytes bytes, by default the width that most accesses use.
     Give buffer_start and buffer_size for a known buffer. Otherwise the buffer is the range

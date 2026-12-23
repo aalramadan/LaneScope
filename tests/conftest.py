@@ -11,7 +11,7 @@ import pytest
 
 from lanescope import demos
 from lanescope.gui import server as gui
-from lanescope.trace import Access, Kind, Space, Trace
+from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 RTX_5070_DEVICE = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_launch_limits.json").read_text()
@@ -64,6 +64,31 @@ def vector_row_sums():
         accesses.append(Access(0x20, Space.SHARED, Kind.LOAD, 16, lanes, 0, chunk))
     opcodes = {"0x10": "STS", "0x20": "LDS.128"}
     return Trace.from_accesses(accesses, {"arch": "sm_120", "opcodes": opcodes})
+
+
+def copy_above_a_tile(rows=36, tile=1024):
+    """Return a tile of floats read by columns, with a 16-byte cp.async into the array above."""
+    accesses = []
+    for warp in range(rows):
+        lanes = tuple(tile + 128 * warp + 4 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x100, Space.SHARED, Kind.STORE, 4, lanes, warp=warp))
+    for warp in range(WARP_SIZE):
+        lanes = tuple(tile + 4 * warp + 128 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x110, Space.SHARED, Kind.LOAD, 4, lanes, warp=warp))
+    above = tile + rows * 128
+    for warp in range(4):
+        sources = tuple(0x7F0000000000 + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
+        targets = tuple(above + 512 * warp + 16 * lane for lane in range(WARP_SIZE))
+        accesses.append(Access(0x200, Space.GLOBAL, Kind.LOAD, 16, sources, warp=warp))
+        accesses.append(Access(0x200, Space.SHARED, Kind.STORE, 16, targets, warp=warp))
+    metadata = {"arch": "sm_120", "opcodes": {"0x200": "LDGSTS.E.BYPASS.128"}}
+    return Trace.from_accesses(accesses, metadata)
+
+
+@pytest.fixture
+def tile_with_a_copy_above():
+    """Return the function that builds a tile read by columns with a copy into the array above."""
+    return copy_above_a_tile
 
 
 @pytest.fixture

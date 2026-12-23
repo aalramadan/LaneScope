@@ -1,4 +1,6 @@
 import pathlib
+import re
+import shutil
 
 from lanescope.tpu import compiler_dumps
 from lanescope.tpu.compiler_dumps import VmemBuffer
@@ -11,6 +13,16 @@ def test_a_dump_yields_the_kernels_of_the_static_estimate_and_not_the_top_level_
 
     assert [kernel.name for kernel in kernels] == ["kernel.1"]
     assert kernels[0].cycles == 320_297
+
+
+def test_files_named_with_the_stage_before_the_kernel_read_the_same(tmp_path):
+    shutil.copytree(DUMP / "static", tmp_path / "static")
+    (tmp_path / "jf").mkdir()
+    for path in (DUMP / "jf").iterdir():
+        identifier, name, stage, kind = re.fullmatch(r"(\d+)-(.+?)-(\d+)-(.+)", path.name).groups()
+        shutil.copy(path, tmp_path / "jf" / f"{identifier}-{stage}-{name}-{kind}")
+
+    assert compiler_dumps.read_dump(tmp_path) == compiler_dumps.read_dump(DUMP)
 
 
 def test_the_unit_use_sums_each_column_over_the_bundles():

@@ -343,26 +343,25 @@ def write_process_manifest(out_dir, **counts):
     (folder / "process.json").write_text(json.dumps(manifest))
 
 
-def test_record_says_that_a_long_kernel_name_matches_only_by_its_mangled_form(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("found", ["/usr/bin/c++filt", None])
+def test_record_names_the_demangler_that_a_long_kernel_name_needs_only_when_it_is_missing(
+    tmp_path, monkeypatch, capsys, found
 ):
+    monkeypatch.setattr(record_program.shutil, "which", lambda name: found)
     long_name = "_Z20long_template_kernelIfJ" + "Li7919E" * 200 + "EEvPT_"
     fake_recorder(monkeypatch, status=0, launches=0)
     write_process_manifest(tmp_path, seen=3, filtered=3, kernels=[long_name])
     assert run_record(tmp_path, "--kernel", "long_template_kernel<float") == 2
     err = capsys.readouterr().err
-    assert (
-        "The recorder reads the C++ form of a mangled name only up to 1,024 characters, and "
-        "a longer name matches --kernel only by a part of its mangled form, such as "
-        "--kernel long_template_kernel."
-    ) in err
+    assert "No kernel name holds 'long_template_kernel<float'" in err
+    assert ("longer than 1,024 characters needs c++filt" in err) == (found is None)
 
 
-def test_the_help_of_record_states_the_length_up_to_which_kernel_reads_cpp_names(capsys):
+def test_the_help_of_record_names_the_demanglers_that_a_long_kernel_name_needs(capsys):
     with pytest.raises(SystemExit):
         main(["record", "--help"])
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "longer than 1,024 characters matches only by a part of its mangled form" in help_text
+    assert "longer than 1,024 characters needs c++filt, cu++filt, or llvm-cxxfilt" in help_text
 
 
 def test_record_counts_the_processes_that_ended_without_the_exit_handler(

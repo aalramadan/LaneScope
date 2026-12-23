@@ -28,8 +28,8 @@ PROGRESS_SECONDS = 5.0
 OWN_ENTRY = re.compile(r"build|run\.json|\.?recording\.json(\.part)?|process-\d+")
 EARLIER_TRACE = re.compile(r"trace-\d+\.npz")
 UNREADABLE_MODULE = "nvdisasm cannot read"
-# The recorder reads the C++ form of a kernel name through __cxa_demangle, which gives up
-# on longer mangled names, as GCC 16 does.
+# __cxa_demangle, which the recorder reads the C++ form of a kernel name with, gives up on longer
+# mangled names, as GCC 16 does. The recorder then runs c++filt or another demangler.
 DEMANGLED_LENGTH = 1_024
 
 
@@ -55,8 +55,8 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--kernel",
         default="",
         help="record only kernels whose name holds this text, in its C++ or its mangled form. "
-        f"A mangled name longer than {DEMANGLED_LENGTH:,} characters matches only by a part "
-        "of its mangled form, such as the kernel name without its template arguments",
+        f"The C++ form of a mangled name longer than {DEMANGLED_LENGTH:,} characters needs "
+        f"{', '.join(kernel_names.DEMANGLERS[:-1])}, or {kernel_names.DEMANGLERS[-1]} on PATH",
     )
     run.add_argument(
         "--capacity",
@@ -230,18 +230,16 @@ def _left_folder(folder: pathlib.Path, made: bool) -> str:
     return f" The folder {folder} stays, since {why}."
 
 
-def _long_names_hint(kernels: list[str], names: dict[str, str]) -> str:
-    """Return the sentence on kernel names too long for the C++ form that --kernel reads, or ""."""
-    long_name = next(
-        (name for name in kernels if name.startswith("_Z") and len(name) > DEMANGLED_LENGTH), None
-    )
-    if long_name is None:
+def _long_names_hint(kernels: list[str]) -> str:
+    """Return the sentence on kernel names whose C++ form no demangler of the PATH gives, or ""."""
+    long_name = any(name.startswith("_Z") and len(name) > DEMANGLED_LENGTH for name in kernels)
+    if not long_name or any(shutil.which(name) for name in kernel_names.DEMANGLERS):
         return ""
-    example = kernel_names.template_name(names[long_name]).split("::")[-1]
     return (
-        f". The recorder reads the C++ form of a mangled name only up to {DEMANGLED_LENGTH:,} "
-        "characters, and a longer name matches --kernel only by a part of its mangled form, "
-        f"such as --kernel {shlex.quote(example)}"
+        f". The C++ form of a mangled name longer than {DEMANGLED_LENGTH:,} characters needs "
+        "c++filt, which the package binutils holds. Without it, such a name matches --kernel "
+        "only by a part of its mangled form, such as the kernel name without its template "
+        "arguments"
     )
 
 
@@ -256,7 +254,7 @@ def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
             f"No kernel name holds {kernel!r}. The program made {manifest['seen']:,} launches "
             f"of kernels such as {listed}. --kernel matches any part of the C++ name of a "
             "kernel with the same capitals, such as gemm in void gemm<128>(float*)"
-            f"{_long_names_hint(manifest['kernels'], names)}"
+            f"{_long_names_hint(manifest['kernels'])}"
         )
     if manifest.get("outside_ctas") == manifest["seen"] - manifest.get("filtered", 0):
         first = (manifest.get("ctas") or [0])[0]

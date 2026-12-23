@@ -564,9 +564,13 @@ def _with_split_layouts(
     plain load and store of the buffer issued as accesses of that width in turn. It joins the
     search when it leaves less excess than the buffer has on the same instructions. A search
     ranked on the recorded values judges each change by warps against the trace as it lies,
-    which a split changes, and gets no such changes.
+    which a split changes, and gets no such changes. A search whose best change leaves no
+    excess wavefronts and no excess sectors gets none either, since no split ranks above it.
     """
-    if search.ranks_dependent:
+    best = search.suggestions[0] if search.suggestions else None
+    if search.ranks_dependent or (
+        best is not None and best.excessive_after == 0 and best.excessive_sectors_after == 0
+    ):
         return search
     widest = int(trace.width[on_buffer].max())
     # Rows below the buffer move under no change.

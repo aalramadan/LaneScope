@@ -625,3 +625,38 @@ def test_an_agent_records_a_fix_times_both_sides_and_compares_them_through_the_t
     assert transpose["before"]["wavefronts"]["excessive"] == 31_744
     assert transpose["after"]["wavefronts"]["excessive"] == 0
     assert transpose["before"]["time_ns"] > 0
+
+
+def recording_folder(folder: pathlib.Path) -> pathlib.Path:
+    """Write a recording whose worst line lies in its second trace and return its folder."""
+    demos.row_sums_trace().save(folder / "trace-0.npz")
+    demos.transpose_trace().save(folder / "trace-1.npz")
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("explain", {}),
+        ("suggest", {"limit": 1}),
+        ("whatif", {"buffer_start": 0, "buffer_size": 4096, "pad_row_bytes": 128, "pad_bytes": 4}),
+    ],
+)
+def test_reading_tools_take_a_recording_folder_and_name_the_trace_of_its_worst_line(
+    tmp_path, tool, arguments
+):
+    folder = recording_folder(tmp_path)
+    _, result = call(tool, {"trace_path": str(folder), **arguments})
+    data = answer(result)
+    assert data["picked"]["trace"] == str(folder / "trace-1.npz")
+    assert data["picked"]["pc"] == hex(demos.PC_LOAD_TILE)
+
+
+def test_lanes_tool_takes_a_recording_folder_and_shows_its_worst_line(tmp_path):
+    folder = recording_folder(tmp_path)
+    _, result = call("lanes", {"trace_path": str(folder)})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert not result.is_error, content.text
+    first, *_ = content.text.splitlines()
+    assert str(folder / "trace-1.npz") in first and hex(demos.PC_LOAD_TILE) in first

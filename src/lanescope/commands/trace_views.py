@@ -122,10 +122,26 @@ def pick_trace(
         )
     if not path.is_dir():
         return path, None
-    paths = summary.trace_files(path, summary.MAX_TRACES)
+    trace, pc = worst_trace(path)
+    shown = text_view.printable(path)
+    if pc is None:
+        why = f"the first trace in {shown}, since no line adds extra passes or sectors"
+    else:
+        at_pc = f", at pc {pc}" if with_pc else ""
+        why = f"the trace of the worst line in {shown}{at_pc}"
+    print(f"lanescope: {command} shows {text_view.printable(trace)}, {why}.", file=sys.stderr)
+    return trace, pc
+
+
+def worst_trace(folder: pathlib.Path) -> tuple[pathlib.Path, str | None]:
+    """Return the trace of the worst line of a recording folder with its PC.
+
+    A recording without extra passes or sectors gives its first readable trace, without a PC.
+    """
+    paths = summary.trace_files(folder, summary.MAX_TRACES)
     if not paths:
         raise ValueError(
-            f"{path} holds no trace files. lanescope record --out {summary_text.quoted(path)} "
+            f"{folder} holds no trace files. lanescope record --out {summary_text.quoted(folder)} "
             "-- ./my_app records a program into it."
         )
     facts = list(summary.read_many(paths, processes=True))
@@ -133,17 +149,11 @@ def pick_trace(
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
     place = summary.worst_place(data)
-    shown = text_view.printable(path)
     if place is None:
-        trace = next(found for found, read in zip(paths, facts, strict=True) if read is not None)
-        why = f"the first trace in {shown}, since no line adds extra passes or sectors"
-        pc = None
-    else:
-        trace, pc = pathlib.Path(place[0]), place[1]
-        at_pc = f", at pc {pc}" if with_pc else ""
-        why = f"the trace of the worst line in {shown}{at_pc}"
-    print(f"lanescope: {command} shows {text_view.printable(trace)}, {why}.", file=sys.stderr)
-    return trace, pc
+        return next(
+            found for found, read in zip(paths, facts, strict=True) if read is not None
+        ), None
+    return pathlib.Path(place[0]), place[1]
 
 
 def print_explanation(args: argparse.Namespace) -> int:

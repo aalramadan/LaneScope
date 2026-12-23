@@ -10,8 +10,10 @@ from collections.abc import Callable
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
 from lanescope.commands import trace_views
+from lanescope.commands.layout_changes import _worst_fixable_line
 from lanescope.cuda import install_extras
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
+from lanescope.model.counters import count_instructions, worst_first
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
 from lanescope.trace import Trace
@@ -51,22 +53,38 @@ def explain(trace_path: str) -> dict:
     count, which makes the blocks an upper bound), limited_by naming the limits that set
     them, and a sentence to show. It is null for a trace without device facts, such as one
     recorded by an earlier version. After lanescope time of the recording, the shared memory
-    is the one measured at launch, with lower_bound false.
+    is the one measured at launch, with lower_bound false. A recording folder in trace_path
+    stands for the trace of its worst line, which picked names with the pc of that line.
     """
-    trace, resources = _load(trace_path)
-    return trace_reports.explain(trace, resources)
+    path, picked = _picked(trace_path)
+    trace, resources = _load(path)
+    return _with_picked(picked, trace_reports.explain(trace, resources))
 
 
-def lanes(trace_path: str, pc: str) -> str:
+def lanes(trace_path: str, pc: str = "") -> str:
     """Return the lane-by-bank or lane-by-sector view of the worst access of an instruction.
 
     For an instruction whose conflicts follow the values the kernel reads, a last line says
     that a layout change may remove a part of them and that lanescope suggest ranks each
-    change on the recorded values.
+    change on the recorded values. A recording folder in trace_path stands for the trace of
+    its worst line, and pc for that line by default; a first line then names both. Without
+    pc, a trace file shows its worst instruction.
     """
-    trace = Trace.load(trace_path)
-    view = trace_reports.lanes(trace, int(pc, 0))
-    note = trace_views.data_dependent_lanes_note(trace, int(pc, 0))
+    path, picked = _picked(trace_path)
+    trace = Trace.load(path)
+    if pc:
+        address = int(pc, 0)
+    elif picked is not None and picked["pc"] is not None:
+        address = int(picked["pc"], 16)
+    else:
+        counters = worst_first(count_instructions(trace))
+        if not counters:
+            raise ValueError(f"{path} holds no memory access")
+        address = counters[0].pc
+    view = trace_reports.lanes(trace, address)
+    if picked is not None:
+        view = f"pc {address:#x} of {path}, the trace of the worst line in {trace_path}\n\n{view}"
+    note = trace_views.data_dependent_lanes_note(trace, address)
     return f"{view}\n\n{note}" if note else view
 
 
@@ -98,7 +116,9 @@ def whatif(
     blocks_before and blocks_after with the limit of each of shared memory, threads, the
     device, and registers (by_registers, null without a register count), the shared memory
     limit it stays under in limit_before and limit_after (default, opt-in, or beyond the
-    opt-in), and a sentence to show. It is null for a trace without device facts.
+    opt-in), and a sentence to show. It is null for a trace without device facts. A
+    recording folder in trace_path stands for the trace of its worst line, which picked
+    names with the pc of that line.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -122,8 +142,9 @@ def whatif(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
             "for a column layout"
         )
-    trace, resources = _load(trace_path)
-    return trace_reports.whatif(trace, buffer, change, resources)
+    path, picked = _picked(trace_path)
+    trace, resources = _load(path)
+    return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources))
 
 
 def suggest(
@@ -169,19 +190,35 @@ def suggest(
     limits of shared memory, threads, the device, or registers that set its blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that
     keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
+    A recording folder in trace_path, without pc and buffer, stands for the trace of its
+    worst line that a layout change can fix, which picked names with its pc, kernel, and
+    excessive wavefronts.
     """
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
     buffer = Buffer(buffer_start, buffer_size) if buffer_size else None
-    trace, resources = _load(trace_path)
-    return trace_reports.suggest(
-        trace,
-        buffer,
-        int(pc, 0) if pc else None,
-        limit,
-        element_bytes or None,
-        same_launch,
-        resources,
+    path = pathlib.Path(trace_path)
+    picked = None
+    if path.is_dir():
+        if pc or buffer is not None:
+            raise ValueError(
+                "a recording folder takes no pc or buffer; give one of its traces, such as the "
+                "trace that summary names for the line"
+            )
+        picked = _worst_fixable_line(path)
+        path, pc = pathlib.Path(picked["trace"]), picked["pc"]
+    trace, resources = _load(path)
+    return _with_picked(
+        picked,
+        trace_reports.suggest(
+            trace,
+            buffer,
+            int(pc, 0) if pc else None,
+            limit,
+            element_bytes or None,
+            same_launch,
+            resources,
+        ),
     )
 
 
@@ -341,10 +378,23 @@ TOOLS = (explain, lanes, whatif, suggest, summary, compare)
 RUN_TOOLS = (record, time)
 
 
-def _load(trace_path: str) -> tuple[Trace, list[dict]]:
+def _load(path: pathlib.Path) -> tuple[Trace, list[dict]]:
     """Return a trace with the launch configurations that lanescope time measured for it."""
-    trace = Trace.load(trace_path)
-    return trace, kernel_times.trace_launch_resources(pathlib.Path(trace_path), trace.metadata)
+    trace = Trace.load(path)
+    return trace, kernel_times.trace_launch_resources(path, trace.metadata)
+
+
+def _picked(trace_path: str) -> tuple[pathlib.Path, dict | None]:
+    """Return the trace file of a path, with the trace and the PC picked in a recording folder."""
+    path = pathlib.Path(trace_path)
+    if not path.is_dir():
+        return path, None
+    trace, pc = trace_views.worst_trace(path)
+    return trace, {"trace": str(trace), "pc": pc}
+
+
+def _with_picked(picked: dict | None, data: dict) -> dict:
+    return data if picked is None else {"picked": picked} | data
 
 
 def build_mcp_server(allow_run: bool = False):

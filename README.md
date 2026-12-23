@@ -73,6 +73,23 @@ pip install ".[gpu-cuda13]"  # the same with the CUDA 13 tools, as on RTX 50 GPU
 > [!TIP]
 > The analysis and the GUI run without a GPU. Only recording and timing need an NVIDIA GPU and `g++`. The `gpu` extra brings the CUDA tools that the two use, with no CUDA Toolkit to install. On a driver for CUDA 13 or later, as on RTX 50 GPUs, the `gpu-cuda13` extra brings the matching tools.
 
+### 🐳 Docker
+
+```bash
+docker build -t lanescope .
+docker run --rm -p 127.0.0.1:8765:8765 lanescope    # the demo at http://localhost:8765
+```
+
+A second image adds recording and timing on an NVIDIA GPU. It needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). The commands see the current folder as `/work`.
+
+```bash
+docker build -t lanescope-gpu --build-arg EXTRAS=gpu-cuda13 .    # EXTRAS=gpu for a driver of CUDA 12
+docker run --rm --gpus all -v "$PWD:/work" lanescope-gpu record --out run1 -- ./my_app
+docker run --rm -v "$PWD:/work" lanescope summary run1
+```
+
+The images hold Python and `g++` alone. A program that needs more libraries, such as PyTorch, needs an image that starts with `FROM lanescope-gpu` and installs these libraries.
+
 ## 🚀 Quick Start
 
 ```bash

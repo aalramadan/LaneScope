@@ -22,3 +22,28 @@ jobs:
           python -m playwright install --with-deps chromium-headless-shell
       - name: Test
         run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          docker build --tag lanescope .
+          docker build --tag lanescope-gpu --build-arg EXTRAS=gpu-cuda13 .
+      - name: Analyze a demo kernel
+        run: |
+          mkdir work
+          docker run --rm --volume "$PWD/work:/work" lanescope demo --out transpose.npz
+          docker run --rm --volume "$PWD/work:/work" lanescope suggest transpose.npz | tee suggest.txt
+          grep --quiet "excessive wavefronts 3968 -> 0" suggest.txt
+      - name: Open the demo page
+        run: |
+          docker run --detach --publish 127.0.0.1:8765:8765 lanescope
+          curl --silent --show-error --fail --retry 30 --retry-all-errors --retry-delay 1 http://localhost:8765/ | grep --quiet LaneScope
+      - name: Find the CUDA tools in the GPU image
+        run: |
+          docker run --rm lanescope-gpu doctor | tee doctor.txt || true
+          grep --quiet "^ok  *nvcc " doctor.txt
+          grep --quiet "^ok  *Compute Sanitizer library" doctor.txt
+          grep --quiet "^ok  *CUPTI" doctor.txt

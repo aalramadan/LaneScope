@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   test:
@@ -22,6 +24,36 @@ jobs:
           python -m playwright install --with-deps chromium-headless-shell
       - name: Test
         run: pytest -q
+
+  tpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: |
+          pip install -e ".[tpu]" pytest
+          python -c "import jax, libtpu; print('jax', jax.__version__)"
+      - name: Test
+        run: pytest -q -rs tests/test_tpu_*.py
+
+  tpu-newest-jax:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: |
+          pip install -e ".[tpu]" pytest
+          pip install --upgrade "jax[tpu]"
+          python -c "import jax, libtpu; print('jax', jax.__version__)"
+      - name: Test
+        run: pytest -q -rs tests/test_tpu_*.py
 
   docker:
     runs-on: ubuntu-latest

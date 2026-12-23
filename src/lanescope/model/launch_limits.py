@@ -193,6 +193,13 @@ class LayoutVerdict:
         if after >= before:
             held = f"still holds {most}{_blocks(after)}"
         raised = f" With the raised limit, the SM {held}."
+        # The size of dynamic shared memory comes from the launch, which the padding must grow.
+        launch = (
+            f" The launch must also ask for {self.bytes_after - self.bytes_before:,} more bytes "
+            "of dynamic shared memory."
+            if self.static_buffer is False
+            else ""
+        )
         if self.passes_static_limit:
             return (
                 f"{grows}, which passes the {_size(self.shared_bytes_per_block)} that the static "
@@ -205,6 +212,7 @@ class LayoutVerdict:
                 f"{grows}, which passes the {self.dynamic_limit:,} bytes of dynamic shared memory "
                 "that the kernel allows; the kernel must raise that limit with "
                 f"cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize.{raised}"
+                f"{launch}"
             )
         if outcome is Outcome.OVER_LIMIT:
             return (
@@ -221,8 +229,10 @@ class LayoutVerdict:
             else ""
         )
         if outcome is Outcome.FEWER_BLOCKS:
-            return f"{grows}; the SM holds {most}{_blocks(after)} in place of {before}.{call}"
-        return f"{grows}; the SM still holds {most}{_blocks(after)}.{call}"
+            return (
+                f"{grows}; the SM holds {most}{_blocks(after)} in place of {before}.{call}{launch}"
+            )
+        return f"{grows}; the SM still holds {most}{_blocks(after)}.{call}{launch}"
 
 
 def device_limits(metadata: Mapping[str, Any]) -> DeviceLimits | None:

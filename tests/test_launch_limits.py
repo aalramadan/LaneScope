@@ -361,7 +361,8 @@ def test_a_dynamic_padding_past_48_kb_fits_when_the_kernel_raised_its_limit():
     )
     assert verdict.outcome is Outcome.FITS
     assert verdict.sentence == (
-        "Shared memory per block grows from 48,000 to 50,048 bytes; the SM still holds 2 blocks."
+        "Shared memory per block grows from 48,000 to 50,048 bytes; the SM still holds 2 blocks. "
+        "The launch must also ask for 2,048 more bytes of dynamic shared memory."
     )
 
 
@@ -381,7 +382,8 @@ def test_a_dynamic_padding_past_the_limit_that_the_kernel_set_needs_a_higher_lim
         "Shared memory per block grows from 50,000 to 52,048 bytes, which passes the 51,000 "
         "bytes of dynamic shared memory that the kernel allows; the kernel must raise that limit "
         "with cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize. With the "
-        "raised limit, the SM holds 1 block in place of 2."
+        "raised limit, the SM holds 1 block in place of 2. The launch must also ask for 2,048 "
+        "more bytes of dynamic shared memory."
     )
 
 
@@ -401,7 +403,8 @@ def test_a_dynamic_padding_past_a_limit_set_to_the_size_of_the_launch_names_the_
     assert verdict.sentence == (
         "Shared memory per block grows from 39,936 to 40,880 bytes; the SM still holds 2 blocks. "
         "The program sets the dynamic shared memory limit of the kernel to the 39,936 bytes of "
-        "the launch with cudaFuncSetAttribute, and that call must ask for the new size."
+        "the launch with cudaFuncSetAttribute, and that call must ask for the new size. The "
+        "launch must also ask for 944 more bytes of dynamic shared memory."
     )
 
 
@@ -475,5 +478,16 @@ def test_a_padding_past_the_dynamic_limit_names_the_blocks_per_sm_left_once_it_i
     assert verdict.outcome is Outcome.OVER_LIMIT
     assert verdict.sentence.endswith(
         "cudaFuncAttributeMaxDynamicSharedMemorySize. With the raised limit, the SM holds "
-        "10 blocks in place of 12."
+        "10 blocks in place of 12. The launch must also ask for 1,600 more bytes of dynamic "
+        "shared memory."
+    )
+
+
+def test_a_padding_of_dynamic_shared_memory_names_the_bytes_that_the_launch_must_add():
+    # nvForest pads an extern __shared__ workspace of 6,400 bytes by 64 bytes.
+    verdict = layout_verdict(
+        exact(6400), 64, 256, LIMITS, 56, static_bytes=0, dynamic_limit=49152, static_buffer=False
+    )
+    assert verdict.sentence.endswith(
+        "The launch must also ask for 64 more bytes of dynamic shared memory."
     )

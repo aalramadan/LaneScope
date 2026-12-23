@@ -343,7 +343,12 @@ def suggest(
                 "launch": launch_record(item.launch) if item.launch else None,
                 "split_accesses": _split_record(item.split),
                 "element_bytes": size,
-                "forms": codegen.layout_change_code(chosen.buffer, item.change, size),
+                "forms": codegen.layout_change_code(
+                    chosen.buffer,
+                    item.change,
+                    size,
+                    dynamic=item.launch is not None and item.launch.static_buffer is False,
+                ),
             }
             for item in listed[:limit]
             for size in [min(element, item.split.piece) if item.split else element]

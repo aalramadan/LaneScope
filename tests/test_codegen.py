@@ -107,3 +107,18 @@ def test_declaration_says_that_its_rows_cover_only_the_buffer(change, label):
     declaration = _codes(codegen.layout_change_code(TILE, change, 4))[label]
     line = next(line for line in declaration.splitlines() if line.startswith("__shared__"))
     assert line.endswith("// 32 rows cover this 4096-byte buffer; a larger array keeps its rows")
+
+
+@pytest.mark.parametrize(
+    ("change", "label", "rows"),
+    [
+        (Padding(128, 4), "Declaration", "[32 + 1]"),
+        (ColumnMajor(128, 4, 32), "Declaration", "[32]"),
+        (XorSwizzle(5, 2, 5), "Rows of 32 elements", "[32]"),
+    ],
+)
+def test_declaration_of_dynamic_shared_memory_casts_its_pointer_to_rows(change, label, rows):
+    declaration = _codes(codegen.layout_change_code(TILE, change, 4, dynamic=True))[label]
+    assert "__shared__" not in declaration
+    line = next(line for line in declaration.splitlines() if line.startswith("T (*tile)"))
+    assert line.startswith(f"T (*tile){rows} = reinterpret_cast<T (*){rows}>(base);  // 32 rows")

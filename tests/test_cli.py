@@ -1869,3 +1869,11 @@ def test_summary_says_that_distributed_shared_memory_and_tma_go_unrecorded_where
         if "distributed shared memory" in line and "TMA" in line
     ]
     assert len(notes) == int(noted)
+
+
+def test_validate_verdict_leaves_out_the_timing_dependent_counts(tmp_path):
+    rows = [{"matches": True}, {"matches": False}, {"matches": False, "timing_dependent": True}]
+    (tmp_path / "validation.json").write_text(json.dumps({"rows": rows}))
+    assert nsight_check._verdict(tmp_path / "validation.json") == (
+        "LaneScope matches Nsight Compute in 1 of 2 instruction counts."
+    )

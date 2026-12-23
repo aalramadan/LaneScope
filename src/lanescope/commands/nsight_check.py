@@ -13,6 +13,7 @@ from lanescope.nsight.validate import (
     DEFAULT_CAPACITY,
     EVERY_CTA,
     SUMMARY,
+    matched_counts,
     validate_against_nsight,
     validate_program,
 )
@@ -134,11 +135,10 @@ def _say_stage(stage: str) -> None:
 
 def _verdict(rows_file: pathlib.Path) -> str:
     """Return the one line that sums up a check from the rows it wrote."""
-    rows = json.loads(rows_file.read_text())["rows"]
-    if not rows:
+    matched, total = matched_counts(json.loads(rows_file.read_text())["rows"])
+    if not total:
         return "LaneScope compared no instruction counts with Nsight Compute. The report says why."
-    matched = sum(bool(row["matches"]) for row in rows)
-    return f"LaneScope matches Nsight Compute in {matched:,} of {len(rows):,} instruction counts."
+    return f"LaneScope matches Nsight Compute in {matched:,} of {total:,} instruction counts."
 
 
 def _gpu_info(args: argparse.Namespace) -> int:

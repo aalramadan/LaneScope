@@ -2,8 +2,11 @@ import json
 import pathlib
 import types
 
+import pytest
+
 from lanescope import demos
 from lanescope.nsight import counter_comparison
+from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 KERNEL_START = 0x7FD4_A325_D200
 TIMESTAMP = 0x18E0_86DA_7F2B_1060
@@ -295,3 +298,50 @@ def test_rows_name_the_kernel_by_the_name_that_the_recorder_gives_it():
     )
     rows = counter_comparison.compare_launch_counters(0, demos.transpose_trace(), counters)
     assert {row.kernel for row in rows} == {"_Z9transposePf"}
+
+
+SPIN_LOAD, SPIN_SWAP, PLAIN_STORE = 0x130, 0x150, 0x1A0
+
+
+def spin_loop_trace(warp_words: dict[tuple[int, int], int]) -> Trace:
+    """Return a trace in which each (CTA, warp) runs a float atomicAdd loop on one word,
+    with each compare-and-swap right after its load, as the import adds them."""
+    accesses = []
+    for (cta, warp), word in warp_words.items():
+        addresses = tuple(4 * word for _ in range(WARP_SIZE))
+        for pc, kind in ((SPIN_LOAD, Kind.LOAD), (SPIN_SWAP, Kind.ATOMIC)):
+            accesses.append(Access(pc, Space.SHARED, kind, 4, addresses, cta, warp))
+        accesses.append(
+            Access(PLAIN_STORE, Space.SHARED, Kind.STORE, 4, tuple(4 * lane for lane in range(32)),
+                   cta, warp)
+        )  # fmt: skip
+    opcodes = {f"{SPIN_LOAD:#x}": "LDS", f"{SPIN_SWAP:#x}": "ATOMS.CAST.SPIN"}
+    opcodes[f"{PLAIN_STORE:#x}"] = "STS"
+    return Trace.from_accesses(accesses, {"kernel": "k", "opcodes": opcodes})
+
+
+@pytest.mark.parametrize(
+    ("warp_words", "expected"),
+    [
+        ({(0, 0): 7}, set()),
+        ({(0, 0): 7, (1, 0): 7}, set()),
+        ({(0, 0): 7, (0, 1): 9}, set()),
+        ({(0, 0): 7, (0, 1): 7}, {SPIN_LOAD, SPIN_SWAP}),
+    ],
+    ids=["one-warp", "warps-of-two-ctas", "warps-on-other-words", "warps-on-one-word"],
+)
+def test_spin_loops_depend_on_timing_only_where_warps_of_one_cta_share_a_word(warp_words, expected):
+    assert counter_comparison.timing_dependent_offsets(spin_loop_trace(warp_words)) == expected
+
+
+def test_rows_of_a_contested_spin_loop_are_marked_timing_dependent():
+    trace = spin_loop_trace({(0, 0): 7, (0, 1): 7})
+    counters = counter_comparison.KernelCounters(
+        kernel="k",
+        metrics={"memory_l1_wavefronts_shared": {SPIN_LOAD: 9.0, SPIN_SWAP: 9.0, PLAIN_STORE: 2.0}},
+        sass={SPIN_LOAD: "LDS R2, [R4]", SPIN_SWAP: "ATOMS.CAST.SPIN P0, [R4], R2, R3",
+              PLAIN_STORE: "STS [R0], R1"},
+    )  # fmt: skip
+    rows = counter_comparison.compare_launch_counters(0, trace, counters)
+    assert {row.offset for row in rows if row.timing_dependent} == {SPIN_LOAD, SPIN_SWAP}
+    assert all(not row.timing_dependent for row in rows if row.offset == PLAIN_STORE)

@@ -4,8 +4,11 @@ import pathlib
 import re
 from collections.abc import Iterable
 
+import numpy as np
+
+from lanescope.cuda.line_info import SPIN_OPCODE
 from lanescope.model.counters import count_instructions
-from lanescope.trace import Space, Trace
+from lanescope.trace import Kind, Space, Trace
 
 try:
     import ncu_report
@@ -96,6 +99,8 @@ class CounterComparison:
     nsight: float | None
     # False for an instruction that Nsight Compute counts and the trace never holds.
     seen: bool = True
+    # True for a load or compare-and-swap of a spin loop whose passes the timing of warps decides.
+    timing_dependent: bool = False
 
     @property
     def matches(self) -> bool:
@@ -148,6 +153,7 @@ def compare_launch_counters(
     Compute Sanitizer does not report, gets a LaneScope count of zero.
     """
     ours = lanescope_counts(trace)
+    timing = timing_dependent_offsets(trace)
     aligned = align_instruction_offsets(sorted(ours), counters)
     name = counters.mangled or counters.kernel
     rows = []
@@ -163,6 +169,7 @@ def compare_launch_counters(
                     quantity,
                     value,
                     counters.quantity(quantity)[1].get(theirs_offset),
+                    timing_dependent=offset in timing,
                 )
             )
     # Offsets on another base pair by rank, which leaves no instruction of theirs unpaired.
@@ -178,6 +185,31 @@ def compare_launch_counters(
                         )
                     )
     return rows
+
+
+def timing_dependent_offsets(trace: Trace) -> set[int]:
+    """Return the offsets of the loads and compare-and-swaps of contested shared spin loops.
+
+    The import puts each compare-and-swap right after the row of its load. Where warps of one
+    CTA loop on a common word, a swap fails whenever another warp wrote the word since the
+    load, therefore the timing of the warps decides the passes of both instructions.
+    """
+    spins = [pc for pc in np.unique(trace.pc).tolist() if trace.opcode(pc).startswith(SPIN_OPCODE)]
+    swaps = np.flatnonzero(np.isin(trace.pc, spins) & (trace.space == Space.SHARED))
+    swaps = swaps[swaps > 0]
+    swaps = swaps[trace.kind[swaps - 1] == Kind.LOAD]
+    if not swaps.size:
+        return set()
+    at, lanes = np.nonzero(trace.active()[swaps])
+    rows, words = swaps[at], trace.addr[swaps[at], lanes] >> np.uint64(2)
+    # A double covers two words, and a float atomic on its upper half contends with it.
+    wide = trace.width[rows] == 8
+    rows = np.concatenate([rows, rows[wide]])
+    words = np.concatenate([words, words[wide] + np.uint64(1)])
+    places, where = np.unique(np.stack([trace.cta[rows], words]), axis=1, return_inverse=True)
+    warps = np.unique(np.stack([where, trace.warp[rows]]), axis=1)[0]
+    contested = rows[(np.bincount(warps, minlength=places.shape[1]) > 1)[where]]
+    return set(trace.pc[contested].tolist()) | set(trace.pc[contested - 1].tolist())
 
 
 def align_instruction_offsets(offsets: list[int], counters: KernelCounters) -> dict[int, int]:

@@ -215,6 +215,35 @@ def test_summary_names_the_instructions_that_only_nsight_compute_counts():
     )
 
 
+def test_summary_lists_the_timing_dependent_counts_apart_and_says_why():
+    contested = dataclasses.replace(
+        summary_row(0, 52.0), sass="LDS R10, [R4]", lanescope=40, timing_dependent=True
+    )
+    rows = [summary_row(0, 1.0), summary_row(0, 2.0), contested]
+    lines = validate._summary_lines(rows, [])
+    assert lines[0] == "LaneScope matches Nsight Compute in 1 of 2 instruction counts."
+    assert lines[1] == (
+        "It leaves out 1 count of compare-and-swap loops as timing-dependent: warps of one CTA "
+        "update the same shared words there, and the passes of such a loop depend on how the "
+        "warps interleave, which differs from run to run."
+    )
+    assert lines[-1] == "| LDS shared_wavefronts | 1 | 2 |"
+    mismatches = validate._mismatch_lines(rows, ["k"])
+    assert not any("LDS R10" in line for line in mismatches)
+    timing = validate._timing_lines(rows, ["k"])
+    assert timing[-1] == "| k | 0x10 | LDS R10, [R4] | shared_wavefronts | 40 | 52 |"
+
+
+def test_matched_counts_leave_out_the_timing_dependent_rows():
+    rows = [
+        {"matches": True},
+        {"matches": False},
+        {"matches": False, "timing_dependent": True},
+        {"matches": True, "timing_dependent": True},
+    ]
+    assert validate.matched_counts(rows) == (1, 2)
+
+
 def test_validation_without_nsight_compute_says_how_to_get_it(tmp_path, offline_check):
     trace = tmp_path / "trace-0.npz"
     filler_trace().save(trace)

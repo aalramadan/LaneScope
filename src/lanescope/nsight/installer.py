@@ -1,6 +1,7 @@
 import hashlib
 import json
 import pathlib
+import platform
 import re
 import shutil
 import tarfile
@@ -8,7 +9,10 @@ import tempfile
 import urllib.request
 
 REDIST_URL = "https://developer.download.nvidia.com/compute/cuda/redist/"
-PLATFORM = "linux-x86_64"
+# The archive of each machine that NVIDIA builds Nsight Compute for, by platform.machine().
+MACHINE_PLATFORMS = {"x86_64": "linux-x86_64", "aarch64": "linux-sbsa"}
+# Jetson boards run the aarch64 build, other ARM machines the server (SBSA) one.
+JETSON_RELEASE = pathlib.Path("/etc/nv_tegra_release")
 MANIFEST_NAME = re.compile(r"redistrib_(\d+)\.(\d+)\.(\d+)\.json")
 CURRENT = "current"
 PREFIX = "nsight-compute-"
@@ -32,12 +36,26 @@ def newest_supported_release(found: list[Release], cuda: tuple[int, int]) -> Rel
     return max(usable)
 
 
+def archive_platform() -> str:
+    """Return the platform of the Nsight Compute archive that runs on this machine."""
+    machine = platform.machine()
+    if machine not in MACHINE_PLATFORMS:
+        raise ValueError(
+            f"NVIDIA builds Nsight Compute for x86_64 and aarch64 Linux, not for {machine}; "
+            "install it by hand and put ncu on the PATH"
+        )
+    if machine == "aarch64" and JETSON_RELEASE.exists():
+        return "linux-aarch64"
+    return MACHINE_PLATFORMS[machine]
+
+
 def ncu_archive_entry(manifest: object) -> tuple[str, str, str]:
     """Return the version, the relative path, and the SHA-256 of the Nsight Compute archive."""
+    key = archive_platform()
     entry = manifest.get("nsight_compute") if isinstance(manifest, dict) else None
-    target = entry.get(PLATFORM) if isinstance(entry, dict) else None
+    target = entry.get(key) if isinstance(entry, dict) else None
     if not isinstance(entry, dict) or not isinstance(target, dict):
-        raise ValueError(f"the manifest names no Nsight Compute archive for {PLATFORM}")
+        raise ValueError(f"the manifest names no Nsight Compute archive for {key}")
     version, path, digest = entry.get("version"), target.get("relative_path"), target.get("sha256")
     if not all(isinstance(value, str) for value in (version, path, digest)):
         raise ValueError("the Nsight Compute entry of the manifest lacks its version or files")

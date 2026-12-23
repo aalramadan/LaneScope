@@ -1078,8 +1078,42 @@ def test_record_at_the_largest_capacity_advises_fewer_ctas_alone(tmp_path, monke
     )
     assert run_record(tmp_path, "--capacity", "5000") == 0
     err = capsys.readouterr().err
-    assert "Record again with fewer CTAs, such as --ctas 0:8, or with --kernel." in err
+    assert "Record again with fewer CTAs, such as --ctas 0:22, or with --kernel." in err
     assert "--capacity 5000" not in err
+
+
+def test_record_beyond_the_largest_capacity_names_the_need_and_fewer_ctas_than_recorded(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    monkeypatch.setattr(capture, "largest_capacity", lambda: 29_406_851)
+    original = capture.to_trace
+    monkeypatch.setattr(
+        capture,
+        "to_trace",
+        lambda info, records: original(
+            info | {"records": 16384, "dropped": 50_515_264, "grid": [64, 1, 1]}, records
+        ),
+    )
+    assert run_record(tmp_path, "--capacity", "16384", "--ctas", "0:2") == 0
+    err = capsys.readouterr().err
+    assert "The largest launch needs --capacity 50531648" in err
+    assert "Record again with fewer CTAs, such as --ctas 0:1, or with --kernel." in err
+    assert "--capacity 29406851" not in err and "0:8" not in err
+
+
+def test_record_with_lost_records_scales_the_ctas_of_its_advice_to_the_capacity(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    original = capture.to_trace
+    monkeypatch.setattr(
+        capture,
+        "to_trace",
+        lambda info, records: original(info | {"records": 1000, "dropped": 3000}, records),
+    )
+    assert run_record(tmp_path, "--capacity", "1000", "--ctas", "4:16") == 0
+    assert "--capacity 4000, or with fewer CTAs, such as --ctas 4:4." in capsys.readouterr().err
 
 
 def test_record_with_a_disassembler_but_no_line_tables_advises_lineinfo(

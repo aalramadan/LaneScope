@@ -154,7 +154,12 @@ def _record(args: argparse.Namespace) -> int:
     paths, disassembled, unread = _import_traces(args.out)
     left_out = int(manifest.get("beyond_limit", 0)) if manifest else 0
     _report_traces(
-        args.out, paths, disassembled, unread, args.capacity, (left_out, args.launches or 0)
+        args.out,
+        paths,
+        disassembled,
+        unread,
+        (args.capacity, tuple(args.ctas)),
+        (left_out, args.launches or 0),
     )
     unended = sum(not process["ended"] for process in manifest["processes"]) if manifest else 0
     if unended:
@@ -291,7 +296,11 @@ def _import_launch_files(args: argparse.Namespace) -> int:
     paths, disassembled, unread = _import_traces(args.folder)
     if not paths:
         raise ValueError(f"{args.folder} holds no launch files")
-    _report_traces(args.folder, paths, disassembled, unread)
+    manifest = capture.recording_manifest(args.folder) or {}
+    ctas = manifest.get("ctas") or (0, 64)
+    _report_traces(
+        args.folder, paths, disassembled, unread, (int(manifest.get("capacity", 0)), tuple(ctas))
+    )
     return 0
 
 
@@ -300,14 +309,15 @@ def _report_traces(
     paths: list[pathlib.Path],
     disassembled: bool,
     unread_modules: bool = False,
-    capacity: int = 0,
+    settings: tuple[int, tuple[int, int]] = (0, (0, 64)),
     left_out: tuple[int, int] = (0, 0),
 ) -> None:
     """Print the traces of a recording, what limits their counts, and the next command.
 
-    `left_out` holds the launches that --launches left without a trace and its value, and
-    `unread_modules` says that nvdisasm could not read some modules, whose traces then lack
-    their instruction listing.
+    `settings` holds the --capacity and the --ctas of the recording, `left_out` holds the
+    launches that --launches left without a trace and its value, and `unread_modules` says
+    that nvdisasm could not read some modules, whose traces then lack their instruction
+    listing.
     """
     if len(paths) <= LISTED_TRACES:
         for path in paths:
@@ -344,18 +354,10 @@ def _report_traces(
         )
     lost = [int(item.get("dropped", 0)) for item in metadata if item.get("dropped")]
     if lost:
-        # A launch needs one record for every access it made, kept or left out.
-        needed = max(int(item.get("records", 0)) + int(item.get("dropped", 0)) for item in metadata)
-        largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
-        advice = (
-            f"Record again with --capacity {min(needed, largest)}, or with fewer CTAs, such as "
-            "--ctas 0:8."
-            if capacity and capacity < largest
-            else "Record again with fewer CTAs, such as --ctas 0:8, or with --kernel."
-        )
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
-            f"{plural(sum(lost), 'access')}, therefore their counts are low. {advice}",
+            f"{plural(sum(lost), 'access')}, therefore their counts are low. "
+            f"{_overflow_advice(metadata, *settings)}",
             file=sys.stderr,
         )
     timing = (
@@ -373,6 +375,34 @@ def _report_traces(
             f"Next, lanescope explain {paths[0]} lists its memory instructions, worst first, "
             f"{timing}and lanescope gui {folder} opens it in the browser."
         )
+
+
+def _overflow_advice(metadata: list[dict], capacity: int, ctas: tuple[int, int]) -> str:
+    """Return the capacity that the largest launch needs, or the CTAs that fit, to record anew."""
+
+    # A launch needs one record for every access it made, kept or left out.
+    def need(item: dict) -> int:
+        return int(item.get("records", 0)) + int(item.get("dropped", 0))
+
+    worst = max(metadata, key=need)
+    needed = need(worst)
+    first, count = ctas
+    grid = worst.get("grid") or []
+    if len(grid) == 3:
+        count = min(count, max(1, grid[0] * grid[1] * grid[2] - first))
+    largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
+    fits = min(needed, largest)
+    fewer = max(1, count * (capacity if capacity and needed <= largest else fits) // needed)
+    ctas_advice = f"fewer CTAs, such as --ctas {first}:{fewer}" if fewer < count else ""
+    if needed <= largest:
+        return f"Record again with --capacity {needed}" + (
+            f", or with {ctas_advice}." if ctas_advice else "."
+        )
+    return (
+        f"The largest launch needs --capacity {needed}, more than the {largest} that fit in "
+        "half the memory of this machine. Record again with "
+        + (f"{ctas_advice}, or with --kernel." if ctas_advice else "--kernel or a smaller input.")
+    )
 
 
 def _local_arch() -> str:

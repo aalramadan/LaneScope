@@ -746,3 +746,40 @@ def test_lanescope_mcp_asks_a_client_of_the_handshake_protocol_for_its_roots(tmp
         watchdog.cancel()
     assert not replies[2]["isError"], replies[2]
     assert json.loads(replies[2]["content"][0]["text"])["instructions"][0]["excessive"] == 3968
+
+
+def test_the_server_marks_the_tools_that_read_recordings_as_read_only():
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server(allow_run=True)) as client:
+            return (await client.list_tools()).tools
+
+    hints = {
+        tool.name: tool.annotations.read_only_hint if tool.annotations else None
+        for tool in asyncio.run(run())
+    }
+    assert hints == {tool.__name__: True for tool in mcp_server.TOOLS} | {
+        "record": False,
+        "time": False,
+    }
+
+
+def test_the_instructions_give_the_loop_of_a_fix_with_when_to_use_each_tool():
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server()) as client:
+            return client.instructions
+
+    instructions = asyncio.run(run())
+    assert instructions is not None
+    loop = ["record", "summary", "suggest", "whatif", "time", "compare"]
+    places = [re.search(rf"\b{name}\b", instructions) for name in loop]
+    assert all(places), instructions
+    assert [place.start() for place in places if place] == sorted(
+        place.start() for place in places if place
+    )
+    assert "--allow-run" in instructions and "root" in instructions

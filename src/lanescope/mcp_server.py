@@ -25,9 +25,10 @@ try:
     from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
     from mcp.server.mcpserver.resolve import ListRoots, Resolve
-    from mcp.types import ListRootsResult
+    from mcp.types import ListRootsResult, ToolAnnotations
 except ImportError:  # The MCP SDK is an optional dependency.
     Context = MCPServer = ToolError = ListRoots = Resolve = ListRootsResult = None
+    ToolAnnotations = None
 
 # A program that runs longer than this under record or time is stopped, unless the call
 # gives another limit.
@@ -42,6 +43,28 @@ QUOTED_LINES = 5
 # The arguments that name files or folders, which a relative path names inside a root of
 # the client, or inside the folder of the server for a client without roots.
 PATH_ARGUMENTS = ("trace_path", "recording_path", "before_path", "after_path", "working_folder")
+# What a coding agent reads first: the loop of a fix and when to use each tool.
+INSTRUCTIONS = """\
+LaneScope counts the shared-memory bank conflicts and global-memory sectors of CUDA \
+kernels as Nsight Compute does, from a recording of their memory accesses, and ranks \
+the layout changes that remove them. The loop of a fix:
+1. record runs a CUDA program under the recorder and writes a recording folder. The \
+server offers it when it runs as lanescope mcp --allow-run; otherwise run lanescope \
+record --out FOLDER -- ./my_app in a shell.
+2. summary ranks the kernels and source lines of a recording by their extra wavefronts \
+and sectors. Use it first on every recording; each line names its trace and pc.
+3. suggest ranks paddings, swizzles, and column layouts of the shared buffer of the worst \
+line, or of a trace and pc that summary names, with the C++ of each change.
+4. whatif predicts the counts of one chosen change before the code changes, such as a \
+padding that the code can take more easily than the best change.
+5. After the change, record the new build into a second folder. time runs the stored \
+commands of both folders in turns and measures each kernel; it also needs --allow-run.
+6. compare sets the second recording against the first, with the counts and, after time, \
+the speedup of each kernel.
+explain and lanes show the counts of every instruction of a trace and the lanes of one \
+access, for a closer look at a line. A tool that takes a trace also takes a recording \
+folder and then reads the trace of its worst line. A relative path names a file in a \
+root of the client; an absolute path always works."""
 
 
 def explain(trace_path: str) -> dict:
@@ -462,10 +485,16 @@ def build_mcp_server(allow_run: bool = False):
     mcp = MCPServer(
         "lanescope",
         version=__version__,
-        instructions="Lane-level analyses of CUDA memory counters.",
+        instructions=INSTRUCTIONS,
     )
-    for tool in TOOLS + (RUN_TOOLS if allow_run else ()):
-        mcp.tool()(_reported(tool))
+    assert ToolAnnotations is not None
+    for tool in TOOLS:
+        reading = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+        mcp.tool(annotations=reading)(_reported(tool))
+    # record replaces the recording in its folder and time the kernel times of each folder.
+    running = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
+    for tool in RUN_TOOLS if allow_run else ():
+        mcp.tool(annotations=running)(_reported(tool))
     return mcp
 
 

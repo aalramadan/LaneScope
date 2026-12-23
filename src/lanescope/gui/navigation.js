@@ -158,8 +158,13 @@ export async function openTrace(id, wanted = {}) {
   renderInstructions();
   renderSource();
   const records = overview.instructions;
+  // As suggest does, a worst line whose conflicts follow the input values yields to the worst
+  // shared line that a layout can fix.
+  const fixable = records[0]?.data_dependent
+    ? records.find((record) => record.space === "shared" && record.excessive > 0 && !record.data_dependent)
+    : null;
   const chosen =
-    records.find((record) => record.pc === wanted.pc && record.space === wanted.space) || records[0];
+    records.find((record) => record.pc === wanted.pc && record.space === wanted.space) || fixable || records[0];
   if (chosen) {
     await selectInstruction(chosen, wanted.row);
   } else {

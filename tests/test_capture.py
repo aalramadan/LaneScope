@@ -1740,7 +1740,8 @@ for _ in range(20):
 
 # A second thread records launches while the main thread forks children that end through exit(),
 # which runs the exit handlers in each child. A child still alive after 5 s gets its stack read
-# by gdb, which the child allows, and the program prints how many hung inside the recorder.
+# by gdb, which the child allows. The program prints how many hung, how many of these hung inside
+# the recorder, and how many lost their exit status or the text in the buffer of the C library.
 FORK_WHILE_RECORDING = (
     COUNT_PRELUDE
     + r"""
@@ -1762,16 +1763,25 @@ def keep_launching():
 worker = threading.Thread(target=keep_launching)
 worker.start()
 time.sleep(0.5)
-hung = in_recorder = 0
+hung = in_recorder = lost = 0
 for _ in range(10):
+    reader, writer = os.pipe()
     child = os.fork()
     if child == 0:
-        ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1).value, 0, 0, 0)
-        sys.exit(0)
+        libc = ctypes.CDLL(None)
+        libc.prctl(0x59616D61, ctypes.c_ulong(-1).value, 0, 0, 0)
+        os.dup2(writer, 1)
+        libc.printf(b"buffered")
+        sys.exit(3)
+    os.close(writer)
     deadline = time.time() + 5
-    while time.time() < deadline and os.waitpid(child, os.WNOHANG) == (0, 0):
+    ended = (0, 0)
+    while time.time() < deadline and ended == (0, 0):
         time.sleep(0.01)
-    if time.time() >= deadline:
+        ended = os.waitpid(child, os.WNOHANG)
+    if ended != (0, 0):
+        lost += os.waitstatus_to_exitcode(ended[1]) != 3 or os.read(reader, 99) != b"buffered"
+    else:
         hung += 1
         stack = subprocess.run(
             ["gdb", "-q", "-batch", "-p", str(child), "-ex", "bt"],
@@ -1782,19 +1792,19 @@ for _ in range(10):
         os.waitpid(child, 0)
 running = False
 worker.join()
-print("hung", hung, "in_recorder", in_recorder)
+print("hung", hung, "in_recorder", in_recorder, "lost", lost)
 """
 )
 
 
 @needs_gpu
 @pytest.mark.skipif(shutil.which("gdb") is None, reason="gdb reads the stack of a hung child")
-def test_a_forked_child_that_exits_while_another_thread_records_never_waits_in_the_recorder(
+def test_a_forked_child_exits_with_its_status_and_output_while_another_thread_records(
     tmp_path,
 ):
     traces, _, done = record_within(tmp_path, FORK_WHILE_RECORDING, 600)
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split()[-2:] == ["in_recorder", "0"], done.stdout
+    assert done.stdout.split() == ["hung", "0", "in_recorder", "0", "lost", "0"]
     assert traces
     assert set(record_counts(traces)) == {count_records(200)}
 

@@ -303,6 +303,13 @@ public:
         attach_mutex_.unlock();
         if (pid_.load(std::memory_order_acquire) != 0) {
             active_.store(false, std::memory_order_release);
+            // The exit handler of the Sanitizer waits in such a child for a lock of the driver
+            // that a thread of the parent held at the fork. This one runs first and ends the
+            // child before it.
+            on_exit([](int status, void*) {
+                std::fflush(nullptr);
+                _exit(status);
+            }, nullptr);
         }
     }
 

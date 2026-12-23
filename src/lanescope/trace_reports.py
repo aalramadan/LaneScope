@@ -244,7 +244,8 @@ def suggest(
     warps. `dependent_fewest` gives the same for the instructions of the
     search that follow the input values, or for every such instruction of a given buffer.
     Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
-    that most accesses of the buffer use, and its `launch`. `same_launch` lists only the
+    that most accesses of the buffer use, or of the narrower pieces that the change splits
+    accesses into, with that size, and its `launch`. `same_launch` lists only the
     changes that keep the blocks per SM and stay inside the shared memory limit, and
     `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
     trace for the next call, such as for the next instruction of a report.
@@ -333,13 +334,11 @@ def suggest(
                 **_warp_counts(item.warps),
                 "launch": launch_record(item.launch) if item.launch else None,
                 "split_accesses": _split_record(item.split),
-                "forms": codegen.layout_change_code(
-                    chosen.buffer,
-                    item.change,
-                    min(element, item.split.piece) if item.split else element,
-                ),
+                "element_bytes": size,
+                "forms": codegen.layout_change_code(chosen.buffer, item.change, size),
             }
             for item in listed[:limit]
+            for size in [min(element, item.split.piece) if item.split else element]
         ],
     }
 

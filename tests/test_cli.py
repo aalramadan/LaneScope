@@ -1164,6 +1164,26 @@ def test_whatif_of_a_recording_takes_no_pc_or_buffer(recording, capsys):
     assert "a recording folder takes no --pc or --buffer" in capsys.readouterr().err
 
 
+def test_suggest_names_the_element_type_of_a_fix_that_splits_the_most_used_wide_accesses(
+    tmp_path, capsys, vector_filled_transpose
+):
+    # Each 16-byte store runs five times, which makes 16 bytes the width of the most rows.
+    trace = vector_filled_transpose
+    stores = np.flatnonzero(trace.width == 16).tolist()
+    rows = [trace.access(row) for row in [*stores * 4, *range(len(trace))]]
+    path = tmp_path / "vector_transpose.npz"
+    Trace.from_accesses(rows, trace.metadata).save(path)
+    assert main(["suggest", str(path), "--limit", "1", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["element_bytes"] == 16
+    assert data["changes"][0]["element_bytes"] == 4
+    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "code for 16-byte elements, T such as float4; --element picks another size" in lines
+    code = lines.index("   // T is a 4-byte type, such as float.")
+    assert lines[code + 1].startswith("   __shared__ T tile[32][32];")
+
+
 def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):
     path = tmp_path / "copy.npz"
     rows = tuple(4 * lane for lane in range(WARP_SIZE))

@@ -262,7 +262,7 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         print(line)
     for number, item in enumerate(data["changes"], start=1):
         print()
-        for line in _fix_lines(number, item):
+        for line in _fix_lines(number, item, data["element_bytes"]):
             print(line)
     notes = [*_passed_over_lines(data)]
     if data["split_pcs"]:
@@ -370,8 +370,11 @@ def _header_lines(data: dict) -> list[str]:
     return lines
 
 
-def _fix_lines(number: int, item: dict) -> list[str]:
-    """Return one numbered fix: its change, its counts, its code, and its launch line."""
+def _fix_lines(number: int, item: dict, element: int) -> list[str]:
+    """Return one numbered fix: its change, its counts, its code, and its launch line.
+
+    The code names its element type when it differs from the `element` of the header.
+    """
     indent = " " * (len(str(number)) + 2)
     before, after = item["excessive_sectors_before"], item["excessive_sectors_after"]
     sectors = f", excessive global sectors {before} -> {after}" if before != after else ""
@@ -389,7 +392,8 @@ def _fix_lines(number: int, item: dict) -> list[str]:
     ]
     if split := item["split_accesses"]:
         lines.append(f"{indent}{text_view.split_accesses_note(split['pcs'], split['into_bytes'])}")
-    lines += [f"{indent}{line}" for line in _code_lines(item["forms"])]
+    code = _code_lines(item["forms"], item["element_bytes"] != element)
+    lines += [f"{indent}{line}" for line in code]
     if item["launch"] is not None:
         lines.append(f"{indent}launch: {item['launch']['sentence']}")
     return lines
@@ -445,13 +449,20 @@ def _dependence_lines(data: dict) -> list[str]:
     return lines
 
 
-def _code_lines(forms: list[dict]) -> list[str]:
-    """Return the index expression of a change and its declaration, without comment lines."""
+def _code_lines(forms: list[dict], with_type: bool = False) -> list[str]:
+    """Return the index expression of a change and its declaration, without comment lines.
+
+    `with_type` keeps the comment line that names the element type of the declaration.
+    """
     labels = {form["label"]: form["code"] for form in forms}
     index = next((label for label in labels if label.startswith("Index i")), None)
     label = index or "Byte offset o inside the buffer"
     found = [f"{label[0].lower()}{label[1:]}: {labels[label]}"]
     for name, code in labels.items():
         if name == "Declaration" or name.startswith("Rows of"):
-            found += [line for line in code.splitlines() if not line.startswith("//")]
+            found += [
+                line
+                for line in code.splitlines()
+                if not line.startswith("//") or (with_type and line.startswith("// T is"))
+            ]
     return found

@@ -1175,7 +1175,7 @@ private:
     }
 
     // Pins a new slot. Called without the lock.
-    bool PinSlot(CUcontext context, size_t bytes, Slot* pinned, std::string* error) const {
+    bool PinSlot(CUcontext context, size_t bytes, Slot* pinned, std::string* error) {
         Slot slot;
         slot.bytes = bytes;
         SanitizerResult result = sanitizerAllocHost(context, &slot.host, bytes);
@@ -1190,6 +1190,7 @@ private:
             return false;
         }
         std::memset(slot.host, 0, bytes);
+        pinned_slots_.fetch_add(1, std::memory_order_relaxed);
         auto* header = static_cast<LaunchHeader*>(slot.host);
         *header = LaunchHeader{settings_.cta_first, settings_.cta_count, slot.counters(), slot.records(), 0, 0,
                                settings_.capacity, 0};
@@ -1206,10 +1207,13 @@ private:
     }
 
     // Every buffer of a recording has the same size, so a kept one serves any later launch.
-    // A slot past the limit goes to `freed`. The caller holds the lock.
+    // A slot past the limit goes to `freed`, except for one per context, without which each
+    // launch would pin and clear a slot larger than the limit anew. The caller holds the lock.
     void GiveBack(const PendingLaunch& launch, FreedSlots& freed) {
         pending_bytes_[launch.device] -= launch.slot.bytes;
-        if (free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= launch.pinned_limit) {
+        const bool fits =
+            free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= launch.pinned_limit;
+        if (fits || free_slots_[launch.context].empty()) {
             KeepSlot(launch.context, launch.slot);
         } else {
             freed.emplace_back(launch.context, launch.slot);
@@ -1275,6 +1279,7 @@ private:
                ", \"without_patches\": " + std::to_string(counts_.without_patches) +
                ", \"modules_without_patches\": " + std::to_string(modules_without_patches_) +
                ", \"graph_not_recorded\": " + std::to_string(counts_.graph_not_recorded) +
+               ", \"pinned_slots\": " + std::to_string(pinned_slots_.load(std::memory_order_relaxed)) +
                ", \"unfinished\": [" + unfinished + "], \"kernels\": [" + kernels + "]}\n";
     }
 
@@ -1391,6 +1396,8 @@ private:
     u64 unfinished_at_exit_ = 0;
     u64 unfinished_at_context_end_ = 0;
     LaunchCounts counts_;
+    // The record buffers pinned so far, which a buffer given back for reuse keeps low.
+    std::atomic<u64> pinned_slots_{0};
     int next_module_ = 0;
     u64 next_launch_ = 0;
 };

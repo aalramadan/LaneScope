@@ -1583,6 +1583,15 @@ def test_a_graph_records_a_kernel_whose_module_had_lost_its_patches(tmp_path):
 
 
 @needs_gpu
+def test_recorder_reuses_one_slot_larger_than_its_pinned_limit(tmp_path):
+    # 4,194,304 records take 1.17 GB, above the 1 GiB that the recorder pins at most.
+    traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, capacity=1 << 22)
+    assert record_counts(traces) == [count_records(iters) for iters in range(1, 6)]
+    (process,) = out_dir.glob("process-*/process.json")
+    assert json.loads(process.read_text())["pinned_slots"] == 1
+
+
+@needs_gpu
 def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
     traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")
     assert traces == []

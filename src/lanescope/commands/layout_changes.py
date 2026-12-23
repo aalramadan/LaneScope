@@ -242,13 +242,18 @@ def worst_fixable_line(root: pathlib.Path) -> dict:
     data = summary.summarize_files(paths, summary.read_many(paths, processes=True))
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
-    lines = [
-        line
-        for line in data["lines"]
-        if line["unit"] == "wavefronts" and not line["data_dependent"]
-    ]
+    conflicts = [line for line in data["lines"] if line["unit"] == "wavefronts"]
+    if not conflicts:
+        raise ValueError(f"no kernel of {root} has bank conflicts")
+    lines = [line for line in conflicts if not line["data_dependent"]]
     if not lines:
-        raise ValueError(f"no line of {root} has bank conflicts that a layout can remove")
+        place = conflicts[0]["worst"]
+        raise ValueError(
+            f"no line of {root} has bank conflicts that a layout can remove. Its conflicts "
+            f"follow the values that the kernels read. lanescope suggest "
+            f"{summary_text.quoted(place['id'])} --pc {place['pc']} ranks the changes on the "
+            "recorded values."
+        )
     worst = lines[0]
     return {
         "trace": worst["worst"]["id"],

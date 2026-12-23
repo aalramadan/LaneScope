@@ -1323,7 +1323,19 @@ def test_suggest_of_a_recording_whose_conflicts_follow_the_input_says_no_layout_
 ):
     demos.histogram_trace().save(tmp_path / "trace-0.npz")
     assert main(["suggest", str(tmp_path)]) == 2
-    assert "has bank conflicts that a layout can remove" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "has bank conflicts that a layout can remove" in err
+    assert (
+        "Its conflicts follow the values that the kernels read. lanescope suggest "
+        f"{tmp_path / 'trace-0.npz'} --pc 0x170 ranks the changes on the recorded values."
+    ) in err
+
+
+def test_suggest_of_a_recording_without_conflicts_says_so(tmp_path, capsys):
+    row = [Access(0x20, Space.SHARED, Kind.LOAD, 4, tuple(range(0, 128, 4)))]
+    Trace.from_accesses(row, {"kernel": "read_row"}).save(tmp_path / "trace-0.npz")
+    assert main(["suggest", str(tmp_path)]) == 2
+    assert f"no kernel of {tmp_path} has bank conflicts" in capsys.readouterr().err
 
 
 def test_suggest_of_a_recording_takes_no_pc(recording, capsys):

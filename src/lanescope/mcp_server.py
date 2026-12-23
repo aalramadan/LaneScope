@@ -22,7 +22,7 @@ from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
 from lanescope.summary_text import missing_path, no_trace_files
 from lanescope.tpu import chips
-from lanescope.trace import Trace
+from lanescope.trace import Space, Trace
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
@@ -119,6 +119,7 @@ def lanes(trace_path: str, pc: str = "") -> str:
         if not counters:
             raise ValueError(f"{path} holds no memory access")
         address = counters[0].pc
+    trace_views.require_pc(trace, address)
     view = trace_reports.lanes(trace, address)
     if picked is not None:
         view = f"pc {address:#x} of {path}, the trace of the worst line in {trace_path}\n\n{view}"
@@ -155,8 +156,8 @@ def whatif(
     device, and registers (by_registers, null without a register count), the shared memory
     limit it stays under in limit_before and limit_after (default, opt-in, or beyond the
     opt-in), and a sentence to show. It is null for a trace without device facts. A
-    recording folder in trace_path stands for the trace of its worst line, which picked
-    names with the pc of that line.
+    recording folder in trace_path stands for the trace that suggest picks in it, the one
+    of its worst line that a layout change can fix, which picked names with its pc.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -180,7 +181,10 @@ def whatif(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
             "for a column layout"
         )
-    path, picked = _picked(trace_path)
+    path, picked = pathlib.Path(trace_path), None
+    if path.is_dir():
+        picked = worst_fixable_line(path)
+        path = pathlib.Path(picked["trace"])
     trace, resources = _load(path)
     return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources))
 
@@ -247,6 +251,8 @@ def suggest(
         picked = worst_fixable_line(path)
         path, pc = pathlib.Path(picked["trace"]), picked["pc"]
     trace, resources = _load(path)
+    if pc:
+        trace_views.require_pc(trace, _address(pc), Space.SHARED)
     return _with_picked(
         picked,
         trace_reports.suggest(

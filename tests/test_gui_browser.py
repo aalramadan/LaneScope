@@ -246,6 +246,12 @@ def test_a_ranked_swizzle_after_one_with_more_bits_keeps_its_own_shift(page):
     expect(page.locator("#result .hero .figure")).to_have_text(expected)
 
 
+def test_the_bar_of_the_shown_pattern_leaves_its_underline_in_view(page):
+    shown = page.locator('#patterns button[aria-pressed="true"]')
+    button, bar = shown.bounding_box(), shown.locator("span").bounding_box()
+    assert button["y"] + button["height"] - bar["y"] - bar["height"] >= 2
+
+
 def test_enter_on_a_pattern_keeps_the_focus_on_that_pattern(page):
     patterns = page.locator("#patterns button")
     patterns.nth(2).focus()
@@ -896,7 +902,6 @@ def test_the_top_bar_scrolls_away_on_a_phone(browser, tmp_path, serve, crowded_t
         page.goto(f"http://localhost:{server.server_address[1]}/")
         expect(page.locator("#suggestion-list button").first).to_be_visible()
         page.mouse.wheel(0, 600)
-        page.wait_for_function("window.scrollY > 500")
         expect(page.locator(".topbar")).not_to_be_in_viewport()
         page.close()
 

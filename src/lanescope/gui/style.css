@@ -731,7 +731,7 @@ table.instructions {
   align-items: flex-end;
   width: 14px;
   height: 100%;
-  padding: 0 2px;
+  padding: 0 2px 4px;
   border: 0;
   border-radius: 4px;
   background: transparent;

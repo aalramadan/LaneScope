@@ -16,6 +16,7 @@ from lanescope.cuda.driver import Driver
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
+from lanescope.summary_text import quoted
 from lanescope.text_view import plural
 from lanescope.trace import read_metadata
 
@@ -133,6 +134,16 @@ def _record(args: argparse.Namespace) -> int:
         raise ValueError(
             f"could not start {command[0]}: {reason}.{_left_folder(args.out, made)}"
         ) from error
+    except KeyboardInterrupt:
+        if left := capture.launch_files(args.out):
+            print(
+                f"lanescope: lanescope import {quoted(args.out)} turns the "
+                f"{plural(len(left), 'launch file')} that the program left into traces.",
+                file=sys.stderr,
+            )
+        else:
+            _left_folder(args.out, made)
+        raise
     launches = capture.launch_files(args.out)
     manifest = capture.recording_manifest(args.out)
     if status:

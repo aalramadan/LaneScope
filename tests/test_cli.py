@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import lanescope
-from lanescope import demos, mcp_server, summary
+from lanescope import demos, mcp_server, summary, trace_reports
 from lanescope.cli import main
 from lanescope.commands import calibration_bench, nsight_check, record_program
 from lanescope.cuda import toolchain
@@ -481,6 +481,50 @@ def test_record_of_a_program_that_cannot_start_names_it_and_removes_the_folder_i
         capsys.readouterr().err
     )
     assert not (tmp_path / "out").exists()
+
+
+def test_record_stopped_by_ctrl_c_names_the_import_of_the_launches_it_left(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=2)
+    leave_launches = capture.record_command
+
+    def stopped(command, built, out_dir, **given):
+        leave_launches(command, built, out_dir, **given)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(capture, "record_command", stopped)
+    out = tmp_path / "my run"
+    assert run_record(out) == 130
+    assert capsys.readouterr().err.splitlines()[-2:] == [
+        f"lanescope: lanescope import '{out}' turns the 2 launch files that the program left "
+        "into traces.",
+        "lanescope: stopped by Ctrl+C",
+    ]
+
+
+def test_record_stopped_by_ctrl_c_before_a_launch_removes_the_folder_it_made(
+    tmp_path, monkeypatch, capsys
+):
+    def stopped(command, built, out_dir, **given):
+        raise KeyboardInterrupt
+
+    fake_recorder(monkeypatch, status=0, launches=0)
+    monkeypatch.setattr(capture, "record_command", stopped)
+    assert run_record(tmp_path / "out") == 130
+    assert "lanescope import" not in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_command_stopped_by_ctrl_c_ends_with_one_line_and_status_130(
+    trace_path, monkeypatch, capsys
+):
+    def stopped(*args, **given):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trace_reports, "suggest", stopped)
+    assert main(["suggest", str(trace_path)]) == 130
+    assert capsys.readouterr().err == "lanescope: stopped by Ctrl+C\n"
 
 
 def test_record_without_launches_keeps_a_folder_that_held_files_before_and_says_so(

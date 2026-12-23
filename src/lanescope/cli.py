@@ -48,6 +48,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ERRORS as error:
         print(f"lanescope: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("lanescope: stopped by Ctrl+C", file=sys.stderr)
+        return 128 + signal.SIGINT
     return status
 
 

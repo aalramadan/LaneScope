@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
-Value = int | float | bool | str
+Value = int | float | bool | str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,7 +63,7 @@ def load(target: Target) -> tuple[Callable[..., Any], list[Any]]:
 
 
 def keyword_defaults(function: Callable[..., Any]) -> dict[str, Value]:
-    """Return the parameters of the function that default to a number, a string, or a bool."""
+    """Return the parameters of the function that default to a number, a string, a bool, or None."""
     try:
         parameters = inspect.signature(function).parameters.values()
     except (TypeError, ValueError):
@@ -71,7 +71,7 @@ def keyword_defaults(function: Callable[..., Any]) -> dict[str, Value]:
     return {
         parameter.name: parameter.default
         for parameter in parameters
-        if isinstance(parameter.default, int | float | bool | str)
+        if parameter.default is None or isinstance(parameter.default, int | float | bool | str)
     }
 
 

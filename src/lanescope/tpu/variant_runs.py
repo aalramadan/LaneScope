@@ -39,6 +39,7 @@ class CompiledVariant:
     error: str
     vmem_limit: int
     kernels: list[compiler_dumps.KernelDump]
+    grid_gaps: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def cycles(self) -> int | None:
@@ -99,6 +100,9 @@ class TimedVariant:
     first_seconds: float | None = None
     median_seconds: float | None = None
     min_seconds: float | None = None
+    output_error: float | None = None
+    output_differs: bool = False
+    grid_gaps: list[str] = dataclasses.field(default_factory=list)
 
 
 def require_tpu_compiler() -> None:
@@ -183,7 +187,12 @@ def _compile(
     else:
         limit = chip.vmem_limit
     variant = CompiledVariant(
-        {**result["defaults"], **params}, result["seconds"], result["error"], limit, kernels
+        {**result["defaults"], **params},
+        result["seconds"],
+        result["error"],
+        limit,
+        kernels,
+        result.get("grid_gaps", []),
     )
     return variant, result
 

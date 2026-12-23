@@ -28,6 +28,7 @@ def check_report(compiled: CompiledTarget, lines: int) -> str:
     if variant.error:
         return "\n".join([*text, failure(variant, compiled.chip)]) + "\n"
     text += _core_note(compiled.chip)
+    text += [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
     if not variant.kernels:
         return "\n".join([*text, "The compiled function holds no Pallas kernel."]) + "\n"
     for kernel in variant.kernels:
@@ -67,6 +68,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
         text.append(f"  and {plural(len(ranked) - len(shown), 'more setting')}")
     above = [v for v in ranked if v.above_vmem_limit]
     text += _vmem_groups(above, names, "compiles above", "compile above", compiled.chip)
+    text += _gap_lines(ranked, names)
     text += _failures(failed, names, compiled.chip)
     if ranked:
         text += ["", *_best_lines(ranked, current, names)]
@@ -81,7 +83,7 @@ def time_report(
     ran = sorted((t for t in timed if t.median_seconds is not None), key=_time_order)
     current = next(iter(timed), None)
     text = [f"{plural(len(timed), 'setting')} of {printable(target)} on {device}, {samples}", ""]
-    rows = [["rank", *names, "median us", "min us", "vs current", "first call s"]]
+    rows = [["rank", *names, "median us", "min us", "vs current", "first call s", "output"]]
     for index, variant in enumerate(ran, 1):
         reference = current.median_seconds if current else None
         rows.append(
@@ -92,13 +94,51 @@ def time_report(
                 f"{_seconds(variant.min_seconds) * 1e6:,.1f}",
                 "current" if variant is current else _speedup(reference, variant.median_seconds),
                 f"{_seconds(variant.first_seconds):.2f}",
+                _output_state(variant, current),
             ]
         )
     text += _table(rows)
     for variant in timed:
         if variant.error:
             text.append(f"  {_setting(variant.params, names)} fails: {variant.error[:160]}")
+        elif variant.output_differs:
+            text.append(
+                f"  {_setting(variant.params, names)} differs from the current setting by up to"
+                f" {_share(variant.output_error)} of its largest value"
+            )
+    text += _gap_lines(ran, names)
     return "\n".join(text) + "\n"
+
+
+def _output_state(variant: TimedVariant, current: TimedVariant | None) -> str:
+    if variant is current:
+        return "reference"
+    if variant.output_error is None:
+        return "-"
+    return "differs" if variant.output_differs else "same"
+
+
+def _share(value: float | None) -> str:
+    return "an unbounded share" if value is None or value == float("inf") else f"{value:.1%}"
+
+
+def _gap_lines(variants: list[CompiledVariant] | list[TimedVariant], names: list[str]) -> list[str]:
+    gapped = [v for v in variants if v.grid_gaps]
+    if not gapped:
+        return []
+    text = [
+        f"{plural(len(gapped), 'setting')} {'leaves' if len(gapped) == 1 else 'leave'} part of an"
+        f" array outside {'its grid' if len(gapped) == 1 else 'their grids'}, and"
+        f" {'its result' if len(gapped) == 1 else 'their results'} may be wrong:"
+    ]
+    for variant in gapped[:4]:
+        more = f"; and {len(variant.grid_gaps) - 2} more" if len(variant.grid_gaps) > 2 else ""
+        text.append(
+            f"  {_setting(variant.params, names)}: {'; '.join(variant.grid_gaps[:2])}{more}"
+        )
+    if len(gapped) > 4:
+        text.append(f"  and {plural(len(gapped) - 4, 'more setting')}")
+    return text
 
 
 def failure(variant: CompiledVariant, chip: chips.Chip) -> str:
@@ -194,6 +234,13 @@ def _best_lines(
         f"Fewest cycles: {_setting(best.params, names)}, {_speedup(current.cycles, best.cycles)}"
         " the current setting by the estimate"
     ]
+    if best.grid_gaps:
+        whole = next((v for v in ranked if not v.grid_gaps), None)
+        if whole:
+            text.append(
+                f"Fewest cycles over the whole arrays: {_setting(whole.params, names)},"
+                f" {_speedup(current.cycles, whole.cycles)} the current setting"
+            )
     if best.spills:
         clean = next((v for v in ranked if not v.spills), None)
         if clean:

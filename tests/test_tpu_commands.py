@@ -127,3 +127,13 @@ def test_check_shows_the_chip_to_the_device_queries_of_jax(capsys, tmp_path):
     text = capsys.readouterr().out
     assert status == 0, text
     assert "for TPU v6e, compiled without a TPU" in text
+
+
+@needs_tpu_compiler
+def test_suggest_warns_of_a_block_size_whose_grid_misses_rows(capsys):
+    status = cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm=256,384", "--jobs", "1"])
+
+    text = capsys.readouterr().out
+    assert status == 0
+    assert "1 setting leaves part of an array outside its grid" in text
+    assert "bm=384: the grid reaches 1,920 of 2,048 along dimension 0 of args[0]" in text

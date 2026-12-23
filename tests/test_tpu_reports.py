@@ -19,14 +19,14 @@ PHYSICAL_OVERFLOW = (
 )
 
 
-def _variant(bm, cycles=None, spills=0, error="", limit=16 * chips.MIB, vmem=()):
+def _variant(bm, cycles=None, spills=0, error="", limit=16 * chips.MIB, vmem=(), gaps=()):
     kernels = []
     if cycles is not None:
         kernels = [KernelDump("kernel.1", cycles, bundles=10, spill_stores=spills)]
     for index, size in enumerate(vmem):
         buffers = [VmemBuffer("scratch", "f32[8,128]", round(size * chips.MIB))]
         kernels.append(KernelDump(f"kernel.{index + 2}", 0, vmem=buffers))
-    return CompiledVariant({"bm": bm}, 1.0, error, limit, kernels)
+    return CompiledVariant({"bm": bm}, 1.0, error, limit, kernels, list(gaps))
 
 
 def _scoped(size, limit):
@@ -215,3 +215,44 @@ def test_check_says_that_the_two_cores_of_a_v5p_split_the_parallel_grid_axes():
     text = reports.check_report(compiled, lines=5)
 
     assert "The 2 TensorCores of a TPU v5p split the grid axes marked parallel." in text
+
+
+GAP = "the grid reaches 1,920 of 2,048 along dimension 0 of args[0]"
+
+
+def test_suggest_warns_of_a_grid_that_misses_part_of_an_array():
+    compiled = _compiled(_variant(256, 400), _variant(384, 100, gaps=[GAP]), _variant(512, 200))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert (
+        "1 setting leaves part of an array outside its grid, and its result may be wrong:" in text
+    )
+    assert f"  bm=384: {GAP}" in text
+    assert "Fewest cycles over the whole arrays: bm=512, 2.00x the current setting" in text
+
+
+def test_check_warns_of_a_grid_that_misses_part_of_an_array():
+    compiled = _compiled(_variant(384, 100, gaps=[GAP]))
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert f"The result may be wrong, since {GAP}." in text
+
+
+def test_time_marks_the_outputs_that_differ_from_the_current_setting():
+    timed = [
+        TimedVariant({"bm": 256}, "", 1.0, 2e-4, 1.9e-4),
+        TimedVariant({"bm": 384}, "", 1.0, 1e-4, 0.9e-4, 0.9, True, [GAP]),
+        TimedVariant({"bm": 512}, "", 1.0, 1.5e-4, 1.4e-4, 0.004, False),
+    ]
+
+    text = reports.time_report(TARGET, "TPU v5 lite", timed, ["bm"], "the median of 3 samples")
+
+    assert [(row[1], row[-1]) for row in _rows(text)] == [
+        ("384", "differs"),
+        ("512", "same"),
+        ("256", "reference"),
+    ]
+    assert "bm=384 differs from the current setting by up to 90.0% of its largest value" in text
+    assert f"bm=384: {GAP}" in text

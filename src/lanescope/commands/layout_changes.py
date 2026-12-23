@@ -265,6 +265,12 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         for line in _fix_lines(number, item, data["element_bytes"]):
             print(line)
     notes = [*_passed_over_lines(data)]
+    if tail := data["untouched_tail"]:
+        start, size = data["buffer"]["start"], data["buffer"]["size"] + tail
+        notes.append(
+            f"No access touches the {tail} bytes between this buffer and the next shared access; "
+            f"if the array takes them, suggest --buffer {start:#x}+{size} searches it whole."
+        )
     if data["split_pcs"]:
         notes.append(_split_note(data["split_pcs"]))
     notes += _dependence_lines(data)

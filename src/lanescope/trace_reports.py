@@ -20,6 +20,7 @@ from lanescope.fixes.layouts import (
     needed_split,
     split_accesses,
     split_pcs,
+    untouched_tail,
 )
 from lanescope.model import global_memory, launch_limits, shared_memory
 from lanescope.model.counters import (
@@ -43,6 +44,8 @@ BLOCK_LIMITS = (
     ("by_device", "device", "the block limit of the GPU"),
     ("by_registers", "registers", "registers"),
 )
+# An untouched tail this short is more often the pad of the last row of the array than a gap.
+SHORT_TAIL_BYTES = 128
 NO_LAUNCH_FACTS = (
     "--same-launch needs the block size and the device facts that a recording made with this "
     "version of LaneScope holds, and this trace has none. lanescope record records the "
@@ -245,8 +248,10 @@ def suggest(
     search that follow the input values, or for every such instruction of a given buffer.
     Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
     that most accesses of the buffer use, or of the narrower pieces that the change splits
-    accesses into, with that size, and its `launch`. `same_launch` lists only the
-    changes that keep the blocks per SM and stay inside the shared memory limit, and
+    accesses into, with that size, and its `launch`. `untouched_tail` gives the bytes under
+    SHORT_TAIL_BYTES between an inferred buffer and the next shared access, or None.
+    `same_launch` lists only the changes that keep the blocks per SM and stay inside the
+    shared memory limit, and
     `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
     trace for the next call, such as for the next instruction of a report.
     """
@@ -312,6 +317,9 @@ def suggest(
         ],
         "dependent_fewest": _fewest_record(chosen, pcs, searched) if searched else None,
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
+        "untouched_tail": _short_tail(searches.shared_rows(trace), chosen.buffer)
+        if inferred
+        else None,
         "found": len(chosen.suggestions),
         "tried": chosen.tried,
         "screened": dataclasses.asdict(chosen.screen) if chosen.screen else None,
@@ -341,6 +349,12 @@ def suggest(
             for size in [min(element, item.split.piece) if item.split else element]
         ],
     }
+
+
+def _short_tail(trace: Trace, buffer: Buffer) -> int | None:
+    """Return the bytes between a buffer and the next shared access when fewer than a row."""
+    tail = untouched_tail(trace, buffer)
+    return tail if tail and tail < SHORT_TAIL_BYTES else None
 
 
 def _split_record(split: AccessSplit | None) -> dict | None:

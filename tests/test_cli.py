@@ -26,6 +26,7 @@ from lanescope.recorder import capture
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 SOURCE = pathlib.Path(__file__).parent.parent / "src"
+LANES = range(WARP_SIZE)
 
 
 @pytest.fixture
@@ -1182,6 +1183,35 @@ def test_suggest_names_the_element_type_of_a_fix_that_splits_the_most_used_wide_
     assert "code for 16-byte elements, T such as float4; --element picks another size" in lines
     code = lines.index("   // T is a 4-byte type, such as float.")
     assert lines[code + 1].startswith("   __shared__ T tile[32][32];")
+
+
+def test_suggest_names_the_buffer_up_to_the_next_access_when_a_short_tail_is_untouched(
+    tmp_path, capsys
+):
+    # half[2][16][136] at 0x500: no access touches the 16 pad bytes that end its last row,
+    # and the next array starts right after them.
+    pads = [
+        Access(
+            0x10, Space.SHARED, Kind.STORE, 4, tuple(0x500 + 272 * row + 4 * lane for lane in LANES)
+        )
+        for row in range(32)
+    ]
+    reads = [
+        Access(
+            0x20, Space.SHARED, Kind.LOAD, 4, tuple(0x500 + 272 * lane + 4 * c for lane in LANES)
+        )
+        for c in range(64)
+    ]
+    neighbor = Access(0x30, Space.SHARED, Kind.LOAD, 4, tuple(0x2700 + 4 * lane for lane in LANES))
+    path = tmp_path / "padded_rows.npz"
+    Trace.from_accesses([*pads, *reads, neighbor]).save(path)
+    assert main(["suggest", str(path), "--pc", "0x20"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "buffer 0x500+8688, the accesses of pc 0x20" in lines
+    assert (
+        "No access touches the 16 bytes between this buffer and the next shared access; if the "
+        "array takes them, suggest --buffer 0x500+8704 searches it whole."
+    ) in lines
 
 
 def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):

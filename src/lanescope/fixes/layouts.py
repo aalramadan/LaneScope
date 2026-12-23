@@ -244,6 +244,12 @@ def buffer_choices(trace: Trace, pc: int) -> list[Buffer]:
     return [seed] if whole == seed else [seed, whole]
 
 
+def untouched_tail(trace: Trace, buffer: Buffer) -> int | None:
+    """Return the bytes from the end of the buffer to the next shared access above it, or None."""
+    above = [low for low, _, _ in _shared_ranges(trace).values() if low >= buffer.end]
+    return min(above) - buffer.end if above else None
+
+
 def _rounded(ranges: dict[int, tuple[int, int, int]], start: int, end: int) -> Buffer:
     widest = max(width for low, high, width in ranges.values() if low < end and start < high)
     first = start // widest * widest

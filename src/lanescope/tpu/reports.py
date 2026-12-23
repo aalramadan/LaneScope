@@ -49,6 +49,9 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
         *_core_note(compiled.chip),
         "",
     ]
+    if not ranked:
+        text += ["No setting compiles.", *_failures(failed, names, compiled.chip)]
+        return "\n".join(text) + "\n"
     shown = ranked[:top] + [v for v in ranked[top:] if v is current]
     rows = [["rank", *names, "cycles", "vs current", "spills", "VMEM MiB", "of limit"]]
     for variant in shown:
@@ -70,8 +73,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
     text += _vmem_groups(above, names, "compiles above", "compile above", compiled.chip)
     text += _gap_lines(ranked, names)
     text += _failures(failed, names, compiled.chip)
-    if ranked:
-        text += ["", *_best_lines(ranked, current, names)]
+    text += ["", *_best_lines(ranked, current, names)]
     text += ["", ESTIMATE_NOTE, "Time the best settings on a TPU with lanescope tpu time."]
     return "\n".join(text) + "\n"
 

@@ -123,7 +123,8 @@ def _suggest(args: argparse.Namespace) -> int:
     names = [name for name, _ in args.choices]
     print(reports.suggest_report(compiled, names, args.top), end="")
     _write_json(args.json, compiled)
-    return 0
+    settings = [compiled.current, *compiled.others]
+    return 0 if any(variant.cycles is not None for variant in settings) else 1
 
 
 def _time(args: argparse.Namespace) -> int:

@@ -9,7 +9,7 @@ import pytest
 from packaging.requirements import Requirement
 
 from lanescope import cli
-from lanescope.tpu import chips, targets, variant_runs
+from lanescope.tpu import chips, compiler_dumps, targets, variant_runs
 
 EXAMPLE = str(pathlib.Path(__file__).parents[1] / "examples" / "tpu_matmul.py")
 DEVICE_QUERY = """
@@ -156,7 +156,8 @@ def test_suggest_warns_of_a_block_size_whose_grid_misses_rows(capsys):
 def test_the_json_of_a_compile_names_the_versions_of_jax_and_libtpu(
     monkeypatch, tmp_path, capsys, action
 ):
-    variant = variant_runs.CompiledVariant({"bm": 256}, 1.0, "", 16 * chips.MIB, [])
+    kernels = [compiler_dumps.KernelDump("kernel.1", 100)]
+    variant = variant_runs.CompiledVariant({"bm": 256}, 1.0, "", 16 * chips.MIB, kernels)
     compiled = variant_runs.CompiledTarget(
         targets.Target(pathlib.Path(EXAMPLE)), chips.CHIPS["v5e"], {}, variant, [], 1.0, 1
     )
@@ -202,3 +203,14 @@ def test_the_workflow_runs_the_tpu_tests_with_the_tpu_extra_and_weekly_on_the_ne
     assert 'pip install --upgrade "jax[tpu]"' in tpu_job
     assert "if: github.event_name == 'schedule'" in tpu_job
     assert "schedule:\n    - cron:" in workflow
+
+
+def test_suggest_fails_when_no_setting_compiles(monkeypatch, capsys):
+    variant = variant_runs.CompiledVariant({"bm": 256}, 1.0, "ValueError: boom", 16 * chips.MIB, [])
+    compiled = variant_runs.CompiledTarget(
+        targets.Target(pathlib.Path(EXAMPLE)), chips.CHIPS["v5e"], {}, variant, [], 1.0, 1
+    )
+    monkeypatch.setattr(variant_runs, "compile_target", lambda *args, **options: compiled)
+
+    assert cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm=256"]) == 1
+    assert "No setting compiles." in capsys.readouterr().out

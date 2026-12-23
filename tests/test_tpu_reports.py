@@ -256,3 +256,13 @@ def test_time_marks_the_outputs_that_differ_from_the_current_setting():
     ]
     assert "bm=384 differs from the current setting by up to 90.0% of its largest value" in text
     assert f"bm=384: {GAP}" in text
+
+
+def test_suggest_without_a_compiled_setting_says_so_in_place_of_the_table():
+    compiled = _compiled(_variant(256, error="ValueError: boom"), _variant(512, error="ValueError"))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert "No setting compiles." in text
+    assert "rank" not in text and "Time the best settings" not in text
+    assert "bm=512 does not compile: ValueError" in text

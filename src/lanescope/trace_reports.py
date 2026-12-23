@@ -449,6 +449,7 @@ def launch_record(verdict: launch_limits.LayoutVerdict) -> dict:
         "limit_before": verdict.limit_before.value,
         "limit_after": verdict.limit_after.value,
         "sentence": verdict.sentence,
+        "static_buffer": verdict.static_buffer,
     }
 
 

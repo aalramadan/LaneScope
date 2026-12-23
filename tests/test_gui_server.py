@@ -777,3 +777,24 @@ def test_the_summary_says_what_a_partial_recording_left_out(tmp_path):
     ]
     (tmp_path / "recording.json").write_text(json.dumps(manifest | {"beyond_limit": 0}))
     assert gui.Library([tmp_path], background=False).summary()["partial_notes"] == []
+
+
+def test_whatif_route_declares_a_padding_of_dynamic_shared_memory_through_a_pointer(tmp_path):
+    # The workspace of nvForest is extern __shared__, and the kernel has no static array.
+    demos.recorded_traces()["8_nvforest_infer.npz"].save(tmp_path / "nvforest.npz")
+    library = gui.Library([tmp_path], background=False)
+    query = {"id": "0/nvforest.npz"}
+    found = gui.answer_get(library, "/api/suggest", query | {"pc": "0x17b0"})
+    padding = next(change for change in found["changes"] if change["params"]["kind"] == "padding")
+    body = {
+        "id": "0/nvforest.npz",
+        "buffer": {"start": found["buffer"]["start"], "size": found["buffer"]["size"]},
+        "change": padding["params"],
+    }
+    forms = {
+        form["label"]: form["code"]
+        for form in gui.answer_post(library, "/api/whatif", body)["forms"]
+    }
+    assert forms == {form["label"]: form["code"] for form in padding["forms"]}
+    assert "reinterpret_cast<T (*)[" in forms["Declaration"]
+    assert "__shared__" not in forms["Declaration"]

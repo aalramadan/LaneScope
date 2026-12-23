@@ -8,6 +8,7 @@ from typing import Any
 
 import jax
 import numpy as np
+from jax._src import cloud_tpu_init
 from jax.experimental import topologies
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
@@ -16,6 +17,8 @@ from lanescope.tpu import chips, targets
 
 def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
     """Compile the target of spec with its keyword values for its chip, without the chip."""
+    # Off a TPU VM, jax lowers Pallas for the newest libtpu; this lowers it for the installed one.
+    cloud_tpu_init.running_in_cloud_tpu_vm = True
     target = targets.Target(pathlib.Path(spec["path"]), spec["function"], spec["inputs"])
     try:
         function, inputs = targets.load(target)

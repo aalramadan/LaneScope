@@ -135,7 +135,8 @@ def ncu_version(ncu: pathlib.Path) -> str | None:
 
 def is_older(version: str, than: str) -> bool:
     """Return whether one version of Nsight Compute, such as 2024.1.0.0, precedes another."""
-    return _numbers(version) < _numbers(than)
+    # ncu reports 0 as its fourth number, where the archive has a build number such as 3.
+    return _numbers(version)[:3] < _numbers(than)[:3]
 
 
 def cached_ncu(folder: pathlib.Path) -> pathlib.Path | None:

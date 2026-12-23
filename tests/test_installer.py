@@ -209,6 +209,16 @@ def test_get_ncu_keeps_a_found_ncu_as_new_as_the_release_of_the_driver(
     ]
 
 
+def test_get_ncu_keeps_the_archive_of_the_release_whose_ncu_names_another_build(
+    found_ncu, monkeypatch, capsys
+):
+    # The ncu of the archive 2025.2.1.3 reports its version as 2025.2.1.0.
+    found_ncu("2025.2.1.0")
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
+    assert main(["get-ncu"]) == 0
+    assert f"is as new as {VERSION}" in capsys.readouterr().out
+
+
 def test_get_ncu_replaces_a_found_ncu_older_than_the_release_of_the_driver(
     found_ncu, tmp_path, monkeypatch, capsys
 ):

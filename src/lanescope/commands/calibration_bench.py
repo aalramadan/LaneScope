@@ -37,19 +37,20 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--size",
         type=argument_types.transpose_size,
         default=8192,
-        help="rows and columns of the matrix, a multiple of 32",
+        help="rows and columns of the matrix, a multiple of 32, %(default)s by default",
     )
     timing.add_argument(
         "--matmul-size",
         type=argument_types.matmul_size,
         default=4096,
-        help="rows and columns of the matrices to multiply, a multiple of 64",
+        help="rows and columns of the matrices to multiply, a multiple of 64, "
+        "%(default)s by default",
     )
     timing.add_argument(
         "--repeats",
         type=argument_types.positive_count,
         default=50,
-        help="launches timed per kernel",
+        help="launches timed per kernel, %(default)s by default",
     )
     timing.set_defaults(run=_time_layouts)
 

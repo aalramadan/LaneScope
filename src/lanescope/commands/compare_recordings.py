@@ -63,7 +63,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         help="compare the extra sectors of global memory in place of the passes of shared memory",
     )
     comparing.add_argument(
-        "--limit", type=argument_types.positive_count, default=10, help="most kernels to list"
+        "--limit",
+        type=argument_types.positive_count,
+        default=10,
+        help="most kernels to list, %(default)s by default",
     )
     trace_views.add_output_options(comparing)
     comparing.set_defaults(run=_compare)

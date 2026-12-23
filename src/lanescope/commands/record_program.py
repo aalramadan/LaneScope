@@ -50,7 +50,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--ctas",
         type=argument_types.ctas,
         default=(0, 64),
-        help="FIRST:COUNT of the CTAs to record",
+        help="FIRST:COUNT of the CTAs to record, 0:64 by default",
     )
     run.add_argument(
         "--kernel",
@@ -63,7 +63,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--capacity",
         type=argument_types.capacity,
         default=1 << 18,
-        help="records kept per launch, up to 2^26",
+        help="records kept per launch, 262144 by default, up to 2^26",
     )
     run.add_argument(
         "--launches",
@@ -80,7 +80,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     run.set_defaults(run=_record)
 
     imports = commands.add_parser("import", help="turn the launch files of a recording into traces")
-    imports.add_argument("folder", type=pathlib.Path)
+    imports.add_argument("folder", type=pathlib.Path, help="folder of a recording")
     imports.set_defaults(run=_import_launch_files)
 
 

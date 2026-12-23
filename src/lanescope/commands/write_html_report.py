@@ -15,7 +15,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--limit",
         type=argument_types.nonnegative_count,
         default=20,
-        help="most instructions to draw",
+        help="most instructions to draw, %(default)s by default",
     )
     report.set_defaults(run=_report)
 

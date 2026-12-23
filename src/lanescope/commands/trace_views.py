@@ -61,7 +61,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--limit",
         type=argument_types.positive_count,
         default=10,
-        help="most kernels and lines to list",
+        help="most kernels and lines to list, %(default)s by default",
     )
     summing.add_argument(
         "--sort",

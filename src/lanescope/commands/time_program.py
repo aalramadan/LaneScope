@@ -47,7 +47,7 @@ def _add_rounds(parser: argparse.ArgumentParser, default: int = 5) -> None:
         type=argument_types.positive_count,
         metavar="N",
         default=default,
-        help="runs of each folder, taken in turns over the folders",
+        help="runs of each folder, %(default)s by default, taken in turns over the folders",
     )
 
 

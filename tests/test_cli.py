@@ -1554,6 +1554,22 @@ def test_suggest_of_a_folder_without_any_readable_trace_gives_the_reason(tmp_pat
         assert f"found no readable trace: {broken} is no .npz trace file" in err
 
 
+@pytest.mark.parametrize(
+    ("command", "texts"),
+    [
+        ("demo", ["trace file to write, transpose.npz by default"]),
+        ("import", ["folder of a recording"]),
+        ("record", ["FIRST:COUNT of the CTAs to record, 0:64 by default"]),
+        ("summary", ["most kernels and lines to list, 10 by default"]),
+    ],
+)
+def test_help_says_what_each_argument_takes_and_its_default(command, texts, capsys):
+    with pytest.raises(SystemExit):
+        main([command, "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    assert all(text in shown for text in texts)
+
+
 def test_version_flag_prints_the_version(capsys):
     with pytest.raises(SystemExit) as stop:
         main(["--version"])

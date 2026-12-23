@@ -65,7 +65,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         help="START:SIZE or START+SIZE in bytes, inferred by default",
     )
     search.add_argument(
-        "--limit", type=argument_types.nonnegative_count, default=5, help="most changes to list"
+        "--limit",
+        type=argument_types.nonnegative_count,
+        default=5,
+        help="most changes to list, %(default)s by default",
     )
     search.add_argument(
         "--element",

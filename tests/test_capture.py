@@ -1401,6 +1401,120 @@ def test_a_module_past_the_limit_of_one_kernel_records_the_next_launches_of_anot
     assert (manifest["saved"], manifest["beyond_limit"], manifest["without_patches"]) == (4, 2, 0)
 
 
+# Three threads each launch the kernels of a module in turn, always after launches of a kernel
+# past its limit that may still run, while a fourth thread loads modules. Every launch writes
+# to memory of its own, whose values show whether it ran whole.
+SWITCHES_WHILE_LAUNCHING = (
+    COUNT_PRELUDE
+    + r"""
+import numpy as np
+
+KERNELS = 12
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+library = find_toolchain().nvrtc
+names = [f"tile_{number}" for number in range(KERNELS)]
+source = "".join(SOURCE.replace("count_tile", name) for name in names)
+cubin = nvrtc.compile_cuda(source, "tiles.cu", options, library).cubin
+expected = np.array([sum((t + i) % 64 for i in range(500)) for t in range(64)], dtype=np.float32)
+wrong = []
+loading = True
+
+
+def launch_in_turn(stream, module, outs):
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    first, *others = [driver.function(module, name) for name in names]
+    slot = 0
+    for kernel in (first, first, *others):
+        for turn in (kernel, first, first, kernel, first):
+            launch(driver, turn, outs + 256 * slot, 500, stream)
+            slot += 1
+    driver._call_driver_function("cuStreamSynchronize", stream)
+
+
+def keep_loading():
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    while loading:
+        driver.load(cubin)
+
+
+launches = 5 * (KERNELS + 1)
+work = []
+for _ in range(3):
+    stream = ctypes.c_void_p()
+    driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 0)
+    work.append((stream, driver.load(cubin), driver.alloc(256 * launches)))
+loader = threading.Thread(target=keep_loading)
+threads = [threading.Thread(target=launch_in_turn, args=item) for item in work]
+for thread in (loader, *threads):
+    thread.start()
+for thread in threads:
+    thread.join()
+loading = False
+loader.join()
+for _, _, outs in work:
+    values = np.frombuffer(driver.download(outs, 256 * launches), dtype=np.float32)
+    wrong.append(int((values.reshape(launches, 64) != expected).any(axis=1).sum()))
+print("wrong", *wrong)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_modules_lose_and_regain_their_patches_while_other_threads_launch_and_load(tmp_path):
+    traces, out_dir, done = record_within(
+        tmp_path, SWITCHES_WHILE_LAUNCHING, 240, launches=2, capacity=4096
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["wrong", "0", "0", "0"]
+    assert record_counts(traces) == [count_records(500)] * (3 * 12 * 2)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["unfinished"], manifest["without_patches"]) == ([], 0)
+
+
+# The third launch of count_tile is past its limit, which takes the patches off its module
+# before a graph launches the other kernel of the module. A second module loses its patches and
+# goes before the graph.
+GRAPH_AFTER_THE_LIMIT = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+source = SOURCE + SOURCE.replace("count_tile", "other_tile")
+module = driver.load(nvrtc.compile_cuda(source, "two.cu", options, find_toolchain().nvrtc).cubin)
+first, second = driver.function(module, "count_tile"), driver.function(module, "other_tile")
+out = driver.alloc(4 * 64)
+stream, graph, instance = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 1)
+for iters in (1, 2, 3, 4):
+    launch(driver, first, out, iters, stream)
+    driver._call_driver_function("cuStreamSynchronize", stream)
+unloaded = driver.load(nvrtc.compile_cuda(SOURCE, "one.cu", options, find_toolchain().nvrtc).cubin)
+for _ in range(4):
+    launch(driver, driver.function(unloaded, "count_tile"), out, 1, stream)
+    driver._call_driver_function("cuStreamSynchronize", stream)
+driver._call_driver_function("cuModuleUnload", unloaded)
+driver._call_driver_function("cuStreamBeginCapture_v2", stream, 0)
+launch(driver, second, out, 10, stream)
+driver._call_driver_function("cuStreamEndCapture", stream, ctypes.byref(graph))
+driver._call_driver_function("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
+for _ in range(2):
+    driver._call_driver_function("cuGraphLaunch", instance, stream)
+driver._call_driver_function("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_a_graph_records_a_kernel_whose_module_had_lost_its_patches(tmp_path):
+    traces, out_dir = record_script(tmp_path, GRAPH_AFTER_THE_LIMIT, launches=2)
+    assert record_counts(traces) == [count_records(iters) for iters in (1, 2, 1, 1, 10, 10)]
+    manifest = recording_manifest(out_dir)
+    assert (manifest["unfinished"], manifest["modules_without_patches"]) == ([], 0)
+
+
 @needs_gpu
 def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
     traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")

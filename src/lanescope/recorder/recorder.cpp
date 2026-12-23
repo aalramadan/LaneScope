@@ -182,10 +182,10 @@ struct PendingLaunch {
     u32 grid[3] = {0, 0, 0};
     u32 block[3] = {0, 0, 0};
     u32 cluster[3] = {0, 0, 0};
-    CUmodule module = nullptr;
     // The JSON members of the architecture, the kernel, and the device.
     std::string facts;
     CUcontext context = nullptr;
+    CUmodule module = nullptr;
     CUdevice device = 0;
     // The context and stream whose synchronization waits for the launch.
     std::pair<CUcontext, Sanitizer_StreamHandle> queue{nullptr, nullptr};
@@ -229,6 +229,14 @@ long long NowNanoseconds() {
     return static_cast<long long>(now.tv_sec) * 1000000000LL + now.tv_nsec;
 }
 
+// Return the module of a function, or null where the driver does not know it.
+CUmodule FunctionModule(CUfunction function) {
+    using GetModule = CUresult (*)(CUmodule*, CUfunction);
+    static const auto get = reinterpret_cast<GetModule>(lanescope::DriverSymbol("cuFuncGetModule"));
+    CUmodule module = nullptr;
+    return get != nullptr && get(&module, function) == CUDA_SUCCESS ? module : nullptr;
+}
+
 void FinishRecording();
 
 // Set while a thread runs recorder code. A CUDA or Sanitizer call of the recorder may raise a
@@ -244,15 +252,14 @@ public:
     RecorderScope& operator=(const RecorderScope&) = delete;
 };
 
-// The buffer that one launch got, with the number of its launch file. A launch that the
-// settings leave out is `skipped`, and `admitting` names the module of a launch that sought a
-// buffer, which keeps its patches until the launch has one or none.
+// The buffer that one launch got, with the number of its launch file.
 struct Admission {
     void* header = nullptr;
     u64 index = 0;
-    bool skipped = false;
-    CUmodule admitting = nullptr;
 };
+
+// The module of the launch call that this thread is in, when the launch may record.
+thread_local CUmodule launching_module = nullptr;
 
 // A slot that the lock holder gave up, which the recorder frees once it has released the lock.
 using FreedSlots = std::vector<std::pair<CUcontext, Slot>>;
@@ -307,7 +314,7 @@ public:
             index = next_module_++;
             modules_[data.module] = index;
             // A later module may take the handle of an unloaded one.
-            patched_modules_.erase(data.module);
+            Forget(data.module);
         }
         // Every patched instruction slows its kernel, even where nothing records, so a
         // module without a kernel to record keeps its own code.
@@ -320,11 +327,16 @@ public:
         }
         bool patched = false;
         {
-            // The Sanitizer patches modules one at a time. Only module loads and context ends
-            // take this lock, and a callback that the patch calls raise on this thread is
-            // dropped, which leaves no path back to it.
-            std::lock_guard<std::mutex> lock(patch_mutex_);
-            resting_modules_.erase(data.module);
+            // The driver holds a lock here that a launch call which switches patches may wait
+            // for, so this never waits for that call. The module then gets its patches at its
+            // first launch.
+            std::unique_lock<std::mutex> patch(patch_mutex_, std::try_to_lock);
+            if (!patch.owns_lock()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                patched_modules_.insert(data.module);
+                resting_modules_[data.module] = data.context;
+                return;
+            }
             patched = PatchModule(data.context, data.module);
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -332,6 +344,76 @@ public:
             patched_modules_.insert(data.module);
         } else {
             ++modules_without_patches_;
+        }
+    }
+
+    void OnModuleUnloaded(CUmodule module) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Forget(module);
+    }
+
+    // A launch without a buffer still runs every patch of its module, which can slow it a
+    // hundredfold. A module therefore goes without its patches while only kernels whose
+    // launches are over run, and gets them back before another kernel of it launches. This
+    // happens before the launch call starts, since the driver may hold its locks in the
+    // launch callback, where the Sanitizer would wait for them forever.
+    void OnLaunchCall(CUcontext context, CUfunction function) {
+        if (!Active() || launching_module != nullptr) {
+            return;
+        }
+        const CUmodule module = FunctionModule(function);
+        if (module == nullptr) {
+            KeepPatches();
+            return;
+        }
+        bool ended = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            auto found = ended_functions_.find(function);
+            ended = found != ended_functions_.end() && found->second == module;
+            if (ended && (resting_modules_.count(module) != 0 || patched_modules_.count(module) == 0)) {
+                return;
+            }
+            if (ended) {
+                SaveFinished(lock, context);
+            } else {
+                ++launching_[module];
+                launching_module = module;
+                if (resting_modules_.count(module) == 0 && switching_modules_.count(module) == 0) {
+                    return;
+                }
+            }
+        }
+        if (ended) {
+            RestModule(context, module);
+        } else {
+            WakeModule(module);
+        }
+    }
+
+    void OnLaunchCallEnd() {
+        if (launching_module != nullptr) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --launching_[launching_module];
+            launching_module = nullptr;
+        }
+    }
+
+    // A graph launches its kernels without a call for each, so every module keeps its patches
+    // from the first graph on.
+    void KeepPatches() {
+        switching_.store(false, std::memory_order_release);
+        std::vector<CUmodule> resting;
+        {
+            // A switch that began before ends first.
+            std::lock_guard<std::mutex> patch(patch_mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [module, context] : resting_modules_) {
+                resting.push_back(module);
+            }
+        }
+        for (const CUmodule module : resting) {
+            WakeModule(module);
         }
     }
 
@@ -352,13 +434,6 @@ public:
         // pointer the patches of its kernel held before.
         const SanitizerResult result =
             sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, admission.header);
-        if (admission.admitting != nullptr) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            --admitting_[admission.admitting];
-        }
-        if (admission.skipped && !graph_node) {
-            RestModule(data.module);
-        }
         if (result == SANITIZER_SUCCESS || admission.header == nullptr) {
             return;
         }
@@ -472,13 +547,13 @@ public:
                 }
                 free_slots_.erase(found);
             }
+            context_patches_.erase(context);
+            for (auto module = resting_modules_.begin(); module != resting_modules_.end();) {
+                module = module->second == context ? resting_modules_.erase(module) : std::next(module);
+            }
             for (auto event = events_.begin(); event != events_.end();) {
                 event = event->second.queue.first == context ? events_.erase(event) : std::next(event);
             }
-        }
-        {
-            std::lock_guard<std::mutex> lock(patch_mutex_);
-            context_patches_.erase(context);
         }
         FreeSlots(freed);
     }
@@ -591,14 +666,18 @@ private:
 
     // The caller holds patch_mutex_.
     bool PatchesLoaded(CUcontext context) {
-        auto found = context_patches_.find(context);
-        if (found != context_patches_.end()) {
-            return found->second;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = context_patches_.find(context);
+            if (found != context_patches_.end()) {
+                return found->second;
+            }
         }
         const SanitizerResult result = sanitizerAddPatchesFromFile(settings_.patches.c_str(), context);
         if (result != SANITIZER_SUCCESS && patch_error_.empty()) {
             patch_error_ = "loading the patches " + settings_.patches + " failed: " + ResultText(result);
         }
+        std::lock_guard<std::mutex> lock(mutex_);
         return context_patches_[context] = result == SANITIZER_SUCCESS;
     }
 
@@ -626,34 +705,55 @@ private:
         return PatchSucceeded(sanitizerPatchModule(module));
     }
 
-    // A launch without a buffer still runs every patch of its module, which can slow it a
-    // hundredfold, so the module goes without its patches while no launch of it records.
-    void RestModule(CUmodule module) {
-        std::lock_guard<std::mutex> patch(patch_mutex_);
-        if (resting_modules_.count(module) != 0) {
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const bool recording = admitting_[module] > 0 ||
-                                   std::any_of(launches_.begin(), launches_.end(),
-                                               [module](const auto& entry) { return entry.second.module == module; });
-            if (recording || patched_modules_.count(module) == 0) {
-                return;
-            }
-        }
-        if (sanitizerUnpatchModule(module) == SANITIZER_SUCCESS) {
-            resting_modules_.insert(module);
+    // Drops what the recorder knows of a module handle. The caller holds mutex_.
+    void Forget(CUmodule module) {
+        patched_modules_.erase(module);
+        resting_modules_.erase(module);
+        for (auto entry = ended_functions_.begin(); entry != ended_functions_.end();) {
+            entry = entry->second == module ? ended_functions_.erase(entry) : std::next(entry);
         }
     }
 
-    // Patches a module again for a launch that records, and returns whether it has its patches.
-    bool WakeModule(CUcontext context, CUmodule module) {
+    // Takes the patches off a module that no launch needs. Called without the locks.
+    void RestModule(CUcontext context, CUmodule module) {
         std::lock_guard<std::mutex> patch(patch_mutex_);
-        if (resting_modules_.erase(module) == 0) {
-            return true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool recording = launching_[module] > 0 ||
+                                   std::any_of(launches_.begin(), launches_.end(),
+                                               [module](const auto& entry) { return entry.second.module == module; });
+            if (recording || resting_modules_.count(module) != 0 || !switching_.load(std::memory_order_acquire)) {
+                return;
+            }
+            switching_modules_.insert(module);
         }
-        return PatchModule(context, module);
+        const bool unpatched = sanitizerUnpatchModule(module) == SANITIZER_SUCCESS;
+        std::lock_guard<std::mutex> lock(mutex_);
+        switching_modules_.erase(module);
+        if (unpatched) {
+            resting_modules_[module] = context;
+        }
+    }
+
+    // Gives a module its patches back. Called without the locks.
+    void WakeModule(CUmodule module) {
+        std::lock_guard<std::mutex> patch(patch_mutex_);
+        CUcontext context = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = resting_modules_.find(module);
+            if (found == resting_modules_.end()) {
+                return;
+            }
+            context = found->second;
+        }
+        const bool patched = PatchModule(context, module);
+        std::lock_guard<std::mutex> lock(mutex_);
+        resting_modules_.erase(module);
+        if (!patched) {
+            patched_modules_.erase(module);
+            ++modules_without_patches_;
+        }
     }
 
     bool PatchSucceeded(SanitizerResult result) {
@@ -726,7 +826,6 @@ private:
         const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
         Slot slot;
         std::string device_facts;
-        Admission refused;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (ended_) {
@@ -738,7 +837,8 @@ private:
             }
             if (!FilterMatches(kernel)) {
                 ++counts_.filtered;
-                return {nullptr, 0, true};
+                ended_functions_[data.function] = data.module;
+                return {};
             }
             if (patched_modules_.count(data.module) == 0) {
                 ++counts_.without_patches;
@@ -747,20 +847,23 @@ private:
             }
             if (settings_.cta_first >= ctas) {
                 ++counts_.outside_ctas;
-                return {nullptr, 0, true};
+                return {};
             }
-            if (settings_.launch_limit > 0 &&
-                ++kernel_launches_[{data.module, kernel}] > settings_.launch_limit) {
-                ++counts_.beyond_limit;
-                return {nullptr, 0, true};
+            if (settings_.launch_limit > 0) {
+                const u64 launches = ++kernel_launches_[{data.module, kernel}];
+                if (launches >= settings_.launch_limit) {
+                    ended_functions_[data.function] = data.module;
+                }
+                if (launches > settings_.launch_limit) {
+                    ++counts_.beyond_limit;
+                    return {};
+                }
             }
-            ++admitting_[data.module];
-            refused.admitting = data.module;
             pinned_limit_ = limit;
             SaveFinished(lock, data.context);
             if (!WaitForRoom(lock, data.device, bytes, limit)) {
                 ++counts_.memory_limit;
-                return refused;
+                return {};
             }
             auto& kept = free_slots_[data.context];
             if (!kept.empty()) {
@@ -770,24 +873,13 @@ private:
             } else if (!allocation_error_.empty()) {
                 // One failed allocation stops the others, since each would fail and warn as well.
                 ++counts_.allocation_failed;
-                return refused;
+                return {};
             }
             pending_bytes_[data.device] += bytes;
             auto facts = device_facts_.find(data.device);
             if (facts != device_facts_.end()) {
                 device_facts = facts->second;
             }
-        }
-        if (!WakeModule(data.context, data.module)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending_bytes_[data.device] -= bytes;
-            if (slot.host != nullptr) {
-                KeepSlot(data.context, slot);
-            }
-            patched_modules_.erase(data.module);
-            ++counts_.without_patches;
-            unpatched_device_ = data.device;
-            return refused;
         }
         std::string error;
         if (slot.host == nullptr && !PinSlot(data.context, bytes, &slot, &error)) {
@@ -797,7 +889,7 @@ private:
             if (allocation_error_.empty()) {
                 allocation_error_ = error;
             }
-            return refused;
+            return {};
         }
         // The copy runs before the launch on its stream, and the pinned source never changes.
         if (!SanitizerSucceeded(sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
@@ -806,7 +898,7 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             pending_bytes_[data.device] -= bytes;
             KeepSlot(data.context, slot);
-            return refused;
+            return {};
         }
         PendingLaunch launch;
         launch.kernel = kernel;
@@ -846,14 +938,14 @@ private:
         if (ended_) {
             pending_bytes_[data.device] -= bytes;
             KeepSlot(data.context, slot);
-            return refused;
+            return {};
         }
         auto module = modules_.find(data.module);
         launch.module_index = module != modules_.end() ? module->second : -1;
         launch.index = next_launch_++;
         const u64 index = launch.index;
         launches_.emplace(index, std::move(launch));
-        return {slot.device_header, index, false, data.module};
+        return {slot.device_header, index};
     }
 
     // Returns the pinned memory that unfinished and kept buffers may hold on a device. The
@@ -1258,20 +1350,25 @@ private:
     long long started_ = 0;
     std::string folder_;
     std::mutex attach_mutex_;
-    // Guards the patches of each context and their errors.
+    // Off once the program makes a graph, which keeps every module patched.
+    std::atomic<bool> switching_{true};
+    // Serializes the patch calls, and guards their errors. A thread takes mutex_ after it.
     std::mutex patch_mutex_;
-    std::map<CUcontext, bool> context_patches_;
     std::set<std::string> access_patch_warned_;
     std::string patch_error_;
-    // Patched modules whose patches the recorder took off while none of their launches recorded.
-    std::set<CUmodule> resting_modules_;
     // Guards everything below.
     std::mutex mutex_;
     bool ended_ = false;
     std::map<CUmodule, int> modules_;
     std::set<CUmodule> patched_modules_;
-    // The launches of each module that seek a buffer now.
-    std::map<CUmodule, int> admitting_;
+    std::map<CUcontext, bool> context_patches_;
+    // The patched modules that go without their patches now, and those that lose them now.
+    std::map<CUmodule, CUcontext> resting_modules_;
+    std::set<CUmodule> switching_modules_;
+    // The calls in progress that launch a kernel of each module that may record.
+    std::map<CUmodule, int> launching_;
+    // The kernels that no later launch records, with their modules.
+    std::map<CUfunction, CUmodule> ended_functions_;
     CUdevice unpatched_device_ = -1;
     int modules_without_patches_ = 0;
     // The unsaved launches by their numbers, in the order of their launches.
@@ -1325,6 +1422,55 @@ void StartChild() {
     }
 }
 
+// The launch calls whose parameters begin with the function.
+constexpr Sanitizer_CallbackId kLaunchCalls[] = {
+    SANITIZER_CBID_DRIVER_API_cuLaunch,
+    SANITIZER_CBID_DRIVER_API_cuLaunchGrid,
+    SANITIZER_CBID_DRIVER_API_cuLaunchGridAsync,
+    SANITIZER_CBID_DRIVER_API_cuLaunchKernel,
+    SANITIZER_CBID_DRIVER_API_cuLaunchKernel_ptsz,
+    SANITIZER_CBID_DRIVER_API_cuLaunchCooperativeKernel,
+    SANITIZER_CBID_DRIVER_API_cuLaunchCooperativeKernel_ptsz,
+};
+// The parameters of these calls begin with a configuration, before the function. The header of
+// the Sanitizer that declares them does not compile outside the driver.
+struct LaunchWithConfig {
+    const void* config;
+    CUfunction function;
+};
+constexpr Sanitizer_CallbackId kLaunchCallsWithConfig[] = {
+    SANITIZER_CBID_DRIVER_API_cuLaunchKernelEx,
+    SANITIZER_CBID_DRIVER_API_cuLaunchKernelEx_ptsz,
+};
+// The calls that launch kernels, now or later, without naming the function of each.
+constexpr Sanitizer_CallbackId kGraphCalls[] = {
+    SANITIZER_CBID_DRIVER_API_cuGraphInstantiate,
+    SANITIZER_CBID_DRIVER_API_cuGraphInstantiate_v2,
+    SANITIZER_CBID_DRIVER_API_cuGraphInstantiateWithFlags,
+    SANITIZER_CBID_DRIVER_API_cuGraphInstantiateWithParams,
+    SANITIZER_CBID_DRIVER_API_cuGraphInstantiateWithParams_ptsz,
+    SANITIZER_CBID_DRIVER_API_cuLaunchCooperativeKernelMultiDevice,
+};
+
+template <size_t Count>
+bool Among(Sanitizer_CallbackId cbid, const Sanitizer_CallbackId (&calls)[Count]) {
+    return std::find(std::begin(calls), std::end(calls), cbid) != std::end(calls);
+}
+
+void OnDriverCall(Recorder& recorder, Sanitizer_CallbackId cbid, const Sanitizer_CallbackData& data) {
+    if (Among(cbid, kGraphCalls)) {
+        if (data.callbackSite == SANITIZER_API_ENTER) {
+            recorder.KeepPatches();
+        }
+    } else if (data.callbackSite == SANITIZER_API_EXIT) {
+        recorder.OnLaunchCallEnd();
+    } else if (Among(cbid, kLaunchCallsWithConfig)) {
+        recorder.OnLaunchCall(data.context, static_cast<const LaunchWithConfig*>(data.functionParams)->function);
+    } else {
+        recorder.OnLaunchCall(data.context, *static_cast<const CUfunction*>(data.functionParams));
+    }
+}
+
 void OnSanitizerEvent(void* userdata, Sanitizer_CallbackDomain domain, Sanitizer_CallbackId cbid,
                       const void* cbdata) {
     auto* recorder = static_cast<Recorder*>(userdata);
@@ -1332,8 +1478,12 @@ void OnSanitizerEvent(void* userdata, Sanitizer_CallbackDomain domain, Sanitizer
         return;
     }
     RecorderScope scope;
-    if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_MODULE_LOADED) {
+    if (domain == SANITIZER_CB_DOMAIN_DRIVER_API) {
+        OnDriverCall(*recorder, cbid, *static_cast<const Sanitizer_CallbackData*>(cbdata));
+    } else if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_MODULE_LOADED) {
         recorder->OnModuleLoaded(*static_cast<const Sanitizer_ResourceModuleData*>(cbdata));
+    } else if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_MODULE_UNLOAD_STARTING) {
+        recorder->OnModuleUnloaded(static_cast<const Sanitizer_ResourceModuleData*>(cbdata)->module);
     } else if (domain == SANITIZER_CB_DOMAIN_RESOURCE && cbid == SANITIZER_CBID_RESOURCE_STREAM_DESTROY_STARTING) {
         const auto& data = *static_cast<const Sanitizer_ResourceStreamData*>(cbdata);
         recorder->OnStreamDestroyed(data.context, data.hStream);
@@ -1400,6 +1550,15 @@ int StartRecording() {
     for (const auto& [domain, name] : kDomains) {
         SanitizerSucceeded(sanitizerEnableDomain(1, handle, domain), std::string("enabling ") + name + " callbacks");
     }
+    const auto enable = [&](const auto& calls) {
+        for (const Sanitizer_CallbackId cbid : calls) {
+            SanitizerSucceeded(sanitizerEnableCallback(1, handle, SANITIZER_CB_DOMAIN_DRIVER_API, cbid),
+                               "enabling driver callbacks");
+        }
+    };
+    enable(kLaunchCalls);
+    enable(kLaunchCallsWithConfig);
+    enable(kGraphCalls);
     return 0;
 }
 

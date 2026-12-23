@@ -148,7 +148,7 @@ def _trace_and_pc(args: argparse.Namespace) -> tuple[pathlib.Path, Trace, int | 
         return args.trace, trace, args.pc, None
     if args.pc is not None or args.buffer is not None:
         raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
-    picked = _worst_fixable_line(args.trace)
+    picked = worst_fixable_line(args.trace)
     path = pathlib.Path(picked["trace"])
     return path, Trace.load(path), int(picked["pc"], 16), picked
 
@@ -228,7 +228,7 @@ def _timing_note(data: dict, path: pathlib.Path, trace: Trace) -> str | None:
     )
 
 
-def _worst_fixable_line(root: pathlib.Path) -> dict:
+def worst_fixable_line(root: pathlib.Path) -> dict:
     """Return the trace and PC of the worst line of a recording that a layout change fixes.
 
     A layout removes the bank conflicts of a shared line whose conflicts do not follow the

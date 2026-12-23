@@ -14,7 +14,7 @@ from typing import Annotated
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
 from lanescope.commands import trace_views
-from lanescope.commands.layout_changes import _worst_fixable_line
+from lanescope.commands.layout_changes import worst_fixable_line
 from lanescope.cuda import install_extras
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
 from lanescope.model.counters import count_instructions, worst_first
@@ -240,7 +240,7 @@ def suggest(
                 "a recording folder takes no pc or buffer; give one of its traces, such as the "
                 "trace that summary names for the line"
             )
-        picked = _worst_fixable_line(path)
+        picked = worst_fixable_line(path)
         path, pc = pathlib.Path(picked["trace"]), picked["pc"]
     trace, resources = _load(path)
     return _with_picked(

@@ -1,11 +1,14 @@
-import functools
+import inspect
 import json
 import os
 import pathlib
 import signal
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
+from typing import Annotated
 
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
@@ -19,10 +22,12 @@ from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, tra
 from lanescope.trace import Trace
 
 try:
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.mcpserver.resolve import ListRoots, Resolve
+    from mcp.types import ListRootsResult
 except ImportError:  # The MCP SDK is an optional dependency.
-    MCPServer = ToolError = None
+    Context = MCPServer = ToolError = ListRoots = Resolve = ListRootsResult = None
 
 # A program that runs longer than this under record or time is stopped, unless the call
 # gives another limit.
@@ -34,6 +39,9 @@ LISTED_TRACES = 50
 LANESCOPE = [sys.executable, "-m", "lanescope"]
 # A failed run quotes this many of the last lines of the error output of its program.
 QUOTED_LINES = 5
+# The arguments that name files or folders, which a relative path names inside a root of
+# the client, or inside the folder of the server for a client without roots.
+PATH_ARGUMENTS = ("trace_path", "recording_path", "before_path", "after_path", "working_folder")
 
 
 def explain(trace_path: str) -> dict:
@@ -73,7 +81,7 @@ def lanes(trace_path: str, pc: str = "") -> str:
     path, picked = _picked(trace_path)
     trace = Trace.load(path)
     if pc:
-        address = int(pc, 0)
+        address = _address(pc)
     elif picked is not None and picked["pc"] is not None:
         address = int(picked["pc"], 16)
     else:
@@ -213,7 +221,7 @@ def suggest(
         trace_reports.suggest(
             trace,
             buffer,
-            int(pc, 0) if pc else None,
+            _address(pc) if pc else None,
             limit,
             element_bytes or None,
             same_launch,
@@ -397,6 +405,56 @@ def _with_picked(picked: dict | None, data: dict) -> dict:
     return data if picked is None else {"picked": picked} | data
 
 
+def _address(pc: str) -> int:
+    try:
+        return int(pc, 0)
+    except ValueError:
+        raise ValueError(f"pc takes an address such as 0x120, not {pc!r}") from None
+
+
+def _client_roots(ctx: Context) -> ListRoots | None:
+    """Ask the client for its roots, where it declared that it has them."""
+    capabilities = ctx.client_capabilities
+    if capabilities is None or capabilities.roots is None:
+        return None
+    assert ListRoots is not None
+    return ListRoots()
+
+
+def _root_folders(roots: ListRootsResult | None) -> list[pathlib.Path]:
+    """Return the local folders of the roots of a client."""
+    if roots is None:
+        return []
+    locations = [urllib.parse.urlparse(str(root.uri)) for root in roots.roots]
+    return [
+        pathlib.Path(urllib.request.url2pathname(location.path))
+        for location in locations
+        if location.scheme == "file"
+    ]
+
+
+def _resolved(given: str, roots: list[pathlib.Path]) -> str:
+    """Return the absolute path of a file or folder that a tool takes, which must exist.
+
+    A relative path names the first root of the client that holds it, or the folder of the
+    server for a client without roots.
+    """
+    path = pathlib.Path(given).expanduser()
+    if path.is_absolute():
+        if not path.exists():
+            raise ValueError(f"no such file or folder: {given}")
+        return str(path)
+    bases = roots or [pathlib.Path.cwd()]
+    for base in bases:
+        if (base / path).exists():
+            return str(base / path)
+    if roots:
+        where = f"in any root of the client: {', '.join(map(str, roots))}"
+    else:
+        where = f"in {bases[0]}, the folder of this server, since the client names no roots"
+    raise ValueError(f"no such file or folder: {given} {where}. Give an absolute path.")
+
+
 def build_mcp_server(allow_run: bool = False):
     """Return an MCP server with the LaneScope tools, and with record and time on request."""
     if MCPServer is None:
@@ -468,16 +526,39 @@ def _json_file(path: pathlib.Path) -> dict | None:
 
 
 def _reported(tool: Callable) -> Callable:
-    # The SDK hides the text of unexpected exceptions, while an agent needs the reason
-    # to correct its call. A ToolError reaches the agent with its message.
-    @functools.wraps(tool)
-    def call(*args, **kwargs):
-        try:
-            return tool(*args, **kwargs)
-        except (ValueError, OSError) as error:
-            assert ToolError is not None
-            raise ToolError(str(error)) from error
+    """Return a tool that takes its paths in the roots of the client and reports its errors.
 
+    The SDK hides the text of unexpected exceptions, while an agent needs the reason to
+    correct its call. A ToolError reaches the agent with its message.
+    """
+    assert ToolError is not None and Resolve is not None and ListRootsResult is not None
+    reported = ToolError
+
+    def call(roots: ListRootsResult | None, **arguments):
+        try:
+            folders = _root_folders(roots)
+            for name in PATH_ARGUMENTS:
+                if name in arguments:
+                    arguments[name] = _resolved(arguments[name], folders)
+            if "folders" in arguments:
+                arguments["folders"] = [
+                    _resolved(folder, folders) for folder in arguments["folders"]
+                ]
+            return tool(**arguments)
+        except (ValueError, OSError) as error:
+            raise reported(str(error)) from error
+
+    # The SDK fills a parameter marked with Resolve from the client and keeps it out of the
+    # arguments that the agent sees.
+    signature = inspect.signature(tool)
+    roots = inspect.Parameter(
+        "roots",
+        inspect.Parameter.KEYWORD_ONLY,
+        annotation=Annotated[ListRootsResult | None, Resolve(_client_roots)],
+    )
+    call.__signature__ = signature.replace(parameters=[*signature.parameters.values(), roots])
+    call.__annotations__ = tool.__annotations__ | {"roots": roots.annotation}
+    call.__name__, call.__qualname__, call.__doc__ = tool.__name__, tool.__name__, tool.__doc__
     return call
 
 

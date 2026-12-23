@@ -17,20 +17,26 @@ from lanescope.cuda.driver import Driver, DriverError
 
 try:
     from mcp.client.client import Client
-    from mcp.types import TextContent
+    from mcp.types import ListRootsResult, Root, TextContent
 except ImportError:  # The MCP SDK is an optional dependency.
-    Client = TextContent = None
+    Client = ListRootsResult = Root = TextContent = None
 
 SOURCE = pathlib.Path(__file__).parent.parent / "src"
 pytestmark = pytest.mark.skipif(mcp_server.MCPServer is None, reason="the MCP SDK is needed")
 
 
-def call(name, arguments, allow_run=False):
-    assert Client is not None
-    client_type = Client
+def call(name, arguments, allow_run=False, roots=None):
+    """Call a tool through a client that names the given folders as its roots, if any."""
+    assert Client is not None and ListRootsResult is not None and Root is not None
+    client_type, result_type, root_type = Client, ListRootsResult, Root
+
+    async def list_roots(context):
+        return result_type(roots=[root_type(uri=folder.as_uri()) for folder in roots])
 
     async def run():
-        async with client_type(mcp_server.build_mcp_server(allow_run)) as client:
+        server = mcp_server.build_mcp_server(allow_run)
+        callback = list_roots if roots is not None else None
+        async with client_type(server, list_roots_callback=callback) as client:
             tools = await client.list_tools()
             result = await client.call_tool(name, arguments)
             return [tool.name for tool in tools.tools], result
@@ -660,3 +666,83 @@ def test_lanes_tool_takes_a_recording_folder_and_shows_its_worst_line(tmp_path):
     assert not result.is_error, content.text
     first, *_ = content.text.splitlines()
     assert str(folder / "trace-1.npz") in first and hex(demos.PC_LOAD_TILE) in first
+
+
+def test_a_relative_path_names_a_file_inside_a_root_of_the_client(tmp_path):
+    (tmp_path / "other").mkdir()
+    (tmp_path / "run1").mkdir()
+    recording_folder(tmp_path / "run1")
+    roots = [tmp_path / "other", tmp_path]
+    for arguments in ({"trace_path": "run1/trace-1.npz"}, {"trace_path": "run1"}):
+        _, result = call("explain", arguments, roots=roots)
+        assert answer(result)["instructions"][0]["excessive"] == 3968
+    _, result = call("summary", {"recording_path": "run1"}, roots=roots)
+    assert answer(result)["traces"] == 2
+
+
+def test_a_missing_relative_path_names_the_roots_of_the_client(tmp_path):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    _, result = call("explain", {"trace_path": "run1/trace-0.npz"}, roots=roots)
+    text = error_text(result)
+    assert "run1/trace-0.npz" in text and str(roots[0]) in text and str(roots[1]) in text
+    assert "absolute path" in text
+
+
+def test_a_relative_path_without_client_roots_names_the_folder_of_the_server(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    _, result = call("explain", {"trace_path": "t.npz"})
+    assert answer(result)["instructions"][0]["excessive"] == 3968
+    _, result = call("compare", {"before_path": "t.npz", "after_path": "missing"})
+    text = error_text(result)
+    assert "missing" in text and str(tmp_path) in text and "absolute path" in text
+
+
+def test_lanes_tool_names_a_pc_that_is_no_number(tmp_path):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    _, result = call("lanes", {"trace_path": str(tmp_path / "t.npz"), "pc": "zz"})
+    assert error_text(result) == "pc takes an address such as 0x120, not 'zz'"
+
+
+def test_lanescope_mcp_asks_a_client_of_the_handshake_protocol_for_its_roots(tmp_path):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    client = {"name": "test", "version": "1"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}, "clientInfo": client}
+    explain = {"name": "explain", "arguments": {"trace_path": "t.npz"}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": explain},
+    ]
+    process = subprocess.Popen(
+        [sys.executable, "-m", "lanescope", "mcp"],
+        cwd=SOURCE,
+        env=dict(os.environ, PYTHONPATH=str(SOURCE)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    watchdog = threading.Timer(120, process.kill)
+    watchdog.start()
+    replies = {}
+    try:
+        for message in messages:
+            process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+        while 2 not in replies and (line := process.stdout.readline()):
+            message = json.loads(line)
+            if message.get("method") == "roots/list":
+                roots = {"roots": [{"uri": tmp_path.as_uri()}]}
+                reply = {"jsonrpc": "2.0", "id": message["id"], "result": roots}
+                process.stdin.write(json.dumps(reply) + "\n")
+                process.stdin.flush()
+            elif "id" in message:
+                replies[message["id"]] = message["result"]
+    finally:
+        process.stdin.close()
+        process.wait()
+        watchdog.cancel()
+    assert not replies[2]["isError"], replies[2]
+    assert json.loads(replies[2]["content"][0]["text"])["instructions"][0]["excessive"] == 3968

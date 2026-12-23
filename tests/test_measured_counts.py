@@ -183,7 +183,10 @@ def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
 # and of probes of 16-byte cp.async through L1 and past it whose lanes fill zeros, with
 # None as the source of each such lane as the recorder sees it. The loads of the
 # compare-and-swap loops that build the other 64-bit atomics stay out, since the number of
-# their turns changes from run to run.
+# their turns changes from run to run. Nsight Compute 2026.4.1.3 counted the groups
+# line-offsets and line-offsets-ignore-src, 16-byte copies past L1 whose lanes read parts of
+# several global lines from every 16-byte offset of a line, triton-prologue, two copies of
+# the prologue of examples/triton_matmul.py, and the bench cases of half-line-copies.
 RTX_5070 = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
 )
@@ -232,9 +235,21 @@ RTX_5070_REPEATED_SOURCE_MISSES = {
     "probe-3/c-contig-column-tail-clamped-data",
     "probe-3/c-tile-column-tail-clamped-data",
 }
+# A copy whose SASS takes its zero-fill predicate in P0 counts in Nsight Compute as if every
+# lane filled zeros, though its data arrives. The same copy with the predicate in P1 counts as
+# the model gives, and a trace keeps no predicate operand.
+RTX_5070_PREDICATE_P0_MISSES = {"triton-prologue/triton-prologue-predicate-p0"}
 RTX_5070_KNOWN_MISSES = (
-    RTX_5070_PARTIAL_LINE_MISSES | RTX_5070_HIDDEN_ADDRESS_MISSES | RTX_5070_REPEATED_SOURCE_MISSES
+    RTX_5070_PARTIAL_LINE_MISSES
+    | RTX_5070_HIDDEN_ADDRESS_MISSES
+    | RTX_5070_REPEATED_SOURCE_MISSES
+    | RTX_5070_PREDICATE_P0_MISSES
 )
+
+
+def test_rtx_5070_measurements_cover_every_half_line_copy_case():
+    measured = {name for group, name, *_ in RTX_5070["cases"] if group == "half-line-copies"}
+    assert measured == {case.name for case in calibration.half_line_copy_cases()}
 
 
 def rtx_5070_cases():

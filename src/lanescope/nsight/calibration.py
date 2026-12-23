@@ -25,6 +25,10 @@ MATMUL_THREADS = 128
 MATMUL_SIZE = 128
 CP_ASYNC_WIDTHS = (4, 8, 16)
 ZERO_COPY_KERNEL = "cp_async_16_zeros"
+# Each group of four lanes of this copy reads 64 bytes of a line of its own, as the copies of
+# a tile 32 halves wide do, from a byte offset in the line that each case chooses.
+HALF_LINE_COPY_KERNEL = "cp_async_16_half_lines"
+HALF_LINE_OFFSETS = (0, 32, 64, 96)
 ATOMIC_KERNELS = ("shared_atomic_add", "shared_atomic_cas", "global_atomic_add")
 # The global buffer starts at zero, the store cases write lane numbers below 64, and the
 # atomic cases add lane numbers to it a few hundred times at most. No loaded word, nor the
@@ -47,6 +51,8 @@ class Case:
     instruction: str = ""
     # The lanes of a cp.async that fill zeros in place of reading global memory.
     zeros: int = 0
+    # The byte offset in its 128-byte line at which each lane group of a half-line copy reads.
+    line_offset: int = 0
 
     @property
     def kernel(self) -> str:
@@ -264,6 +270,28 @@ def atomic_cases() -> list[Case]:
     ]
 
 
+def half_line_copy_cases() -> list[Case]:
+    """Return the 16-byte cp.async cases whose groups of four lanes read half lines."""
+    rows = {
+        "contiguous": _lanes(lambda lane: 16 * lane),
+        # The rows of the copies of examples/triton_matmul.py.
+        "swizzled": _lanes(lambda lane: 16 * (lane // 8 * 8 + (lane % 8 ^ lane // 8))),
+    }
+    return [
+        Case(
+            f"cp-async-16-half-lines-{layout}-offset-{offset}",
+            Space.SHARED,
+            Kind.STORE,
+            16,
+            offsets,
+            instruction=HALF_LINE_COPY_KERNEL,
+            line_offset=offset,
+        )
+        for layout, offsets in rows.items()
+        for offset in HALF_LINE_OFFSETS
+    ]
+
+
 def _instruction_kernels() -> list[tuple[str, Kind, int]]:
     # ldmatrix gives each lane the address of one 16-byte row, and cp.async writes shared memory.
     found = [(kernel, Kind.LOAD, 16) for kernel in LDMATRIX_KERNELS]
@@ -291,6 +319,7 @@ def launch_groups(random_count: int = 0, seed: int = 0) -> list[tuple[str, list[
         ("calibration launches", fixed_calibration_cases()),
         ("ldmatrix and cp.async launches", instruction_cases()),
         ("atomic launches", atomic_cases()),
+        ("cp.async launches that read half lines", half_line_copy_cases()),
     ]
     if random_count:
         groups += [
@@ -406,7 +435,9 @@ def kernel_source() -> str:
     kernels = [_access_kernel(space, kind, width) for space, kind, width in shapes]
     kernels += [_ldmatrix_kernel(name) for name in LDMATRIX_KERNELS]
     kernels += [_cp_async_kernel(width) for width in CP_ASYNC_WIDTHS]
-    return "\n".join([_PRELUDE, *kernels, _ZERO_COPY, _ATOMICS, _TRANSPOSES, _MATMULS])
+    return "\n".join(
+        [_PRELUDE, *kernels, _ZERO_COPY, _HALF_LINE_COPY, _ATOMICS, _TRANSPOSES, _MATMULS]
+    )
 
 
 def compile_kernels(
@@ -570,8 +601,11 @@ def run_calibration(cubin_path: pathlib.Path, random_count: int = 0, seed: int =
     for case in launch_order_cases(random_count, seed):
         # The offsets travel by value in the parameter space, which keeps the kernel free of
         # memory instructions other than the one of the case.
-        # The kernel of copies that fill zeros takes its zero lanes where others take the sink.
-        third = case.zeros if case.kernel == ZERO_COPY_KERNEL else SINK
+        # The kernel of copies that fill zeros takes its zero lanes where others take the sink,
+        # and the kernel of half-line copies its offset in the line.
+        third = {ZERO_COPY_KERNEL: case.zeros, HALF_LINE_COPY_KERNEL: case.line_offset}.get(
+            case.kernel, SINK
+        )
         arguments = [
             (ctypes.c_int32 * WARP_SIZE)(*case.offsets),
             ctypes.c_uint32(case.mask),
@@ -709,6 +743,21 @@ extern "C" __global__ void {ZERO_COPY_KERNEL}(
     asm volatile("{{ .reg .pred p; setp.ne.b32 p, %2, 0;"
                  " cp.async.cg.shared.global [%0], [%1], 16, p; }}"
                  :: "r"(address), "l"(buffer + 16 * threadIdx.x), "r"(ignore) : "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
+}}
+"""
+
+_HALF_LINE_COPY = f"""
+extern "C" __global__ void {HALF_LINE_COPY_KERNEL}(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned line_offset,
+    unsigned char* buffer) {{
+    __shared__ __align__(128) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    const unsigned address =
+        static_cast<unsigned>(__cvta_generic_to_shared(smem + offsets.value[lane]));
+    const unsigned char* source = buffer + 512 * (lane / 4) + line_offset + 16 * (lane % 4);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(address), "l"(source) : "memory");
     asm volatile("cp.async.wait_all;" ::: "memory");
 }}
 """

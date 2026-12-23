@@ -187,11 +187,15 @@ def test_summary_gives_the_matched_counts_of_each_group_of_launches():
     starts = [sum(len(cases) for _, cases in groups[:index]) for index in range(len(groups) + 1)]
     rows = [summary_row(start, 1.0) for start in starts] + [summary_row(starts[1], 2.0)]
     lines = validate._summary_lines(rows, groups)
-    assert lines[0] == "LaneScope matches Nsight Compute in 7 of 8 instruction counts."
-    assert lines[1:7] == [
+    assert lines[0] == (
+        f"LaneScope matches Nsight Compute in {len(groups) + 1} of {len(groups) + 2} "
+        "instruction counts."
+    )
+    assert lines[1 : len(groups) + 1] == [
         f"The {len(groups[0][1])} calibration launches give 1 of 1.",
         f"The {len(groups[1][1])} ldmatrix and cp.async launches give 1 of 2.",
         f"The {len(groups[2][1])} atomic launches give 1 of 1.",
+        *(f"The {len(cases)} {name} give 1 of 1." for name, cases in groups[3:-3]),
         "The 2 random lane patterns of seed 3 give 1 of 1.",
         "The 2 random ldmatrix and cp.async patterns of seed 3 give 1 of 1.",
         "The 2 random atomic patterns of seed 3 give 1 of 1.",

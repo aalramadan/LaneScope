@@ -7,13 +7,30 @@ from lanescope.tpu.variant_runs import CompiledTarget, CompiledVariant, TimedVar
 
 TARGET = Target(pathlib.Path("kernel.py"))
 OVERFLOW = "JaxRuntimeError: Ran out of memory in memory space vmem. Scoped allocation ..."
+SCOPED_OVERFLOW = (
+    "JaxRuntimeError: RESOURCE_EXHAUSTED: E1001: CompileTimeScopedVmemOom: Ran out of memory in"
+    " memory space vmem while allocating on stack for %kernel.1 = bf16[2048,2048]. Scoped"
+    " allocation with size {size:.2f}M and limit {limit:.2f}M exceeded scoped vmem limit by 4.00M."
+)
+PHYSICAL_OVERFLOW = (
+    "JaxRuntimeError: RESOURCE_EXHAUSTED: Allocation (size=209715200) would exceed memory"
+    " (size=134217728) :: #allocation3 [shape = 'f32[409600,128]{1,0:T(8,128)}', space=vmem,"
+    " size = 0xc800000, scoped, tag = 'scratch operand'] :: kernel.1"
+)
 
 
-def _variant(bm, cycles=None, spills=0, error=""):
+def _variant(bm, cycles=None, spills=0, error="", limit=16 * chips.MIB, vmem=()):
     kernels = []
     if cycles is not None:
         kernels = [KernelDump("kernel.1", cycles, bundles=10, spill_stores=spills)]
-    return CompiledVariant({"bm": bm}, 1.0, error, 16 * chips.MIB, kernels)
+    for index, size in enumerate(vmem):
+        buffers = [VmemBuffer("scratch", "f32[8,128]", round(size * chips.MIB))]
+        kernels.append(KernelDump(f"kernel.{index + 2}", 0, vmem=buffers))
+    return CompiledVariant({"bm": bm}, 1.0, error, limit, kernels)
+
+
+def _scoped(size, limit):
+    return SCOPED_OVERFLOW.format(size=size, limit=limit)
 
 
 def _rows(text):
@@ -70,7 +87,8 @@ def test_check_names_the_vmem_overflow_of_the_current_setting():
 
     assert text.splitlines() == [
         "kernel.py:kernel for TPU v5e",
-        "does not fit in the VMEM limit of 16.00 MiB",
+        "does not fit in the VMEM limit of 16.00 MiB, and a vmem_limit_bytes up to the 128.00 MiB"
+        " of a TPU v5e may fit it",
     ]
 
 
@@ -115,3 +133,85 @@ def test_time_ranks_by_the_median_against_the_first_setting():
         ("256", "200.0", "current"),
     ]
     assert "bm=4096 fails: out of memory" in text
+
+
+def test_a_scoped_overflow_names_its_need_and_the_physical_vmem_as_the_ceiling():
+    compiled = _compiled(_variant(1024, error=_scoped(20, 16)))
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert (
+        "does not fit in the VMEM limit of 16.00 MiB: it asks for 20.00 MiB at this limit, and a"
+        " vmem_limit_bytes up to the 128.00 MiB of a TPU v5e may fit it"
+    ) in text
+
+
+def test_suggest_counts_an_overflow_of_the_physical_vmem_as_an_overflow():
+    variant = _variant(4096, error=PHYSICAL_OVERFLOW, limit=128 * chips.MIB)
+    compiled = _compiled(_variant(256, 400), variant)
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert "1 setting exceeds the 128.00 MiB of VMEM of a TPU v5e: bm=4096 (200.00 MiB)" in text
+    assert "does not compile" not in text
+
+
+def test_suggest_groups_the_vmem_overflows_by_their_limit():
+    compiled = _compiled(
+        _variant(256, 400),
+        _variant(1024, error=_scoped(20, 16)),
+        _variant(2048, error=_scoped(40, 16)),
+        _variant(4096, error=_scoped(80, 64), limit=64 * chips.MIB),
+    )
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert (
+        "2 settings exceed the VMEM limit of 16.00 MiB: bm=1024 (20.00 MiB); bm=2048 (40.00 MiB)"
+    ) in text
+    assert "1 setting exceeds the VMEM limit of 64.00 MiB: bm=4096 (80.00 MiB)" in text
+
+
+def test_check_flags_a_kernel_above_the_vmem_limit_that_still_compiles():
+    compiled = _compiled(_variant(384, 400, vmem=[17.04]))
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert "VMEM       17.04 of 16.00 MiB (106.5%)" in text
+    assert "The buffers exceed the VMEM limit, yet the compiler accepted them." in text
+
+
+def test_suggest_flags_the_settings_above_the_vmem_limit_that_still_compile():
+    compiled = _compiled(_variant(256, 400, vmem=[1.0]), _variant(384, 300, vmem=[17.04]))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert "1 setting compiles above the VMEM limit of 16.00 MiB: bm=384 (17.04 MiB)" in text
+
+
+def test_suggest_shows_the_vmem_of_the_fullest_kernel_and_not_the_sum():
+    compiled = _compiled(_variant(256, 400, vmem=[10.0, 10.0]))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    row = _rows(text)[0]
+    assert row[-2:] == ["10.00", "62.5%"]
+    assert "above the VMEM limit" not in text
+
+
+def test_check_says_that_a_tpu7x_estimate_covers_one_tensor_core():
+    variant = _variant(256, 400)
+    compiled = CompiledTarget(TARGET, chips.CHIPS["tpu7x"], {}, variant, [], 1.0, 1)
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert "The estimates cover one of the 2 TensorCores of a TPU tpu7x." in text
+
+
+def test_check_says_that_the_two_cores_of_a_v5p_split_the_parallel_grid_axes():
+    variant = _variant(256, 400)
+    compiled = CompiledTarget(TARGET, chips.CHIPS["v5p"], {}, variant, [], 1.0, 1)
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert "The 2 TensorCores of a TPU v5p split the grid axes marked parallel." in text

@@ -22,6 +22,12 @@ DUMP_OPTIONS = (
 )
 PACKAGE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 STATED_LIMIT = re.compile(r"(?:and limit|of) ([0-9.]+)M")
+STATED_NEED = re.compile(r"Scoped allocation with size ([0-9.]+)M")
+# Above the physical VMEM, libtpu states the sizes in bytes and names the memory as space=vmem.
+PHYSICAL_OVERFLOW = re.compile(
+    r"Allocation \(size=(\d+)\) would exceed memory \(size=(\d+)\)"
+    r" :: \S+ \[shape = '[^']*', space=vmem"
+)
 
 
 @dataclasses.dataclass
@@ -47,14 +53,28 @@ class CompiledVariant:
         return sum(kernel.spill_stores + kernel.fills for kernel in self.kernels)
 
     @property
-    def vmem_bytes(self) -> int:
-        """Return the VMEM of every kernel."""
-        return sum(kernel.vmem_bytes for kernel in self.kernels)
+    def peak_vmem_bytes(self) -> int:
+        """Return the VMEM of the kernel that needs the most, since each kernel has its own."""
+        return max((kernel.vmem_bytes for kernel in self.kernels), default=0)
+
+    @property
+    def above_vmem_limit(self) -> bool:
+        """Return whether a kernel that compiled holds more buffers than the VMEM limit."""
+        return not self.error and self.peak_vmem_bytes > self.vmem_limit
 
     @property
     def overflows_vmem(self) -> bool:
         """Return whether the compile failed for lack of VMEM."""
-        return "memory space vmem" in self.error
+        return "memory space vmem" in self.error or bool(PHYSICAL_OVERFLOW.search(self.error))
+
+    @property
+    def vmem_needed(self) -> int | None:
+        """Return the VMEM that a failed compile asks for, when its error states it."""
+        physical = PHYSICAL_OVERFLOW.search(self.error)
+        if physical:
+            return int(physical.group(1))
+        stated = STATED_NEED.search(self.error)
+        return round(float(stated.group(1)) * chips.MIB) if stated else None
 
 
 @dataclasses.dataclass
@@ -151,9 +171,12 @@ def _compile(
     finally:
         # Each compile leaves tens of megabytes of compiler files.
         shutil.rmtree(folder, ignore_errors=True)
+    physical = PHYSICAL_OVERFLOW.search(result["error"])
     stated = STATED_LIMIT.search(result["error"])
     own = set(result["vmem_limits"])
-    if stated:
+    if physical:
+        limit = int(physical.group(2))
+    elif stated:
         limit = round(float(stated.group(1)) * chips.MIB)
     elif len(own) == 1 and None not in own:
         limit = own.pop()

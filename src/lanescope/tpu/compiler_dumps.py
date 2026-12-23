@@ -14,8 +14,14 @@ WINDOW = re.compile(
     r" The window shape is ([a-z0-9]+\[[0-9,]*\])"
 )
 VECTOR_REGISTERS = re.compile(r"Register pressure for vregs is (\d+)")
-KINDS = ("original", "register-pressure", "final_hlo-static-per-bundle-utilization", "final_bundles")
-# libtpu 0.0.55 names a file <id>-<stage>-<kernel>-<kind>.txt, and 0.0.53 <id>-<kernel>-<stage>-<kind>.txt.
+KINDS = (
+    "original",
+    "register-pressure",
+    "final_hlo-static-per-bundle-utilization",
+    "final_bundles",
+)
+# libtpu 0.0.55 names a file <id>-<stage>-<kernel>-<kind>.txt,
+# and 0.0.53 <id>-<kernel>-<stage>-<kind>.txt.
 DUMP_FILES = (
     re.compile(rf"^\d+-(?P<stage>\d+)-(?P<name>.+)-(?P<kind>{'|'.join(KINDS)})\.txt$"),
     re.compile(r"^\d+-(?P<name>.+?)-(?P<stage>\d+)-(?P<kind>.+)\.txt$"),

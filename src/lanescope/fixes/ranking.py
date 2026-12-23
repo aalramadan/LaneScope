@@ -45,8 +45,8 @@ LAUNCH_ORDER = {
     launch_limits.Outcome.OVER_LIMIT: 2,
 }
 KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
-# The metadata of a trace that the counts of its accesses and their splits read.
-COUNTED_METADATA = ("arch", "opcodes", "listing")
+# The metadata of a trace that the counts of its accesses, their splits, and buffers read.
+COUNTED_METADATA = ("arch", "opcodes", "listing", "lines")
 # The most rows that one count of many candidate changes stacks, which bounds its memory.
 STACKED_ROWS = 1 << 15
 # Past this many distinct rows, the instructions that follow the input values count each
@@ -265,7 +265,7 @@ class SearchCache:
         self._instructions: tuple[list[InstructionKey], np.ndarray] | None = None
 
     def shared_rows(self, trace: Trace) -> Trace:
-        """Return the shared rows of the trace with the metadata that their counts read.
+        """Return the shared rows of the trace with the metadata that their counts and buffers read.
 
         Each subset of a trace checks its metadata again, which the source lines of a large
         kernel make slow. Each row of a copy keeps the global side of the copy.

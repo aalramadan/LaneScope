@@ -320,6 +320,24 @@ def test_buffer_choices_give_the_range_of_the_pc_and_the_range_grown_through_an_
     ]
 
 
+def test_buffer_choices_grow_over_the_half_that_another_store_of_the_same_line_fills():
+    # float[16][32]: two stores of one source line fill the upper and the lower 1,024 bytes.
+    halves = [
+        Access(pc, Space.SHARED, Kind.STORE, 8, tuple(base + 8 * lane for lane in range(32)))
+        for pc, start in ((0x1210, 0), (0x1220, 1024))
+        for base in range(start, start + 1024, 256)
+    ]
+    neighbor = Access(
+        0x1300, Space.SHARED, Kind.LOAD, 4, tuple(2048 + 4 * lane for lane in range(32))
+    )
+    lines = {"0x1210": 129, "0x1220": 129, "0x1300": 140}
+    trace = Trace.from_accesses([*halves, neighbor], {"lines": lines})
+    assert layouts.buffer_choices(trace, 0x1210) == [
+        layouts.Buffer(0, 1024),
+        layouts.Buffer(0, 2048),
+    ]
+
+
 def test_buffer_choices_of_a_pc_that_nothing_overlaps_give_one_buffer():
     assert layouts.buffer_choices(demos.transpose_trace(), demos.PC_LOAD_TILE) == [TILE_BUFFER]
 

@@ -1114,10 +1114,11 @@ def test_suggest_prints_the_index_expression_under_each_change(trace_path, capsy
     assert lines[swizzle + 1 : swizzle + 5] == [
         "   excessive wavefronts 3968 -> 0, 0 extra bytes",
         "   index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)",
-        "   __shared__ T tile[32][32];",
+        "   __shared__ T tile[32][32];  // 32 rows cover this 4096-byte buffer; "
+        "a larger array keeps its rows",
         "   tile[r][c ^ (r & 0x1f)]",
     ]
-    assert "   __shared__ T tile[32][32 + 1];" in lines
+    assert any(line.startswith("   __shared__ T tile[32][32 + 1];") for line in lines)
 
 
 def test_suggest_prints_the_code_for_the_element_size_it_is_given(tmp_path, capsys):

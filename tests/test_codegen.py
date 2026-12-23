@@ -17,7 +17,7 @@ def test_padding_of_a_float_tile_gives_one_extra_column():
     codes = _codes(codegen.layout_change_code(TILE, Padding(128, 4), 4))
     assert codes["Byte offset o inside the buffer"] == "o + (o / 128) * 4"
     assert codes["Index i of 4-byte elements"] == "i + (i / 32) * 1"
-    assert codes["Declaration"].endswith("__shared__ T tile[32][32 + 1];")
+    assert "__shared__ T tile[32][32 + 1];" in codes["Declaration"]
 
 
 def test_padding_that_splits_elements_keeps_only_the_byte_form():
@@ -86,10 +86,24 @@ def test_column_declaration_swaps_the_sizes_and_the_indices():
     codes = _codes(codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 4))
     assert codes["Index i of 4-byte elements"] == "i % 24 * 32 + i / 24"
     declaration = codes["Declaration"].splitlines()
-    assert declaration[1] == "__shared__ T tile[24][32];"
+    assert declaration[1].startswith("__shared__ T tile[24][32];  // 32 rows")
     assert declaration[2] == "tile[c][r]  // in place of tile[r][c]"
 
 
 def test_column_layout_of_other_elements_keeps_only_the_byte_form():
     found = codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 2)
     assert [form["label"] for form in found] == ["Byte offset o inside the buffer"]
+
+
+@pytest.mark.parametrize(
+    ("change", "label"),
+    [
+        (Padding(128, 4), "Declaration"),
+        (ColumnMajor(128, 4, 32), "Declaration"),
+        (XorSwizzle(5, 2, 5), "Rows of 32 elements"),
+    ],
+)
+def test_declaration_says_that_its_rows_cover_only_the_buffer(change, label):
+    declaration = _codes(codegen.layout_change_code(TILE, change, 4))[label]
+    line = next(line for line in declaration.splitlines() if line.startswith("__shared__"))
+    assert line.endswith("// 32 rows cover this 4096-byte buffer; a larger array keeps its rows")

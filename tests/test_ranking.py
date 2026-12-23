@@ -516,6 +516,18 @@ def test_search_of_a_pc_keeps_its_own_buffer_when_the_grown_one_removes_less():
     assert found.grown is not None and found.grown.buffer == layouts.Buffer(0, 4496)
 
 
+def test_search_of_a_pc_grows_over_the_half_that_another_store_of_its_line_fills():
+    # float[16][32]: two stores of one source line fill the upper and the lower 1,024 bytes.
+    halves = [
+        Access(pc, Space.SHARED, Kind.STORE, 4, tuple(base + 128 * lane for lane in range(8)) * 4)
+        for pc, start in ((0x1210, 0), (0x1220, 1024))
+        for base in range(start, start + 128, 4)
+    ]
+    trace = Trace.from_accesses(halves, {"lines": {"0x1210": 129, "0x1220": 129}})
+    found = ranking.search_instruction(trace, 0x1210)
+    assert found.grown is not None and found.grown.buffer == layouts.Buffer(0, 2048)
+
+
 @pytest.mark.parametrize(
     ("trace", "buffer"),
     [

@@ -218,17 +218,27 @@ def buffer_choices(trace: Trace, pc: int) -> list[Buffer]:
 
     The list holds one buffer when no other instruction reaches past the range of the PC.
     One loop that clears a tile with the arrays after it grows the range over all of them.
+    The range also grows over a range that abuts it from an instruction of a source line
+    inside it, as the unrolled stores of one line that fill the two halves of an array.
     """
     ranges = _shared_ranges(trace)
     if pc not in ranges:
         raise ValueError("no shared access to infer a buffer from")
+    lines = trace.metadata.get("lines", {})
     start, end, _ = ranges[pc]
     seed = _rounded(ranges, start, end)
     grown = True
     while grown:
         grown = False
-        for low, high, _ in ranges.values():
-            if low < end and start < high and (low < start or high > end):
+        inside = {
+            lines.get(f"{other:#x}")
+            for other, (low, high, _) in ranges.items()
+            if start <= low and high <= end
+        } - {None}
+        for other, (low, high, _) in ranges.items():
+            touches = low < end and start < high
+            abuts = (low == end or high == start) and lines.get(f"{other:#x}") in inside
+            if (touches or abuts) and (low < start or high > end):
                 start, end, grown = min(start, low), max(end, high), True
     whole = _rounded(ranges, start, end)
     return [seed] if whole == seed else [seed, whole]

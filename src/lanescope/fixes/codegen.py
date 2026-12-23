@@ -12,7 +12,7 @@ def layout_change_code(buffer: Buffer, change: Change, element_bytes: int) -> li
     if isinstance(change, Padding):
         return _padding_forms(buffer, change, element_bytes)
     if isinstance(change, ColumnMajor):
-        return _column_forms(change, element_bytes)
+        return _column_forms(buffer, change, element_bytes)
     return _swizzle_forms(buffer, change, element_bytes)
 
 
@@ -30,13 +30,13 @@ def _padding_forms(buffer: Buffer, change: Padding, element_bytes: int) -> list[
         _form(
             "Declaration",
             f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
-            f"__shared__ T tile[{rows}][{columns} + {extra}];",
+            f"__shared__ T tile[{rows}][{columns} + {extra}];{_rows_note(rows, buffer)}",
         )
     )
     return found
 
 
-def _column_forms(change: ColumnMajor, element_bytes: int) -> list[dict]:
+def _column_forms(buffer: Buffer, change: ColumnMajor, element_bytes: int) -> list[dict]:
     row, size, rows = change.row_bytes, change.element_bytes, change.rows
     found = [
         _form(
@@ -53,7 +53,7 @@ def _column_forms(change: ColumnMajor, element_bytes: int) -> list[dict]:
         _form(
             "Declaration",
             f"// T is a {size}-byte type, such as {ELEMENT_TYPES[size]}.\n"
-            f"__shared__ T tile[{columns}][{rows}];\n"
+            f"__shared__ T tile[{columns}][{rows}];{_rows_note(rows, buffer)}\n"
             "tile[c][r]  // in place of tile[r][c]",
         )
     )
@@ -87,15 +87,21 @@ def _swizzle_forms(buffer: Buffer, change: XorSwizzle, element_bytes: int) -> li
     columns = 1 << change.shift
     row_bytes = columns * element_bytes
     if base + change.bits <= change.shift and buffer.size % row_bytes == 0:
+        rows = buffer.size // row_bytes
         found.append(
             _form(
                 f"Rows of {columns} elements",
                 f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
-                f"__shared__ T tile[{buffer.size // row_bytes}][{columns}];\n"
+                f"__shared__ T tile[{rows}][{columns}];{_rows_note(rows, buffer)}\n"
                 f"tile[r][c ^ (r & {element_mask:#x})]",
             )
         )
     return found
+
+
+def _rows_note(rows: int, buffer: Buffer) -> str:
+    """Return the comment that a declaration takes its rows from the buffer, not the array."""
+    return f"  // {rows} rows cover this {buffer.size}-byte buffer; a larger array keeps its rows"
 
 
 def _form(label: str, code: str) -> dict:

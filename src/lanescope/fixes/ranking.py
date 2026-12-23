@@ -45,8 +45,8 @@ LAUNCH_ORDER = {
     launch_limits.Outcome.OVER_LIMIT: 2,
 }
 KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
-# The metadata of a trace that the counts of its accesses and their splits read.
-COUNTED_METADATA = ("arch", "opcodes", "listing")
+# The metadata of a trace that the counts of its accesses, their splits, and buffers read.
+COUNTED_METADATA = ("arch", "opcodes", "listing", "lines")
 # The most rows that one count of many candidate changes stacks, which bounds its memory.
 STACKED_ROWS = 1 << 15
 # Past this many distinct rows, the instructions that follow the input values count each
@@ -265,7 +265,7 @@ class SearchCache:
         self._instructions: tuple[list[InstructionKey], np.ndarray] | None = None
 
     def shared_rows(self, trace: Trace) -> Trace:
-        """Return the shared rows of the trace with the metadata that their counts read.
+        """Return the shared rows of the trace with the metadata that their counts and buffers read.
 
         Each subset of a trace checks its metadata again, which the source lines of a large
         kernel make slow. Each row of a copy keeps the global side of the copy.
@@ -564,9 +564,13 @@ def _with_split_layouts(
     plain load and store of the buffer issued as accesses of that width in turn. It joins the
     search when it leaves less excess than the buffer has on the same instructions. A search
     ranked on the recorded values judges each change by warps against the trace as it lies,
-    which a split changes, and gets no such changes.
+    which a split changes, and gets no such changes. A search whose best change leaves no
+    excess wavefronts and no excess sectors gets none either, since no split ranks above it.
     """
-    if search.ranks_dependent:
+    best = search.suggestions[0] if search.suggestions else None
+    if search.ranks_dependent or (
+        best is not None and best.excessive_after == 0 and best.excessive_sectors_after == 0
+    ):
         return search
     widest = int(trace.width[on_buffer].max())
     # Rows below the buffer move under no change.

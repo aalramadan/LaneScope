@@ -26,6 +26,7 @@ from lanescope.recorder import capture
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 SOURCE = pathlib.Path(__file__).parent.parent / "src"
+LANES = range(WARP_SIZE)
 
 
 @pytest.fixture
@@ -1114,10 +1115,11 @@ def test_suggest_prints_the_index_expression_under_each_change(trace_path, capsy
     assert lines[swizzle + 1 : swizzle + 5] == [
         "   excessive wavefronts 3968 -> 0, 0 extra bytes",
         "   index i of 4-byte elements: i ^ ((i >> 5) & 0x1f)",
-        "   __shared__ T tile[32][32];",
+        "   __shared__ T tile[32][32];  // 32 rows cover this 4096-byte buffer; "
+        "a larger array keeps its rows",
         "   tile[r][c ^ (r & 0x1f)]",
     ]
-    assert "   __shared__ T tile[32][32 + 1];" in lines
+    assert any(line.startswith("   __shared__ T tile[32][32 + 1];") for line in lines)
 
 
 def test_suggest_prints_the_code_for_the_element_size_it_is_given(tmp_path, capsys):
@@ -1143,6 +1145,101 @@ def test_suggest_json_of_a_recording_names_the_picked_trace(recording, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["picked"]["trace"] == str(recording / "trace-0.npz")
     assert data["picked"]["pc"] == "0x120"
+
+
+def test_whatif_takes_the_buffer_of_a_pc_when_no_buffer_is_given(trace_path, capsys):
+    assert main(["whatif", str(trace_path), "--pc", "0x120", "--pad", "128:4"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "pad each 128-byte row by 4 bytes, buffer 0x0+4096 grows by 128 bytes"
+
+
+def test_whatif_of_a_recording_takes_the_worst_line_that_a_layout_can_fix(recording, capsys):
+    assert main(["whatif", str(recording), "--swizzle", "5,2,5"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"picked pc 0x120 of {recording / 'trace-0.npz'} in transpose, ")
+    assert lines[1].endswith("buffer 0x0+4096 grows by 0 bytes")
+
+
+def test_whatif_of_a_recording_takes_no_pc_or_buffer(recording, capsys):
+    assert main(["whatif", str(recording), "--pc", "0x120", "--pad", "128:4"]) == 2
+    assert "a recording folder takes no --pc or --buffer" in capsys.readouterr().err
+
+
+def test_suggest_names_the_element_type_of_a_fix_that_splits_the_most_used_wide_accesses(
+    tmp_path, capsys, vector_filled_transpose
+):
+    # Each 16-byte store runs five times, which makes 16 bytes the width of the most rows.
+    trace = vector_filled_transpose
+    stores = np.flatnonzero(trace.width == 16).tolist()
+    rows = [trace.access(row) for row in [*stores * 4, *range(len(trace))]]
+    path = tmp_path / "vector_transpose.npz"
+    Trace.from_accesses(rows, trace.metadata).save(path)
+    assert main(["suggest", str(path), "--limit", "1", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["element_bytes"] == 16
+    assert data["changes"][0]["element_bytes"] == 4
+    assert main(["suggest", str(path), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "code for 16-byte elements, T such as float4; --element picks another size" in lines
+    code = lines.index("   // T is a 4-byte type, such as float.")
+    assert lines[code + 1].startswith("   __shared__ T tile[32][32];")
+
+
+def test_suggest_names_the_buffer_up_to_the_next_access_when_a_short_tail_is_untouched(
+    tmp_path, capsys
+):
+    # half[2][16][136] at 0x500: no access touches the 16 pad bytes that end its last row,
+    # and the next array starts right after them.
+    pads = [
+        Access(
+            0x10, Space.SHARED, Kind.STORE, 4, tuple(0x500 + 272 * row + 4 * lane for lane in LANES)
+        )
+        for row in range(32)
+    ]
+    reads = [
+        Access(
+            0x20, Space.SHARED, Kind.LOAD, 4, tuple(0x500 + 272 * lane + 4 * c for lane in LANES)
+        )
+        for c in range(64)
+    ]
+    neighbor = Access(0x30, Space.SHARED, Kind.LOAD, 4, tuple(0x2700 + 4 * lane for lane in LANES))
+    path = tmp_path / "padded_rows.npz"
+    Trace.from_accesses([*pads, *reads, neighbor]).save(path)
+    assert main(["suggest", str(path), "--pc", "0x20"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "buffer 0x500+8688, the accesses of pc 0x20" in lines
+    assert (
+        "No access touches the 16 bytes between this buffer and the next shared access; if the "
+        "array takes them, suggest --buffer 0x500+8704 searches it whole."
+    ) in lines
+
+
+def test_suggest_of_a_trace_names_the_worse_line_whose_conflicts_follow_the_input(capsys):
+    folder = SOURCE / "lanescope" / "recordings"
+    assert main(["suggest", str(folder / "nvforest_infer.npz"), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("fixes for the shared load at pc 0x17b0 of infer_kernel<")
+    assert (
+        "pc 0xbe0 at line 145 has more excess wavefronts, 11,196, which follow the input values; "
+        "suggest --pc 0xbe0 ranks the changes on its recorded values."
+    ) in lines
+
+
+def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):
+    path = tmp_path / "copy.npz"
+    rows = tuple(4 * lane for lane in range(WARP_SIZE))
+    accesses = [
+        Access(pc, Space.SHARED, kind, 4, rows)
+        for pc, kind in ((0x10, Kind.STORE), (0x20, Kind.LOAD))
+    ]
+    Trace.from_accesses(accesses, {"kernel": "copy_rows"}).save(path)
+    assert main(["suggest", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "fixes for" not in out
+    assert out.splitlines() == [
+        "copy_rows has no bank conflicts: its 2 shared-memory passes are the fewest its accesses "
+        "need, and no layout change lowers them"
+    ]
 
 
 def test_suggest_of_a_folder_without_traces_says_so(tmp_path, capsys):
@@ -1495,6 +1592,18 @@ def test_suggest_prints_a_launch_line_under_the_code_of_each_fix(
     )
     assert lines[padding - 1] == ""
     assert not any("A recording made with this version" in line for line in lines)
+
+
+def test_suggest_says_that_its_launch_lines_assume_the_recorded_registers(
+    tmp_path, capsys, crowded_transpose
+):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["suggest", str(path), "--limit", "2"]) == 0
+    assert (
+        "The launch lines assume the 32 registers per thread of the recorded kernel; a fix can "
+        "change that count, which a recording of the fixed kernel shows."
+    ) in capsys.readouterr().out.splitlines()
 
 
 def test_suggest_in_a_timed_recording_gives_the_launch_lines_without_bounds(

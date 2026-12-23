@@ -18,12 +18,20 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     change = commands.add_parser(
         "whatif", help="counters after a layout change of one shared buffer"
     )
-    change.add_argument("trace", type=pathlib.Path)
+    change.add_argument(
+        "trace",
+        type=pathlib.Path,
+        help="a trace file, or a recording folder for the worst line that a layout fixes",
+    )
+    change.add_argument(
+        "--pc",
+        type=argument_types.prefixed_integer,
+        help="instruction whose buffer to change when no --buffer is given, the worst by default",
+    )
     change.add_argument(
         "--buffer",
         type=argument_types.buffer,
-        required=True,
-        help="START:SIZE or START+SIZE in bytes, such as 0x0+4096",
+        help="START:SIZE or START+SIZE in bytes, such as 0x0+4096, inferred by default",
     )
     kinds = change.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--pad", type=argument_types.padding, help="ROW_BYTES:PAD_BYTES")
@@ -112,31 +120,54 @@ def _split_note(pcs: list[str]) -> str:
 
 
 def _whatif(args: argparse.Namespace) -> int:
-    change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(args.buffer, *args.columns)
-    trace = Trace.load(args.trace)
-    data = trace_reports.whatif(trace, args.buffer, change, _launch_resources(args.trace, trace))
+    path, trace, pc, picked = _trace_and_pc(args)
+    buffer = args.buffer
+    if buffer is None:
+        buffer = layouts.infer_buffer(
+            trace, trace_reports.worst_shared_pc(trace) if pc is None else pc
+        )
+    change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(buffer, *args.columns)
+    data = trace_reports.whatif(trace, buffer, change, _launch_resources(path, trace))
+    if picked is not None:
+        data = {"picked": picked} | data
     if args.json:
         print(json.dumps(data, indent=2))
-    else:
-        print_layout_comparison(args.buffer, data)
+        return 0
+    if picked is not None:
+        print(_picked_line(picked))
+    print_layout_comparison(buffer, data)
     return 0
 
 
-def _suggest(args: argparse.Namespace) -> int:
-    picked = None
-    pc = args.pc
-    path = args.trace
-    if args.trace.is_dir():
-        if args.pc is not None or args.buffer is not None:
-            raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
-        picked = _worst_fixable_line(args.trace)
-        path = pathlib.Path(picked["trace"])
-        trace = Trace.load(path)
-        pc = int(picked["pc"], 16)
-    else:
+def _trace_and_pc(args: argparse.Namespace) -> tuple[pathlib.Path, Trace, int | None, dict | None]:
+    """Return the trace file, the trace, the PC, and the line that a recording folder picked."""
+    if not args.trace.is_dir():
         trace = Trace.load(args.trace)
-        if pc is not None:
-            trace_views.require_pc(trace, pc, Space.SHARED)
+        if args.pc is not None:
+            trace_views.require_pc(trace, args.pc, Space.SHARED)
+        return args.trace, trace, args.pc, None
+    if args.pc is not None or args.buffer is not None:
+        raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
+    picked = _worst_fixable_line(args.trace)
+    path = pathlib.Path(picked["trace"])
+    return path, Trace.load(path), int(picked["pc"], 16), picked
+
+
+def _picked_line(picked: dict) -> str:
+    """Return the line that names the trace and PC that a recording folder picked."""
+    return (
+        f"picked pc {picked['pc']} of {text_view.printable(picked['trace'])} in "
+        f"{text_view.printable(picked['kernel'])}, the line with the most excess wavefronts "
+        "that a layout can remove"
+    )
+
+
+def _suggest(args: argparse.Namespace) -> int:
+    path, trace, pc, picked = _trace_and_pc(args)
+    if picked is None and pc is None and args.buffer is None and not args.json:
+        if line := _no_conflicts_line(trace):
+            print(line)
+            return 0
     data = trace_reports.suggest(
         trace,
         args.buffer,
@@ -152,13 +183,22 @@ def _suggest(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
         return 0
     if picked is not None:
-        print(
-            f"picked pc {picked['pc']} of {text_view.printable(picked['trace'])} in "
-            f"{text_view.printable(picked['kernel'])}, the line with the most excess wavefronts "
-            "that a layout can remove"
-        )
+        print(_picked_line(picked))
     _print_suggestions(data, _timing_note(data, path, trace))
     return 0
+
+
+def _no_conflicts_line(trace: Trace) -> str | None:
+    """Return the line that a trace with shared accesses has no bank conflicts, or None."""
+    data = trace_reports.overview(trace)
+    passes = data["totals"].get("wavefronts")
+    if passes is None or passes["excessive"]:
+        return None
+    kernel = text_view.printable(data["name"]) if data["name"] else "The kernel"
+    return (
+        f"{kernel} has no bank conflicts: its {passes['achieved']:,} shared-memory passes are "
+        "the fewest its accesses need, and no layout change lowers them"
+    )
 
 
 def _launch_resources(path: pathlib.Path, trace: Trace) -> list[dict]:
@@ -222,9 +262,15 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         print(line)
     for number, item in enumerate(data["changes"], start=1):
         print()
-        for line in _fix_lines(number, item):
+        for line in _fix_lines(number, item, data["element_bytes"]):
             print(line)
-    notes = [*_passed_over_lines(data)]
+    notes = [*_passed_dependent_lines(data), *_passed_over_lines(data)]
+    if tail := data["untouched_tail"]:
+        start, size = data["buffer"]["start"], data["buffer"]["size"] + tail
+        notes.append(
+            f"No access touches the {tail} bytes between this buffer and the next shared access; "
+            f"if the array takes them, suggest --buffer {start:#x}+{size} searches it whole."
+        )
     if data["split_pcs"]:
         notes.append(_split_note(data["split_pcs"]))
     notes += _dependence_lines(data)
@@ -246,6 +292,11 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         )
     if data["changes"] and data["launch"] is None:
         notes.append(NO_LAUNCH_FACTS)
+    elif data["changes"] and (registers := data["launch"]["registers"]):
+        notes.append(
+            f"The launch lines assume the {registers} registers per thread of the recorded "
+            "kernel; a fix can change that count, which a recording of the fixed kernel shows."
+        )
     if timing_note:
         notes.append(timing_note)
     if notes:
@@ -330,8 +381,11 @@ def _header_lines(data: dict) -> list[str]:
     return lines
 
 
-def _fix_lines(number: int, item: dict) -> list[str]:
-    """Return one numbered fix: its change, its counts, its code, and its launch line."""
+def _fix_lines(number: int, item: dict, element: int) -> list[str]:
+    """Return one numbered fix: its change, its counts, its code, and its launch line.
+
+    The code names its element type when it differs from the `element` of the header.
+    """
     indent = " " * (len(str(number)) + 2)
     before, after = item["excessive_sectors_before"], item["excessive_sectors_after"]
     sectors = f", excessive global sectors {before} -> {after}" if before != after else ""
@@ -349,10 +403,24 @@ def _fix_lines(number: int, item: dict) -> list[str]:
     ]
     if split := item["split_accesses"]:
         lines.append(f"{indent}{text_view.split_accesses_note(split['pcs'], split['into_bytes'])}")
-    lines += [f"{indent}{line}" for line in _code_lines(item["forms"])]
+    code = _code_lines(item["forms"], item["element_bytes"] != element)
+    lines += [f"{indent}{line}" for line in code]
     if item["launch"] is not None:
         lines.append(f"{indent}launch: {item['launch']['sentence']}")
     return lines
+
+
+def _passed_dependent_lines(data: dict) -> list[str]:
+    """Return a line on the worse instruction whose conflicts follow the input, if passed over."""
+    passed = data["inferred"]["passed_dependent"] if data["inferred"] else None
+    if passed is None:
+        return []
+    where = f" at line {passed['line']}" if passed["line"] is not None else ""
+    return [
+        f"pc {passed['pc']}{where} has more excess wavefronts, {passed['excessive']:,}, which "
+        f"follow the input values; suggest --pc {passed['pc']} ranks the changes on its "
+        "recorded values."
+    ]
 
 
 def _passed_over_lines(data: dict) -> list[str]:
@@ -405,13 +473,20 @@ def _dependence_lines(data: dict) -> list[str]:
     return lines
 
 
-def _code_lines(forms: list[dict]) -> list[str]:
-    """Return the index expression of a change and its declaration, without comment lines."""
+def _code_lines(forms: list[dict], with_type: bool = False) -> list[str]:
+    """Return the index expression of a change and its declaration, without comment lines.
+
+    `with_type` keeps the comment line that names the element type of the declaration.
+    """
     labels = {form["label"]: form["code"] for form in forms}
     index = next((label for label in labels if label.startswith("Index i")), None)
     label = index or "Byte offset o inside the buffer"
     found = [f"{label[0].lower()}{label[1:]}: {labels[label]}"]
     for name, code in labels.items():
         if name == "Declaration" or name.startswith("Rows of"):
-            found += [line for line in code.splitlines() if not line.startswith("//")]
+            found += [
+                line
+                for line in code.splitlines()
+                if not line.startswith("//") or (with_type and line.startswith("// T is"))
+            ]
     return found

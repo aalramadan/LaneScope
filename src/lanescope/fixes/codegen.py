@@ -4,19 +4,27 @@ from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwi
 ELEMENT_TYPES = {1: "unsigned char", 2: "__half", 4: "float", 8: "double", 16: "float4"}
 
 
-def layout_change_code(buffer: Buffer, change: Change, element_bytes: int) -> list[dict]:
-    """Return the labeled C++ forms of a change for a buffer of elements of a given size."""
+def layout_change_code(
+    buffer: Buffer, change: Change, element_bytes: int, dynamic: bool = False
+) -> list[dict]:
+    """Return the labeled C++ forms of a change for a buffer of elements of a given size.
+
+    The declaration of a `dynamic` buffer casts a pointer to its start in place of declaring
+    an array, since dynamic shared memory has no size of its own.
+    """
     if element_bytes not in ELEMENT_TYPES:
         raise ValueError(f"elements must have one of {tuple(ELEMENT_TYPES)} bytes")
     change.check(buffer)
     if isinstance(change, Padding):
-        return _padding_forms(buffer, change, element_bytes)
+        return _padding_forms(buffer, change, element_bytes, dynamic)
     if isinstance(change, ColumnMajor):
-        return _column_forms(change, element_bytes)
-    return _swizzle_forms(buffer, change, element_bytes)
+        return _column_forms(buffer, change, element_bytes, dynamic)
+    return _swizzle_forms(buffer, change, element_bytes, dynamic)
 
 
-def _padding_forms(buffer: Buffer, change: Padding, element_bytes: int) -> list[dict]:
+def _padding_forms(
+    buffer: Buffer, change: Padding, element_bytes: int, dynamic: bool
+) -> list[dict]:
     row, pad = change.row_bytes, change.pad_bytes
     found = [_form("Byte offset o inside the buffer", f"o + (o / {row}) * {pad}")]
     if row % element_bytes or pad % element_bytes:
@@ -30,13 +38,15 @@ def _padding_forms(buffer: Buffer, change: Padding, element_bytes: int) -> list[
         _form(
             "Declaration",
             f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
-            f"__shared__ T tile[{rows}][{columns} + {extra}];",
+            + _declaration(rows, f"{columns} + {extra}", rows, buffer, dynamic),
         )
     )
     return found
 
 
-def _column_forms(change: ColumnMajor, element_bytes: int) -> list[dict]:
+def _column_forms(
+    buffer: Buffer, change: ColumnMajor, element_bytes: int, dynamic: bool
+) -> list[dict]:
     row, size, rows = change.row_bytes, change.element_bytes, change.rows
     found = [
         _form(
@@ -53,14 +63,16 @@ def _column_forms(change: ColumnMajor, element_bytes: int) -> list[dict]:
         _form(
             "Declaration",
             f"// T is a {size}-byte type, such as {ELEMENT_TYPES[size]}.\n"
-            f"__shared__ T tile[{columns}][{rows}];\n"
+            f"{_declaration(columns, str(rows), rows, buffer, dynamic)}\n"
             "tile[c][r]  // in place of tile[r][c]",
         )
     )
     return found
 
 
-def _swizzle_forms(buffer: Buffer, change: XorSwizzle, element_bytes: int) -> list[dict]:
+def _swizzle_forms(
+    buffer: Buffer, change: XorSwizzle, element_bytes: int, dynamic: bool
+) -> list[dict]:
     mask = ((1 << change.bits) - 1) << change.base
     found = [
         _form(
@@ -87,15 +99,29 @@ def _swizzle_forms(buffer: Buffer, change: XorSwizzle, element_bytes: int) -> li
     columns = 1 << change.shift
     row_bytes = columns * element_bytes
     if base + change.bits <= change.shift and buffer.size % row_bytes == 0:
+        rows = buffer.size // row_bytes
         found.append(
             _form(
                 f"Rows of {columns} elements",
                 f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
-                f"__shared__ T tile[{buffer.size // row_bytes}][{columns}];\n"
+                f"{_declaration(rows, str(columns), rows, buffer, dynamic)}\n"
                 f"tile[r][c ^ (r & {element_mask:#x})]",
             )
         )
     return found
+
+
+def _declaration(first: int, second: str, rows: int, buffer: Buffer, dynamic: bool) -> str:
+    """Return the declaration of tile[first][second], whose rows come from the buffer alone."""
+    if dynamic:
+        return (
+            f"T (*tile)[{second}] = reinterpret_cast<T (*)[{second}]>(base);  // {rows} rows; "
+            f"base points to this {buffer.size}-byte buffer in dynamic shared memory"
+        )
+    return (
+        f"__shared__ T tile[{first}][{second}];  // {rows} rows cover this {buffer.size}-byte "
+        "buffer; a larger array keeps its rows"
+    )
 
 
 def _form(label: str, code: str) -> dict:

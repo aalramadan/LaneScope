@@ -189,6 +189,26 @@ def test_search_lists_a_layout_that_needs_the_wide_accesses_split_when_it_remove
     assert (whole.change, whole.excessive_after) == (layouts.XorSwizzle(3, 4, 3), 96)
 
 
+def test_search_tries_no_split_when_a_whole_layout_removes_every_excess():
+    # 16-byte stores fill a float tile by rows, 16-byte loads read four columns at once, and a
+    # 4-byte load reads the first row, which makes layouts of 4-byte pieces candidates.
+    stores = [
+        Access(0x10, Space.SHARED, Kind.STORE, 16, tuple(512 * warp + 16 * lane for lane in LANES))
+        for warp in range(8)
+    ]
+    loads = [
+        Access(0x20, Space.SHARED, Kind.LOAD, 16, tuple(128 * lane + 16 * c for lane in LANES))
+        for c in range(8)
+    ]
+    row = Access(0x30, Space.SHARED, Kind.LOAD, 4, tuple(4 * lane for lane in LANES))
+    opcodes = {"0x10": "STS.128", "0x20": "LDS.128", "0x30": "LDS"}
+    metadata = {"arch": "sm_89", "opcodes": opcodes}
+    trace = Trace.from_accesses([*stores, *loads, row], metadata)
+    found = ranking.search(trace, TILE_BUFFER)
+    assert found.suggestions[0].excessive_after == 0
+    assert all(item.split is None for item in found.suggestions)
+
+
 def test_search_splits_no_ldmatrix_and_no_access_of_unknown_opcode(vector_filled_transpose):
     trace = vector_filled_transpose
     for opcodes in ({"0x10": "LDSM.16.M88.4", "0x20": "LDS"}, {}):
@@ -514,6 +534,18 @@ def test_search_of_a_pc_keeps_its_own_buffer_when_the_grown_one_removes_less():
     assert found.best is found.own
     assert found.best.buffer == TILE_BUFFER
     assert found.grown is not None and found.grown.buffer == layouts.Buffer(0, 4496)
+
+
+def test_search_of_a_pc_grows_over_the_half_that_another_store_of_its_line_fills():
+    # float[16][32]: two stores of one source line fill the upper and the lower 1,024 bytes.
+    halves = [
+        Access(pc, Space.SHARED, Kind.STORE, 4, tuple(base + 128 * lane for lane in range(8)) * 4)
+        for pc, start in ((0x1210, 0), (0x1220, 1024))
+        for base in range(start, start + 128, 4)
+    ]
+    trace = Trace.from_accesses(halves, {"lines": {"0x1210": 129, "0x1220": 129}})
+    found = ranking.search_instruction(trace, 0x1210)
+    assert found.grown is not None and found.grown.buffer == layouts.Buffer(0, 2048)
 
 
 @pytest.mark.parametrize(

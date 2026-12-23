@@ -350,6 +350,7 @@ def test_suggest_names_the_instruction_and_the_line_of_an_inferred_buffer():
         "grown": False,
         "line": 10,
         "source": line[1],
+        "passed_dependent": None,
     }
     assert trace_reports.suggest(TRANSPOSE, layouts.Buffer(0, 4096))["inferred"] is None
 
@@ -473,3 +474,25 @@ def test_explain_flags_the_shared_counts_of_a_kernel_without_its_listing(unliste
     assert not any(
         r["without_opcode_rules"] for r in trace_reports.explain(TRANSPOSE)["instructions"]
     )
+
+
+def test_suggest_declares_a_padding_of_dynamic_shared_memory_through_a_pointer():
+    # The workspace of nvForest is extern __shared__, and the kernel has no static array.
+    trace = demos.recorded_traces()["8_nvforest_infer.npz"]
+    data = trace_reports.suggest(trace, pc=0x17B0, limit=10)
+    change = next(item for item in data["changes"] if item["change"].startswith("pad "))
+    assert change["launch"]["sentence"].endswith(
+        "The launch must also ask for 64 more bytes of dynamic shared memory."
+    )
+    forms = {form["label"]: form["code"] for form in change["forms"]}
+    assert "reinterpret_cast<T (*)[32 + 1]>(base);" in forms["Declaration"]
+    assert "__shared__" not in forms["Declaration"]
+
+
+def test_suggest_of_a_trace_takes_the_worst_line_that_a_layout_can_fix():
+    # The tree walk of nvForest at 0xbe0 has more excess, which follows the input values.
+    trace = demos.recorded_traces()["8_nvforest_infer.npz"]
+    data = trace_reports.suggest(trace, limit=1)
+    assert (data["inferred"]["pc"], data["inferred"]["line"]) == ("0x17b0", 163)
+    assert data["inferred"]["passed_dependent"] == {"pc": "0xbe0", "line": 145, "excessive": 11196}
+    assert data["changes"][0]["excessive_after"] < data["changes"][0]["excessive_before"]

@@ -20,6 +20,7 @@ from lanescope.fixes.layouts import (
     needed_split,
     split_accesses,
     split_pcs,
+    untouched_tail,
 )
 from lanescope.model import global_memory, launch_limits, shared_memory
 from lanescope.model.counters import (
@@ -43,6 +44,8 @@ BLOCK_LIMITS = (
     ("by_device", "device", "the block limit of the GPU"),
     ("by_registers", "registers", "registers"),
 )
+# An untouched tail this short is more often the pad of the last row of the array than a gap.
+SHORT_TAIL_BYTES = 128
 NO_LAUNCH_FACTS = (
     "--same-launch needs the block size and the device facts that a recording made with this "
     "version of LaneScope holds, and this trace has none. lanescope record records the "
@@ -244,8 +247,11 @@ def suggest(
     warps. `dependent_fewest` gives the same for the instructions of the
     search that follow the input values, or for every such instruction of a given buffer.
     Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
-    that most accesses of the buffer use, and its `launch`. `same_launch` lists only the
-    changes that keep the blocks per SM and stay inside the shared memory limit, and
+    that most accesses of the buffer use, or of the narrower pieces that the change splits
+    accesses into, with that size, and its `launch`. `untouched_tail` gives the bytes under
+    SHORT_TAIL_BYTES between an inferred buffer and the next shared access, or None.
+    `same_launch` lists only the changes that keep the blocks per SM and stay inside the
+    shared memory limit, and
     `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
     trace for the next call, such as for the next instruction of a report.
     """
@@ -259,7 +265,9 @@ def suggest(
     passed_over = []
     searches = searches or ranking.SearchCache()
     if buffer is None:
-        pc = worst_shared_pc(searches.shared_rows(trace)) if pc is None else pc
+        passed = None
+        if pc is None:
+            pc, passed = _worst_fixable_pc(searches.shared_rows(trace))
         found = ranking.search_instruction(trace, pc, launch_resources, searches)
         chosen = found.best
         line = trace.source_line(pc)
@@ -269,7 +277,15 @@ def suggest(
             "grown": chosen is found.grown,
             "line": line[0] if line else None,
             "source": line[1] if line else None,
+            "passed_dependent": None,
         }
+        if passed is not None:
+            passed_line = trace.source_line(passed.pc)
+            inferred["passed_dependent"] = {
+                "pc": f"{passed.pc:#x}",
+                "line": passed_line[0] if passed_line else None,
+                "excessive": passed.excessive,
+            }
         passed_over = [
             {
                 "start": item.buffer.start,
@@ -311,6 +327,9 @@ def suggest(
         ],
         "dependent_fewest": _fewest_record(chosen, pcs, searched) if searched else None,
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
+        "untouched_tail": _short_tail(searches.shared_rows(trace), chosen.buffer)
+        if inferred
+        else None,
         "found": len(chosen.suggestions),
         "tried": chosen.tried,
         "screened": dataclasses.asdict(chosen.screen) if chosen.screen else None,
@@ -333,15 +352,24 @@ def suggest(
                 **_warp_counts(item.warps),
                 "launch": launch_record(item.launch) if item.launch else None,
                 "split_accesses": _split_record(item.split),
+                "element_bytes": size,
                 "forms": codegen.layout_change_code(
                     chosen.buffer,
                     item.change,
-                    min(element, item.split.piece) if item.split else element,
+                    size,
+                    dynamic=item.launch is not None and item.launch.static_buffer is False,
                 ),
             }
             for item in listed[:limit]
+            for size in [min(element, item.split.piece) if item.split else element]
         ],
     }
+
+
+def _short_tail(trace: Trace, buffer: Buffer) -> int | None:
+    """Return the bytes between a buffer and the next shared access when fewer than a row."""
+    tail = untouched_tail(trace, buffer)
+    return tail if tail and tail < SHORT_TAIL_BYTES else None
 
 
 def _split_record(split: AccessSplit | None) -> dict | None:
@@ -382,8 +410,9 @@ def recorded_launch(
     """Return the threads, the shared memory, and the blocks per SM of the recorded launch.
 
     `limited_by` names the limits that set the blocks per SM: shared, threads, device, or
-    registers. Without a register count, the blocks per SM are an upper bound. Without the
-    block size and the device facts of the trace, the answer is None.
+    registers. `registers` gives the registers per thread of the recorded kernel, or None.
+    Without a register count, the blocks per SM are an upper bound. Without the block size
+    and the device facts of the trace, the answer is None.
     """
     check = ranking.launch_check(trace, launch_resources)
     if check is None:
@@ -395,6 +424,7 @@ def recorded_launch(
     count = f"{blocks.blocks} block{'' if blocks.blocks == 1 else 's'}"
     return {
         "threads": check.threads,
+        "registers": check.registers,
         "shared_bytes": check.shared.bytes,
         "lower_bound": check.shared.lower_bound,
         "blocks": _blocks_record(blocks),
@@ -462,10 +492,38 @@ def worst_shared_pc(trace: Trace) -> int:
     return shared[0].pc
 
 
+def _worst_fixable_pc(trace: Trace) -> tuple[int, InstructionCounters | None]:
+    """Return the worst shared instruction whose conflicts a layout can fix, by default.
+
+    An instruction whose conflicts follow the input values comes second, as in the search of
+    a recording folder, and the answer also gives the worse such instruction it passes over.
+    """
+    counters = count_instructions(trace)
+    shared = [counter for counter in worst_first(counters) if counter.unit == "wavefronts"]
+    if not shared:
+        raise ValueError("the trace has no shared access")
+    dependent = data_dependent(trace, counters)
+    fixable = next(
+        (
+            counter
+            for counter in shared
+            if counter.excessive and _instruction_key(counter) not in dependent
+        ),
+        shared[0],
+    )
+    return fixable.pc, None if fixable is shared[0] else shared[0]
+
+
 def _spread(counter: InstructionCounters, dependent: set[InstructionKey]) -> dict:
     """Return whether the conflicts of an instruction follow the input values, with its range."""
-    key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
-    return {"data_dependent": key in dependent, "excess_range": [counter.fewest, counter.most]}
+    return {
+        "data_dependent": _instruction_key(counter) in dependent,
+        "excess_range": [counter.fewest, counter.most],
+    }
+
+
+def _instruction_key(counter: InstructionCounters) -> InstructionKey:
+    return (counter.pc, int(counter.space), int(counter.kind), counter.width)
 
 
 def estimate_flags(

@@ -1,4 +1,6 @@
 import re
+import shutil
+import subprocess
 
 import numpy as np
 import pytest
@@ -17,7 +19,7 @@ def test_padding_of_a_float_tile_gives_one_extra_column():
     codes = _codes(codegen.layout_change_code(TILE, Padding(128, 4), 4))
     assert codes["Byte offset o inside the buffer"] == "o + (o / 128) * 4"
     assert codes["Index i of 4-byte elements"] == "i + (i / 32) * 1"
-    assert codes["Declaration"].endswith("__shared__ T tile[32][32 + 1];")
+    assert "__shared__ T tile[32][32 + 1];" in codes["Declaration"]
 
 
 def test_padding_that_splits_elements_keeps_only_the_byte_form():
@@ -86,10 +88,89 @@ def test_column_declaration_swaps_the_sizes_and_the_indices():
     codes = _codes(codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 4))
     assert codes["Index i of 4-byte elements"] == "i % 24 * 32 + i / 24"
     declaration = codes["Declaration"].splitlines()
-    assert declaration[1] == "__shared__ T tile[24][32];"
+    assert declaration[1].startswith("__shared__ T tile[24][32];  // 32 rows")
     assert declaration[2] == "tile[c][r]  // in place of tile[r][c]"
 
 
 def test_column_layout_of_other_elements_keeps_only_the_byte_form():
     found = codegen.layout_change_code(Buffer(0, 3072), ColumnMajor(96, 4, 32), 2)
     assert [form["label"] for form in found] == ["Byte offset o inside the buffer"]
+
+
+@pytest.mark.parametrize(
+    ("change", "label"),
+    [
+        (Padding(128, 4), "Declaration"),
+        (ColumnMajor(128, 4, 32), "Declaration"),
+        (XorSwizzle(5, 2, 5), "Rows of 32 elements"),
+    ],
+)
+def test_declaration_says_that_its_rows_cover_only_the_buffer(change, label):
+    declaration = _codes(codegen.layout_change_code(TILE, change, 4))[label]
+    line = next(line for line in declaration.splitlines() if line.startswith("__shared__"))
+    assert line.endswith("// 32 rows cover this 4096-byte buffer; a larger array keeps its rows")
+
+
+@pytest.mark.parametrize(
+    ("change", "label", "rows"),
+    [
+        (Padding(128, 4), "Declaration", "[32 + 1]"),
+        (ColumnMajor(128, 4, 32), "Declaration", "[32]"),
+        (XorSwizzle(5, 2, 5), "Rows of 32 elements", "[32]"),
+    ],
+)
+def test_declaration_of_dynamic_shared_memory_casts_its_pointer_to_rows(change, label, rows):
+    declaration = _codes(codegen.layout_change_code(TILE, change, 4, dynamic=True))[label]
+    assert "__shared__" not in declaration
+    line = next(line for line in declaration.splitlines() if line.startswith("T (*tile)"))
+    assert line.startswith(f"T (*tile){rows} = reinterpret_cast<T (*){rows}>(base);  // 32 rows")
+
+
+# Each change with the access of tile that takes the place of tile[r][c] in its declaration.
+COMPILED_CASES = [
+    (Buffer(0, 4096), Padding(128, 4), "Declaration", "tile[r][c]"),
+    (Buffer(0, 2048), Padding(128, 32), "Declaration", "tile[r][c]"),
+    (Buffer(0, 3072), ColumnMajor(96, 4, 32), "Declaration", "tile[c][r]"),
+    (Buffer(0, 4096), XorSwizzle(5, 2, 5), "Rows of 32 elements", "tile[r][c ^ (r & 0x1f)]"),
+    (Buffer(0, 4096), XorSwizzle(3, 4, 5), "Rows of 32 elements", "tile[r][c ^ (r & 0x1c)]"),
+]
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host C++ compiler")
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(("buffer", "change", "label", "access"), COMPILED_CASES)
+def test_printed_declaration_and_index_compile_and_place_every_float_where_the_change_moves_it(
+    tmp_path, buffer, change, label, access, dynamic
+):
+    codes = _codes(codegen.layout_change_code(buffer, change, 4, dynamic=dynamic))
+    declaration = codes[label].splitlines()[1]
+    assert access in codes[label] or access == "tile[r][c]"
+    columns = change.row_bytes // 4 if not isinstance(change, XorSwizzle) else 1 << change.shift
+    size = buffer.size + change.extra_bytes(buffer)
+    program = f"""
+#include <cstdio>
+using T = float;
+alignas(16) static T storage[{size // 4}];
+T *base = storage;
+static {declaration.removeprefix("__shared__ ")}
+int main() {{
+    std::printf("%zu\\n", {"sizeof(storage)" if dynamic else "sizeof(tile)"});
+    for (unsigned i = 0; i < {buffer.size // 4}; ++i) {{
+        unsigned r = i / {columns}, c = i % {columns};
+        std::printf("%td %u\\n", (char *) &{access} - (char *) &tile[0][0],
+                    ({codes["Index i of 4-byte elements"]}) * 4u);
+    }}
+}}
+"""
+    binary = tmp_path / "placement"
+    subprocess.run(
+        ["g++", "-std=c++17", "-Wall", "-Werror", "-x", "c++", "-", "-o", str(binary)],
+        input=program,
+        text=True,
+        check=True,
+    )
+    lines = subprocess.run([binary], capture_output=True, text=True, check=True).stdout.split("\n")
+    moved = change.move(np.arange(0, buffer.size, 4, dtype=np.uint64)).tolist()
+    placed = [tuple(map(int, line.split())) for line in lines[1:] if line]
+    assert placed == [(offset, offset) for offset in moved]
+    assert int(lines[0]) >= max(moved) + 4

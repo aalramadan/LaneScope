@@ -1329,6 +1329,78 @@ def test_recorder_counts_the_launch_limit_apart_for_kernels_of_one_name_in_two_m
     assert (manifest["seen"], manifest["saved"], manifest["beyond_limit"]) == (6, 4, 2)
 
 
+# Two copies of one kernel in two modules: the recorder takes the first two launches of the
+# first, and --kernel leaves the module of the second unpatched. The script prints how much
+# longer the later launches of the first take than those of the second.
+LATER_LAUNCHES_TIMED = (
+    COUNT_PRELUDE
+    + r"""
+import time
+
+driver = Driver()
+recorded = count_kernel(driver, "timed_rows")
+plain = count_kernel(driver, "plain_rows")
+out = driver.alloc(4 * 64)
+for _ in range(2):
+    launch(driver, recorded, out, 20000)
+driver._call_driver_function("cuCtxSynchronize")
+seconds = []
+for kernel in (recorded, plain, recorded, plain):
+    start = time.perf_counter()
+    for _ in range(20):
+        launch(driver, kernel, out, 20000)
+    driver._call_driver_function("cuCtxSynchronize")
+    seconds.append(time.perf_counter() - start)
+print("ratio", min(seconds[0::2]) / min(seconds[1::2]))
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_launches_past_the_launch_limit_run_as_fast_as_unrecorded_kernels(tmp_path):
+    traces, _, done = record_within(
+        tmp_path, LATER_LAUNCHES_TIMED, 300, kernel="timed_rows", launches=2
+    )
+    assert done.returncode == 0, done.stderr
+    assert record_counts(traces) == [count_records(20000)] * 2
+    assert float(done.stdout.split()[-1]) < 3, done.stdout
+
+
+# The launches of two kernels of one module take turns, so the module goes without its patches
+# after the third launch of the first and needs them again for the second.
+ONE_MODULE_TWO_KERNELS = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+source = SOURCE + SOURCE.replace("count_tile", "other_tile")
+program = nvrtc.compile_cuda(source, "two.cu", options, find_toolchain().nvrtc)
+module = driver.load(program.cubin)
+first = driver.function(module, "count_tile")
+second = driver.function(module, "other_tile")
+out = driver.alloc(4 * 64)
+for kernel, iters in ((first, 1), (first, 2), (first, 3), (second, 4), (first, 5), (second, 6)):
+    launch(driver, kernel, out, iters)
+    driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_a_module_past_the_limit_of_one_kernel_records_the_next_launches_of_another(tmp_path):
+    traces, out_dir = record_script(tmp_path, ONE_MODULE_TWO_KERNELS, launches=2)
+    assert [(trace.metadata["kernel"], len(trace)) for trace in traces] == [
+        ("count_tile", count_records(1)),
+        ("count_tile", count_records(2)),
+        ("other_tile", count_records(4)),
+        ("other_tile", count_records(6)),
+    ]
+    manifest = recording_manifest(out_dir)
+    assert (manifest["saved"], manifest["beyond_limit"], manifest["without_patches"]) == (4, 2, 0)
+
+
 @needs_gpu
 def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
     traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")

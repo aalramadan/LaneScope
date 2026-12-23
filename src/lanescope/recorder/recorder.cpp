@@ -182,6 +182,7 @@ struct PendingLaunch {
     u32 grid[3] = {0, 0, 0};
     u32 block[3] = {0, 0, 0};
     u32 cluster[3] = {0, 0, 0};
+    CUmodule module = nullptr;
     // The JSON members of the architecture, the kernel, and the device.
     std::string facts;
     CUcontext context = nullptr;
@@ -243,10 +244,14 @@ public:
     RecorderScope& operator=(const RecorderScope&) = delete;
 };
 
-// The buffer that one launch got, with the number of its launch file.
+// The buffer that one launch got, with the number of its launch file. A launch that the
+// settings leave out is `skipped`, and `admitting` names the module of a launch that sought a
+// buffer, which keeps its patches until the launch has one or none.
 struct Admission {
     void* header = nullptr;
     u64 index = 0;
+    bool skipped = false;
+    CUmodule admitting = nullptr;
 };
 
 // A slot that the lock holder gave up, which the recorder frees once it has released the lock.
@@ -319,7 +324,8 @@ public:
             // take this lock, and a callback that the patch calls raise on this thread is
             // dropped, which leaves no path back to it.
             std::lock_guard<std::mutex> lock(patch_mutex_);
-            patched = PatchModule(data);
+            resting_modules_.erase(data.module);
+            patched = PatchModule(data.context, data.module);
         }
         std::lock_guard<std::mutex> lock(mutex_);
         if (patched) {
@@ -346,6 +352,13 @@ public:
         // pointer the patches of its kernel held before.
         const SanitizerResult result =
             sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, admission.header);
+        if (admission.admitting != nullptr) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --admitting_[admission.admitting];
+        }
+        if (admission.skipped && !graph_node) {
+            RestModule(data.module);
+        }
         if (result == SANITIZER_SUCCESS || admission.header == nullptr) {
             return;
         }
@@ -592,9 +605,9 @@ private:
     // Returns whether every launch of the module counts its exits, which a launch file needs.
     // The patches of a kind of access that the GPU lacks may fail without harm. The caller
     // holds patch_mutex_.
-    bool PatchModule(const Sanitizer_ResourceModuleData& data) {
-        if (!PatchesLoaded(data.context) ||
-            !PatchSucceeded(sanitizerPatchInstructions(SANITIZER_INSTRUCTION_BLOCK_EXIT, data.module,
+    bool PatchModule(CUcontext context, CUmodule module) {
+        if (!PatchesLoaded(context) ||
+            !PatchSucceeded(sanitizerPatchInstructions(SANITIZER_INSTRUCTION_BLOCK_EXIT, module,
                                                        "LaneScopeBlockExit"))) {
             return false;
         }
@@ -605,12 +618,42 @@ private:
             {SANITIZER_INSTRUCTION_MATRIX_MEMORY_ACCESS, "LaneScopeMatrixAccess"},
         };
         for (const auto& [instruction, patch] : kAccessPatches) {
-            const SanitizerResult result = sanitizerPatchInstructions(instruction, data.module, patch);
+            const SanitizerResult result = sanitizerPatchInstructions(instruction, module, patch);
             if (result != SANITIZER_SUCCESS && access_patch_warned_.insert(patch).second) {
                 Warn(std::string("patching the accesses of ") + patch + " failed: " + ResultText(result));
             }
         }
-        return PatchSucceeded(sanitizerPatchModule(data.module));
+        return PatchSucceeded(sanitizerPatchModule(module));
+    }
+
+    // A launch without a buffer still runs every patch of its module, which can slow it a
+    // hundredfold, so the module goes without its patches while no launch of it records.
+    void RestModule(CUmodule module) {
+        std::lock_guard<std::mutex> patch(patch_mutex_);
+        if (resting_modules_.count(module) != 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool recording = admitting_[module] > 0 ||
+                                   std::any_of(launches_.begin(), launches_.end(),
+                                               [module](const auto& entry) { return entry.second.module == module; });
+            if (recording || patched_modules_.count(module) == 0) {
+                return;
+            }
+        }
+        if (sanitizerUnpatchModule(module) == SANITIZER_SUCCESS) {
+            resting_modules_.insert(module);
+        }
+    }
+
+    // Patches a module again for a launch that records, and returns whether it has its patches.
+    bool WakeModule(CUcontext context, CUmodule module) {
+        std::lock_guard<std::mutex> patch(patch_mutex_);
+        if (resting_modules_.erase(module) == 0) {
+            return true;
+        }
+        return PatchModule(context, module);
     }
 
     bool PatchSucceeded(SanitizerResult result) {
@@ -683,6 +726,7 @@ private:
         const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
         Slot slot;
         std::string device_facts;
+        Admission refused;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (ended_) {
@@ -694,7 +738,7 @@ private:
             }
             if (!FilterMatches(kernel)) {
                 ++counts_.filtered;
-                return {};
+                return {nullptr, 0, true};
             }
             if (patched_modules_.count(data.module) == 0) {
                 ++counts_.without_patches;
@@ -703,18 +747,20 @@ private:
             }
             if (settings_.cta_first >= ctas) {
                 ++counts_.outside_ctas;
-                return {};
+                return {nullptr, 0, true};
             }
             if (settings_.launch_limit > 0 &&
                 ++kernel_launches_[{data.module, kernel}] > settings_.launch_limit) {
                 ++counts_.beyond_limit;
-                return {};
+                return {nullptr, 0, true};
             }
+            ++admitting_[data.module];
+            refused.admitting = data.module;
             pinned_limit_ = limit;
             SaveFinished(lock, data.context);
             if (!WaitForRoom(lock, data.device, bytes, limit)) {
                 ++counts_.memory_limit;
-                return {};
+                return refused;
             }
             auto& kept = free_slots_[data.context];
             if (!kept.empty()) {
@@ -724,13 +770,24 @@ private:
             } else if (!allocation_error_.empty()) {
                 // One failed allocation stops the others, since each would fail and warn as well.
                 ++counts_.allocation_failed;
-                return {};
+                return refused;
             }
             pending_bytes_[data.device] += bytes;
             auto facts = device_facts_.find(data.device);
             if (facts != device_facts_.end()) {
                 device_facts = facts->second;
             }
+        }
+        if (!WakeModule(data.context, data.module)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_bytes_[data.device] -= bytes;
+            if (slot.host != nullptr) {
+                KeepSlot(data.context, slot);
+            }
+            patched_modules_.erase(data.module);
+            ++counts_.without_patches;
+            unpatched_device_ = data.device;
+            return refused;
         }
         std::string error;
         if (slot.host == nullptr && !PinSlot(data.context, bytes, &slot, &error)) {
@@ -740,7 +797,7 @@ private:
             if (allocation_error_.empty()) {
                 allocation_error_ = error;
             }
-            return {};
+            return refused;
         }
         // The copy runs before the launch on its stream, and the pinned source never changes.
         if (!SanitizerSucceeded(sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
@@ -749,7 +806,7 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             pending_bytes_[data.device] -= bytes;
             KeepSlot(data.context, slot);
-            return {};
+            return refused;
         }
         PendingLaunch launch;
         launch.kernel = kernel;
@@ -773,6 +830,7 @@ private:
         launch.facts = ", \"cluster\": " + JsonTriple(launch.cluster) + lanescope::FunctionFactsJson(data.function) +
                        device_facts;
         launch.context = data.context;
+        launch.module = data.module;
         launch.device = data.device;
         launch.queue = {queue_context, queue_stream};
         launch.stream = data.hStream;
@@ -788,14 +846,14 @@ private:
         if (ended_) {
             pending_bytes_[data.device] -= bytes;
             KeepSlot(data.context, slot);
-            return {};
+            return refused;
         }
         auto module = modules_.find(data.module);
         launch.module_index = module != modules_.end() ? module->second : -1;
         launch.index = next_launch_++;
         const u64 index = launch.index;
         launches_.emplace(index, std::move(launch));
-        return {slot.device_header, index};
+        return {slot.device_header, index, false, data.module};
     }
 
     // Returns the pinned memory that unfinished and kept buffers may hold on a device. The
@@ -1205,11 +1263,15 @@ private:
     std::map<CUcontext, bool> context_patches_;
     std::set<std::string> access_patch_warned_;
     std::string patch_error_;
+    // Patched modules whose patches the recorder took off while none of their launches recorded.
+    std::set<CUmodule> resting_modules_;
     // Guards everything below.
     std::mutex mutex_;
     bool ended_ = false;
     std::map<CUmodule, int> modules_;
     std::set<CUmodule> patched_modules_;
+    // The launches of each module that seek a buffer now.
+    std::map<CUmodule, int> admitting_;
     CUdevice unpatched_device_ = -1;
     int modules_without_patches_ = 0;
     // The unsaved launches by their numbers, in the order of their launches.

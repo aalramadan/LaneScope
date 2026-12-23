@@ -380,7 +380,8 @@ def test_a_dynamic_padding_past_the_limit_that_the_kernel_set_needs_a_higher_lim
     assert verdict.sentence == (
         "Shared memory per block grows from 50,000 to 52,048 bytes, which passes the 51,000 "
         "bytes of dynamic shared memory that the kernel allows; the kernel must raise that limit "
-        "with cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize."
+        "with cudaFuncSetAttribute and cudaFuncAttributeMaxDynamicSharedMemorySize. With the "
+        "raised limit, the SM holds 1 block in place of 2."
     )
 
 
@@ -448,7 +449,8 @@ def test_a_static_array_past_48_kb_must_become_dynamic_shared_memory():
         "Shared memory per block grows from 48,000 to 50,048 bytes, which passes the 48 KB that "
         "the static arrays of a block can take; the kernel must declare the array as extern "
         "__shared__ and raise its limit with cudaFuncSetAttribute and "
-        "cudaFuncAttributeMaxDynamicSharedMemorySize."
+        "cudaFuncAttributeMaxDynamicSharedMemorySize. With the raised limit, the SM still holds "
+        "2 blocks."
     )
 
 
@@ -464,3 +466,14 @@ def test_a_static_padding_that_stays_under_48_kb_fits_beside_raised_dynamic_memo
         static_buffer=True,
     )
     assert verdict.outcome is Outcome.FITS
+
+
+def test_a_padding_past_the_dynamic_limit_names_the_blocks_per_sm_left_once_it_is_raised():
+    verdict = layout_verdict(
+        exact(7000), 1600, 128, LIMITS, 32, static_bytes=0, dynamic_limit=7500, static_buffer=False
+    )
+    assert verdict.outcome is Outcome.OVER_LIMIT
+    assert verdict.sentence.endswith(
+        "cudaFuncAttributeMaxDynamicSharedMemorySize. With the raised limit, the SM holds "
+        "10 blocks in place of 12."
+    )

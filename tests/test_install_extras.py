@@ -42,6 +42,29 @@ def test_install_command_of_an_installed_copy_names_where_it_came_from(
     assert install_extras.install_command("gpu") == command
 
 
+class IndexInstall:
+    """The metadata of a copy from an index such as PyPI, for which pip records no address."""
+
+    def read_text(self, name):
+        return None
+
+
+@pytest.mark.parametrize(
+    ("pipx", "command"),
+    [
+        (False, 'pip install "lanescope[gpu]"'),
+        (True, 'pipx install --force "lanescope[gpu]"'),
+    ],
+)
+def test_a_copy_from_an_index_takes_its_extras_from_the_index(monkeypatch, pipx, command):
+    monkeypatch.setattr(install_extras, "_clone_folder", lambda: None)
+    monkeypatch.setattr(install_extras, "_in_pipx", lambda: pipx)
+    monkeypatch.setattr(
+        install_extras.importlib.metadata, "distribution", lambda name: IndexInstall()
+    )
+    assert install_extras.install_command("gpu") == command
+
+
 @pytest.fixture
 def from_git(monkeypatch):
     """Make the install commands name the repository, as for a copy that pip kept no record of."""

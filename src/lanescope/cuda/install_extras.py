@@ -45,8 +45,9 @@ def install_command(extra: str) -> str:
 
     A clone that holds this package installs from its folder, written as . when the command
     runs there, and keeps an editable install editable. An install from an address names
-    that address, and any other the repository. pipx replaces the environment that it made,
-    where pip would install into another one.
+    that address, one from an index such as PyPI the package alone, and any other the
+    repository. pipx replaces the environment that it made, where pip would install into
+    another one.
     """
     clone = _clone_folder()
     origin = _install_origin()
@@ -55,9 +56,11 @@ def install_command(extra: str) -> str:
         where = "." if clone == pathlib.Path.cwd().resolve() else str(clone)
         return f'pip install {"-e " if editable else ""}"{where}[{extra}]"'
     install = "pipx install --force" if _in_pipx() else "pip install"
-    if origin is not None and isinstance(origin[0], pathlib.Path):
-        return f'{install} "{origin[0]}[{extra}]"'
     source = origin[0] if origin is not None else f"git+{REPOSITORY}"
+    if source is None:
+        return f'{install} "lanescope[{extra}]"'
+    if isinstance(source, pathlib.Path):
+        return f'{install} "{source}[{extra}]"'
     return f'{install} "lanescope[{extra}] @ {source}"'
 
 
@@ -76,12 +79,17 @@ def _clone_folder() -> pathlib.Path | None:
     return root if project.get("project", {}).get("name") == "lanescope" else None
 
 
-def _install_origin() -> tuple[pathlib.Path | str, bool] | None:
+def _install_origin() -> tuple[pathlib.Path | str | None, bool] | None:
     """Return the folder or the address that pip installed LaneScope from, and whether the
-    install is editable, or None when pip kept no record of it."""
+    install is editable, or None when LaneScope is not installed or its record is damaged.
+
+    pip records every origin except an index, which comes back as (None, False).
+    """
     try:
         record = importlib.metadata.distribution("lanescope").read_text("direct_url.json")
-        found = json.loads(record or "null")
+        if record is None:
+            return None, False
+        found = json.loads(record)
     except (importlib.metadata.PackageNotFoundError, ValueError):
         return None
     if not isinstance(found, dict) or not isinstance(found.get("url"), str):

@@ -2,22 +2,21 @@
 # --build-arg EXTRAS=gpu-cuda13, or gpu for a driver of CUDA 12, adds recording and timing.
 FROM python:3.14-slim
 
-ARG EXTRAS=mcp
-# The user of the image owns what it writes to /work. Give it the IDs of the host user with
-# --build-arg USER_ID="$(id -u)" --build-arg GROUP_ID="$(id -g)" when these are not 1000.
-ARG USER_ID=1000
-ARG GROUP_ID=1000
-
 # g++ compiles the recorder at the first recording, and its binutils demangle the kernel names.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends g++ \
     && rm -rf /var/lib/apt/lists/*
 
+ARG EXTRAS=mcp
 COPY . /opt/lanescope
 RUN pip install --no-cache-dir "/opt/lanescope[${EXTRAS}]"
 
+# The user of the image owns what it writes to /work. Give it the IDs of the host user with
+# --build-arg USER_ID="$(id -u)" --build-arg GROUP_ID="$(id -g)" when these are not 1000.
+ARG USER_ID=1000
+ARG GROUP_ID=1000
 RUN (getent group "${GROUP_ID}" || groupadd --gid "${GROUP_ID}" lanescope) \
-    && useradd --uid "${USER_ID}" --gid "${GROUP_ID}" --create-home lanescope \
+    && useradd --non-unique --uid "${USER_ID}" --gid "${GROUP_ID}" --create-home lanescope \
     && mkdir /work /cache \
     && chown "${USER_ID}:${GROUP_ID}" /work /cache
 

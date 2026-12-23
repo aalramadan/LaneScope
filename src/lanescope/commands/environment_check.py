@@ -310,19 +310,20 @@ def ready_steps(checks: list[Check]) -> dict[str, bool]:
 
     gpu = state.get("NVIDIA driver") == OK and "GPU 0" in state
     base = present("Python", "NumPy")
+    # The state of nvcc covers NVRTC with ptxas, which build the recorder in its place.
     record = (
         base
         and gpu
         and present(
-            "g++", "nvcc", "ptxas", "NVRTC", "Compute Sanitizer library",
-            "Compute Sanitizer headers", "CUDA headers",
+            "g++", "nvcc", "Compute Sanitizer library", "Compute Sanitizer headers",
+            "CUDA headers",
         )
     )  # fmt: skip
     newer_tools = state.get("CUDA tools for the driver") == MISSING
     return {
         "record": record,
         "time": base and gpu and present("g++", "CUPTI", "CUDA headers", "CRT headers"),
-        "validate": record and not newer_tools and present("Nsight Compute"),
+        "validate": record and not newer_tools and present("NVRTC", "Nsight Compute"),
         "gui": base,
     }
 

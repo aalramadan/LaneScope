@@ -30,6 +30,8 @@ ZERO_COPY_KERNEL = "cp_async_16_zeros"
 HALF_LINE_COPY_KERNEL = "cp_async_16_half_lines"
 HALF_LINE_OFFSETS = (0, 32, 64, 96)
 ATOMIC_KERNELS = ("shared_atomic_add", "shared_atomic_cas", "global_atomic_add")
+# atomicAdd(&word, 1) on shared memory, which compiles to ATOMS.POPC.INC.
+ATOMIC_INCREMENT_KERNEL = "shared_atomic_increment"
 # The global buffer starts at zero, the store cases write lane numbers below 64, and the
 # atomic cases add lane numbers to it a few hundred times at most. No loaded word, nor the
 # XOR of the words of one load, can therefore equal the sink.
@@ -244,17 +246,7 @@ def instruction_cases() -> list[Case]:
 
 def atomic_cases() -> list[Case]:
     """Return every shared and global atomic case in launch order."""
-    patterns = {
-        "contiguous": (_lanes(lambda lane: 4 * lane), ALL),
-        "stride-8": (_lanes(lambda lane: 8 * lane), ALL),
-        "stride-128": (_lanes(lambda lane: 128 * lane), ALL),
-        "same-word": ((0,) * WARP_SIZE, ALL),
-        "pairs": (_lanes(lambda lane: 4 * (lane // 2)), ALL),
-        "fours": (_lanes(lambda lane: 4 * (lane // 4)), ALL),
-        "halves-same-word": (_lanes(lambda lane: 0 if lane < 16 else 16), ALL),
-        "half-warp-stride-128": (_lanes(lambda lane: 128 * lane), 0x0000FFFF),
-        "even-lanes-same-word": ((0,) * WARP_SIZE, 0x55555555),
-    }
+    patterns = _atomic_patterns()
     return [
         Case(
             f"{kernel.replace('_', '-')}-{name}",
@@ -268,6 +260,20 @@ def atomic_cases() -> list[Case]:
         for kernel in ATOMIC_KERNELS
         for name, (offsets, mask) in patterns.items()
     ]
+
+
+def _atomic_patterns() -> dict[str, tuple[tuple[int, ...], int]]:
+    return {
+        "contiguous": (_lanes(lambda lane: 4 * lane), ALL),
+        "stride-8": (_lanes(lambda lane: 8 * lane), ALL),
+        "stride-128": (_lanes(lambda lane: 128 * lane), ALL),
+        "same-word": ((0,) * WARP_SIZE, ALL),
+        "pairs": (_lanes(lambda lane: 4 * (lane // 2)), ALL),
+        "fours": (_lanes(lambda lane: 4 * (lane // 4)), ALL),
+        "halves-same-word": (_lanes(lambda lane: 0 if lane < 16 else 16), ALL),
+        "half-warp-stride-128": (_lanes(lambda lane: 128 * lane), 0x0000FFFF),
+        "even-lanes-same-word": ((0,) * WARP_SIZE, 0x55555555),
+    }
 
 
 def half_line_copy_cases() -> list[Case]:
@@ -289,6 +295,32 @@ def half_line_copy_cases() -> list[Case]:
         )
         for layout, offsets in rows.items()
         for offset in HALF_LINE_OFFSETS
+    ]
+
+
+def atomic_increment_cases() -> list[Case]:
+    """Return the shared atomic increment cases: the atomic patterns and histogram bins."""
+    patterns = _atomic_patterns() | {
+        "bins-8-words": (_lanes(lambda lane: 4 * (lane % 8)), ALL),
+        "bins-4-same-bank": (_lanes(lambda lane: 128 * (lane % 4)), ALL),
+        "bins-16-same-bank-pairs": (_lanes(lambda lane: 128 * (lane // 2)), ALL),
+    }
+    rng = random.Random("increment-bins")
+    for bins in (4, 16, 64, 256):
+        for index in range(2):
+            units = [rng.randrange(bins) for _ in range(WARP_SIZE)]
+            patterns[f"bins-{bins}-random-{index}"] = (tuple(4 * unit for unit in units), ALL)
+    return [
+        Case(
+            f"shared-atomic-increment-{name}",
+            Space.SHARED,
+            Kind.ATOMIC,
+            4,
+            offsets,
+            mask,
+            ATOMIC_INCREMENT_KERNEL,
+        )
+        for name, (offsets, mask) in patterns.items()
     ]
 
 
@@ -320,6 +352,7 @@ def launch_groups(random_count: int = 0, seed: int = 0) -> list[tuple[str, list[
         ("ldmatrix and cp.async launches", instruction_cases()),
         ("atomic launches", atomic_cases()),
         ("cp.async launches that read half lines", half_line_copy_cases()),
+        ("atomic increment launches", atomic_increment_cases()),
     ]
     if random_count:
         groups += [
@@ -781,6 +814,16 @@ extern "C" __global__ void shared_atomic_cas(
     if ((mask >> lane) & 1u) {
         unsigned* word = reinterpret_cast<unsigned*>(smem + offsets.value[lane]);
         if (atomicCAS(word, lane, lane + 1) == sink) asm volatile("trap;");
+    }
+}
+
+extern "C" __global__ void shared_atomic_increment(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<unsigned*>(smem + offsets.value[lane]), 1u);
     }
 }
 

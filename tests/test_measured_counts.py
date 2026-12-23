@@ -186,7 +186,8 @@ def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
 # their turns changes from run to run. Nsight Compute 2026.4.1.3 counted the groups
 # line-offsets and line-offsets-ignore-src, 16-byte copies past L1 whose lanes read parts of
 # several global lines from every 16-byte offset of a line, triton-prologue, two copies of
-# the prologue of examples/triton_matmul.py, and the bench cases of half-line-copies.
+# the prologue of examples/triton_matmul.py, and the bench cases of half-line-copies and of
+# atomic-increments, the ATOMS.POPC.INC that atomicAdd(&word, 1) compiles to.
 RTX_5070 = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
 )
@@ -250,6 +251,11 @@ RTX_5070_KNOWN_MISSES = (
 def test_rtx_5070_measurements_cover_every_half_line_copy_case():
     measured = {name for group, name, *_ in RTX_5070["cases"] if group == "half-line-copies"}
     assert measured == {case.name for case in calibration.half_line_copy_cases()}
+
+
+def test_rtx_5070_measurements_cover_every_atomic_increment_case():
+    measured = {name for group, name, *_ in RTX_5070["cases"] if group == "atomic-increments"}
+    assert measured == {case.name for case in calibration.atomic_increment_cases()}
 
 
 def rtx_5070_cases():

@@ -192,6 +192,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         + calibration.instruction_cases()
         + calibration.atomic_cases()
         + calibration.half_line_copy_cases()
+        + calibration.atomic_increment_cases()
     )
     random = (
         calibration.random_cases(3, 4)
@@ -206,6 +207,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         len(calibration.instruction_cases()),
         len(calibration.atomic_cases()),
         len(calibration.half_line_copy_cases()),
+        len(calibration.atomic_increment_cases()),
         3,
         3,
         3,
@@ -349,3 +351,25 @@ def test_half_line_copies_cover_each_offset_with_every_lane_on_distinct_rows():
 def test_only_half_line_copies_take_a_line_offset():
     others = [case for case in calibration.launch_order_cases(300, 5) if case.line_offset]
     assert {case.kernel for case in others} == {calibration.HALF_LINE_COPY_KERNEL}
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_atomic_increment_kernel_keeps_one_shared_increment(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_89", TOOLS))
+    functions = _sass_opcodes(cubin)
+    kernel = calibration.ATOMIC_INCREMENT_KERNEL
+    memory = [op for op in functions[kernel] if op.split(".")[0] in MEMORY_OPCODES]
+    assert memory == ["ATOMS.POPC.INC.32"]
+
+
+def test_atomic_increment_cases_spread_aligned_words_over_bins():
+    cases = calibration.atomic_increment_cases()
+    assert {case.kernel for case in cases} == {calibration.ATOMIC_INCREMENT_KERNEL}
+    for case in cases:
+        assert case.space == Space.SHARED and case.kind == Kind.ATOMIC and case.width == 4
+        assert all(o % 4 == 0 and o + 4 <= calibration.SHARED_BYTES for o in case.offsets)
+    shared_words = [len(set(case.offsets)) for case in cases if case.mask == calibration.ALL]
+    assert min(shared_words) == 1 and max(shared_words) > 16

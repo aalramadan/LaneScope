@@ -558,6 +558,22 @@ def test_shared_atomics_take_a_wavefront_for_every_lane_on_one_bank(
     assert (result.wavefronts, result.ideal) == (wavefronts, ideal)
 
 
+# Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070 for atomicAdd(&word, 1).
+@pytest.mark.parametrize(
+    ("addresses", "wavefronts"),
+    [
+        ([0] * WARP_SIZE, 1),
+        ([4 * (lane // 4) for lane in range(WARP_SIZE)], 1),
+        ([128 * (lane % 4) for lane in range(WARP_SIZE)], 4),
+        ([128 * (lane // 2) for lane in range(WARP_SIZE)], 16),
+        ([128 * lane for lane in range(WARP_SIZE)], 32),
+    ],
+)
+def test_shared_increments_serve_lanes_on_one_word_together(addresses, wavefronts):
+    result = shared_memory.analyze(addresses, 4, atomic=True, opcode="ATOMS.POPC.INC.32")
+    assert (result.wavefronts, result.ideal) == (wavefronts, 1)
+
+
 @pytest.mark.parametrize(
     ("rows", "sources", "wavefronts"),
     [

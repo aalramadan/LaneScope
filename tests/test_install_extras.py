@@ -1,4 +1,5 @@
 import pathlib
+import tomllib
 
 import pytest
 
@@ -59,15 +60,40 @@ def test_the_gpu_extra_follows_the_cuda_version_of_the_driver(version, extra):
     assert install_extras.gpu_extra(version) == extra
 
 
+@pytest.mark.parametrize(("version", "release"), [(13000, "13.0"), (13010, "13.1")])
+def test_a_driver_before_the_release_of_gpu_cuda13_takes_the_tools_of_its_own_release(
+    monkeypatch, version, release
+):
+    monkeypatch.setattr(install_extras, "driver_version", lambda: version)
+    assert install_extras.gpu_install_command() == (
+        f'pip install "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]=={release}.*" '
+        '"nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"'
+    )
+
+
+def test_the_release_of_gpu_cuda13_is_the_one_that_pyproject_pins():
+    project = tomllib.loads((CLONE / "pyproject.toml").read_text())["project"]
+    major, minor = (
+        install_extras.GPU_CUDA13_RELEASE // 1000,
+        install_extras.GPU_CUDA13_RELEASE % 1000 // 10,
+    )
+    pins = [
+        line
+        for line in project["optional-dependencies"]["gpu-cuda13"]
+        if line.startswith("cuda-toolkit")
+    ]
+    assert [line.partition("==")[2] for line in pins] == [f"{major}.{minor}.*"]
+
+
 def test_the_gpu_install_command_names_the_extra_of_the_local_driver(monkeypatch, from_git):
-    monkeypatch.setattr(install_extras, "driver_version", lambda: 13010)
+    monkeypatch.setattr(install_extras, "driver_version", lambda: 13020)
     assert install_extras.gpu_install_command() == f'pip install "lanescope[gpu-cuda13] @ {GIT}"'
     monkeypatch.setattr(install_extras, "driver_version", lambda: None)
     assert install_extras.gpu_install_command() == f'pip install "lanescope[gpu] @ {GIT}"'
 
 
 def test_missing_cuda_tools_name_the_extra_of_the_local_driver(monkeypatch, from_git, tmp_path):
-    monkeypatch.setattr(install_extras, "driver_version", lambda: 13010)
+    monkeypatch.setattr(install_extras, "driver_version", lambda: 13020)
     tools = toolchain.Toolchain(
         sanitizer_include=tmp_path, sanitizer_lib=tmp_path, cuda_include=tmp_path, ptxas=None,
         nvcc=None, nvrtc=None, ncu=None, nvdisasm=None, compiler=tmp_path,
@@ -78,7 +104,7 @@ def test_missing_cuda_tools_name_the_extra_of_the_local_driver(monkeypatch, from
 
 
 def test_a_recording_without_nvdisasm_names_the_extra_of_the_local_driver(monkeypatch, from_git):
-    monkeypatch.setattr(install_extras, "driver_version", lambda: 13010)
+    monkeypatch.setattr(install_extras, "driver_version", lambda: 13020)
     note = capture.missing_disassembler_note()
     assert note.startswith("nvdisasm was not found, therefore the traces carry no source lines")
     assert note.endswith(f'Run pip install "lanescope[gpu-cuda13] @ {GIT}" to add it.')

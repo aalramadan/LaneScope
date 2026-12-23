@@ -11,7 +11,11 @@ from lanescope.cuda.toolchain import Toolchain
 
 CLONE = pathlib.Path(__file__).resolve().parent.parent
 GPU = environment_check.Gpu(0, "NVIDIA GeForce RTX 5070 Laptop GPU", "12.0")
-CUDA_13_DRIVER = environment_check.DriverFacts(13010, (GPU,))
+CUDA_13_DRIVER = environment_check.DriverFacts(13020, (GPU,))
+TOOLS_OF_CUDA_13_1 = (
+    'pip install "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]==13.1.*" '
+    '"nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"'
+)
 NO_DRIVER = environment_check.DriverFacts(None, (), "cannot load the CUDA driver libcuda.so.1")
 
 
@@ -73,10 +77,10 @@ def test_doctor_on_a_complete_machine_finds_every_tool_and_can_run_every_step(ma
     out = capsys.readouterr().out
     lines = lines_by_item(out)
     assert lines["GPU 0"] == ("ok", "NVIDIA GeForce RTX 5070 Laptop GPU, compute capability 12.0")
-    assert lines["NVIDIA driver"][1].endswith("CUDA 13.1")
+    assert lines["NVIDIA driver"][1].endswith("CUDA 13.2")
     for item in ("ptxas", "NVRTC", "CUPTI", "CRT headers", "Nsight Compute", "g++"):
         assert lines[item][0] == "ok"
-    assert lines["CUDA tools for the driver"][1].endswith("tools of CUDA 13.0, driver of CUDA 13.1")
+    assert lines["CUDA tools for the driver"][1].endswith("tools of CUDA 13.0, driver of CUDA 13.2")
     assert out.splitlines()[-1] == "This machine can run lanescope record, time, validate, and gui."
 
 
@@ -167,9 +171,14 @@ def test_doctor_takes_nvrtc_with_ptxas_in_place_of_nvcc(machine, tmp_path, capsy
 @pytest.mark.parametrize(
     ("driver_version", "tools_version", "state", "ending"),
     [
-        (13010, (12, 8), "warning", '(fix: pip install ".[gpu-cuda13]")'),
+        (13020, (12, 8), "warning", '(fix: pip install ".[gpu-cuda13]")'),
+        (13010, (12, 8), "warning", f"(fix: {TOOLS_OF_CUDA_13_1})"),
+        (13010, (13, 2), "missing", "newer than the driver of CUDA 13.1 (fix: update the NVIDIA "
+         f"driver, or run {TOOLS_OF_CUDA_13_1} and set LANESCOPE_USE_WHEELS=1 to use the CUDA "
+         "wheels)"),
         (12080, (13, 0), "missing", "newer than the driver of CUDA 12.8 (fix: update the NVIDIA "
-         "driver, or set LANESCOPE_USE_WHEELS=1 to use the CUDA wheels)"),
+         'driver, or run pip install ".[gpu]" and set LANESCOPE_USE_WHEELS=1 to use the CUDA '
+         "wheels)"),
         (12080, (12, 4), "ok", "tools of CUDA 12.4, driver of CUDA 12.8"),
     ],
 )  # fmt: skip

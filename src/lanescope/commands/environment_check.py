@@ -14,7 +14,7 @@ import numpy as np
 from lanescope import demos, kernel_names
 from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, DriverError, version_text
-from lanescope.cuda.install_extras import CUDA_13, gpu_extra, install_command
+from lanescope.cuda.install_extras import CUDA_13, install_command, tools_install_command
 from lanescope.cuda.nvrtc import CompileError
 from lanescope.cuda.toolchain import Toolchain, cache_folder, find_toolchain
 from lanescope.model.counters import count_instructions
@@ -200,7 +200,7 @@ def environment_checks(
     tools: Toolchain, driver: DriverFacts, tool_versions: dict[str, tuple[int, int]]
 ) -> list[Check]:
     """Return one check per item that recording, timing, validating, and the GUI need."""
-    cuda_fix = install_command(gpu_extra(driver.version))
+    cuda_fix = tools_install_command(driver.version)
     python = ".".join(map(str, sys.version_info[:3]))
     checks = [
         Check("Python", OK, python)
@@ -441,12 +441,13 @@ def _versions_check(driver_version: int | None, versions: dict[str, tuple[int, i
             item,
             MISSING,
             f"{_listed(newer)} of CUDA {_version(newest)}, newer than the {driver}",
-            "update the NVIDIA driver, or set LANESCOPE_USE_WHEELS=1 to use the CUDA wheels",
+            f"update the NVIDIA driver, or run {tools_install_command(driver_version)} and set "
+            "LANESCOPE_USE_WHEELS=1 to use the CUDA wheels",
         )
     span = _version(oldest) if oldest == newest else f"{_version(oldest)} to {_version(newest)}"
     found = f"tools of CUDA {span}, {driver}"
     if driver_version >= CUDA_13 and oldest[0] < 13:
-        return Check(item, WARNING, found, install_command("gpu-cuda13"))
+        return Check(item, WARNING, found, tools_install_command(driver_version))
     return Check(item, OK, found)
 
 

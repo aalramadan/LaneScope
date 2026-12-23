@@ -7,19 +7,35 @@ import urllib.parse
 import lanescope
 from lanescope.cuda.driver import driver_version
 
-# A driver of this CUDA version or later takes the CUDA 13 tools of the gpu-cuda13 extra.
 CUDA_13 = 13000
+# The CUDA version of the tools that the gpu-cuda13 extra pins, too new for an older driver.
+GPU_CUDA13_RELEASE = 13020
 REPOSITORY = "https://github.com/aalramadan/LaneScope.git"
 
 
 def gpu_extra(version: int | None) -> str:
-    """Return the extra whose CUDA tools suit a driver of this CUDA version, such as 13010."""
+    """Return the extra whose CUDA tools have the major version of a driver, such as 13010."""
     return "gpu-cuda13" if (version or 0) >= CUDA_13 else "gpu"
 
 
 def gpu_install_command() -> str:
     """Return the pip command that adds the CUDA tools that suit the driver of this machine."""
-    return install_command(gpu_extra(driver_version()))
+    return tools_install_command(driver_version())
+
+
+def tools_install_command(version: int | None) -> str:
+    """Return the pip command that adds the CUDA tools that suit a driver of this CUDA version.
+
+    A driver of CUDA 13 that is older than the tools of gpu-cuda13 takes those of its release.
+    """
+    if version is not None and CUDA_13 <= version < GPU_CUDA13_RELEASE:
+        release = f"{version // 1000}.{version % 1000 // 10}"
+        # nvdisasm has no wheel before CUDA 13.2 and runs without the driver.
+        return (
+            f'pip install "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]=={release}.*" '
+            '"nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"'
+        )
+    return install_command(gpu_extra(version))
 
 
 def install_command(extra: str) -> str:

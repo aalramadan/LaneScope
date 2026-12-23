@@ -99,6 +99,7 @@ class RowShapes:
         self.bypass = flags(lambda code: _BYPASS in code)
         self.swap = flags(lambda code: shared_memory._SWAP_SUFFIX in code)
         self.increment = flags(lambda code: shared_memory._INCREMENT_SUFFIX in code)
+        self.spin = flags(lambda code: shared_memory._SPIN_SUFFIX in code)
         self.matrices = np.select(
             [flags(lambda code: code.endswith(".4")), flags(lambda code: code.endswith(".2"))],
             [4, 2],
@@ -160,9 +161,11 @@ class RowShapes:
     def counts_by_banks(self) -> bool:
         """Return whether bank_counts counts every row.
 
-        That holds for plain, atomic, and matrix accesses of four bytes or more on shared memory.
+        That holds for plain, atomic, and matrix accesses of four bytes or more on shared memory,
+        but for the compare-and-swaps of spin loops, which count lines.
         """
-        plain = (self.distinct | self.atomic | self.matrix) & (self.width >= WORD_BYTES)
+        atomic = self.atomic & ~self.spin
+        plain = (self.distinct | atomic | self.matrix) & (self.width >= WORD_BYTES)
         return bool(plain.all())
 
     def bank_counts(self, addresses: np.ndarray) -> RowCounts:
@@ -286,7 +289,12 @@ class RowShapes:
                 lambda at: _bank_counts(addresses[at], active[at], width[at]),
             ),
             (
-                self.atomic,
+                self.atomic & self.spin,
+                _CHUNK_ROWS,
+                lambda at: _spin_counts(addresses[at], active[at], width[at]),
+            ),
+            (
+                self.atomic & ~self.spin,
                 _CHUNK_ROWS,
                 lambda at: _atomic_counts(
                     addresses[at], active[at], width[at], self.swap[at], self.increment[at]
@@ -459,6 +467,21 @@ def _atomic_counts(
         at = np.flatnonzero(increment == merged)
         found[:, at] = _bank_counts(addresses[at], active[at], width[at], True, merged)
     found[[0, 1, 3]] *= np.where(swap, 2, 1)
+    found[2] = np.maximum(found[0] - found[1], 0)
+    return found
+
+
+def _spin_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray) -> np.ndarray:
+    # Each line of the words of a group of lanes takes a wavefront in each of two passes, and
+    # a 64-bit access groups its lanes by half-warp.
+    found = np.zeros((4, width.size), dtype=np.int64)
+    half = ((width > WORD_BYTES)[:, None] & (_LANES >= WARP_SIZE // 2)).astype(np.uint64)
+    lines = addresses // np.uint64(WAVEFRONT_BYTES) * np.uint64(2) + half
+    keys = np.sort(np.where(active, lines, _NO_WORD), axis=1)
+    distinct = keys != _NO_WORD
+    distinct[:, 1:] &= keys[:, 1:] != keys[:, :-1]
+    found[0] = 2 * distinct.sum(axis=1)
+    found[1] = 2 * -(-active.sum(axis=1) * width // WAVEFRONT_BYTES)
     found[2] = np.maximum(found[0] - found[1], 0)
     return found
 

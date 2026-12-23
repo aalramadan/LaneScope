@@ -22,6 +22,7 @@ OPCODES = {
     0x70: "ATOMS.CAS",
     0x80: "ATOMS.CAS.64",
     0x90: "ATOMS.POPC.INC.32",
+    0x98: "ATOMS.CAST.SPIN.64",
     0xA0: "LDS.128",
 }
 COPY_OPCODES = {
@@ -378,7 +379,8 @@ def test_bank_counts_of_a_moved_layout_equal_the_counts_of_its_addresses(arch):
     trace = generated_trace(5, arch)
     shapes = batch_counts.RowShapes(trace)
     plain = (shapes.distinct | shapes.atomic | shapes.matrix) & (shapes.width >= 4)
-    rows = trace.select(np.flatnonzero(plain))
+    assert not batch_counts.RowShapes(trace.select(np.flatnonzero(plain))).counts_by_banks
+    rows = trace.select(np.flatnonzero(plain & ~shapes.spin))
     shapes = batch_counts.RowShapes(rows)
     assert shapes.counts_by_banks
     units = rows.addr // np.uint64(16)

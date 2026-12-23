@@ -342,6 +342,48 @@ def test_opcodes_keep_shared_atomics_for_their_counting_rule():
     assert line_info.opcodes(listing) == {"k": {0x40: "ATOMS.CAS"}}
 
 
+# The loops of shared atomicAdd on a float and a double for sm_120, as NVRTC 13.1 compiles
+# them. The first loads through another register than it swaps through.
+SPIN_LISTING = """
+.text.k:
+        /*0120*/                   IADD R4, R0, UR4 ;
+.L_x_2:
+        /*0130*/                   LDS R2, [R0+UR4] ;
+        /*0140*/                   FADD R3, R2, 1 ;
+        /*0150*/                   ATOMS.CAST.SPIN P0, [R4], R2, R3 ;
+        /*0160*/              @!P0 BRA `(.L_x_2) ;
+        /*0170*/                   LDS.64 R4, [R3+0x10] ;
+        /*0180*/                   DADD R6, R4, 1 ;
+        /*0190*/                   ATOMS.CAST.SPIN.64 P0, [R3+0x10], R4, R6 ;
+        /*01a0*/              @!P0 BRA `(.L_x_2) ;
+"""
+
+
+def test_spin_loads_pair_each_compare_and_swap_loop_with_the_load_of_its_word():
+    assert line_info.spin_loads(SPIN_LISTING) == {"k": {0x150: 0x130, 0x190: 0x170}}
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        ".L_x_3:\n",
+        "        /*0144*/              @P1 BRA `(.L_x_2) ;\n",
+        "        /*0144*/                   FADD R2, R2, 1 ;\n",
+        "        /*0144*/                   LDS R6, [R5] ;\n",
+    ],
+)
+def test_spin_loads_leave_out_a_loop_whose_load_may_differ_in_lanes_or_value(between):
+    listing = SPIN_LISTING.replace("        /*0150*/", between + "        /*0150*/")
+    assert line_info.spin_loads(listing) == {"k": {0x190: 0x170}}
+
+
+def test_spin_loads_leave_out_a_guarded_compare_and_swap_and_a_load_of_another_width():
+    listing = SPIN_LISTING.replace("   ATOMS.CAST.SPIN P0", "@P2 ATOMS.CAST.SPIN P0").replace(
+        "LDS.64 R4", "LDS R4"
+    )
+    assert line_info.spin_loads(listing) == {"k": {}}
+
+
 # Cut from the CUB merge sort of CCCL 3.7.0 for sm_120, with /opt/cccl for its folder.
 MERGE_SORT_LISTING = (pathlib.Path(__file__).parent / "data" / "merge_sort_listing.txt").read_text()
 MERGE_SORT_KERNEL = "/opt/cccl/cub/cub/device/dispatch/kernels/kernel_merge_sort.cuh"

@@ -479,6 +479,36 @@ def test_import_warns_about_records_files_shorter_than_their_description(tmp_pat
     assert len(Trace.load(path)) == 2
 
 
+def test_import_adds_a_compare_and_swap_after_each_load_of_its_spin_loop(tmp_path, monkeypatch):
+    # The recorder never sees ATOMS.CAST.SPIN, which runs once after each run of its load.
+    same_word, first_half = [0] * WARP_SIZE, [8 * lane for lane in range(WARP_SIZE)]
+    rows = [
+        row(0x130, same_word),
+        row(0x130, same_word, mask=0xFFFFFFFE),
+        row(0x170, first_half, width=8, mask=0x0000FFFF),
+        row(0x200, same_word, kind=Kind.STORE),
+    ]
+    write_launch(tmp_path, 0, rows, module=0)
+    (tmp_path / "module-0.cubin").write_bytes(b"cubin")
+    listing = (
+        ".text.k:\n"
+        "        /*0130*/ LDS R2, [R4] ;\n"
+        "        /*0140*/ FADD R3, R2, 1 ;\n"
+        "        /*0150*/ ATOMS.CAST.SPIN P0, [R4], R2, R3 ;\n"
+        "        /*0170*/ LDS.64 R4, [R3] ;\n"
+        "        /*0190*/ ATOMS.CAST.SPIN.64 P0, [R3], R4, R6 ;\n"
+    )
+    monkeypatch.setattr(capture.line_info, "module_listing", lambda *_: listing)
+    (path,) = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    trace = Trace.load(path)
+    assert trace.pc.tolist() == [0x130, 0x150, 0x130, 0x150, 0x170, 0x190, 0x200]
+    assert trace.kind.tolist() == [Kind.LOAD, Kind.ATOMIC] * 3 + [Kind.STORE]
+    assert trace.mask[1::2][:3].tolist() == [0xFFFFFFFF, 0xFFFFFFFE, 0x0000FFFF]
+    assert trace.width.tolist() == [4, 4, 4, 4, 8, 8, 4]
+    np.testing.assert_array_equal(trace.addr[5], trace.addr[4])
+    assert trace.opcode(0x190) == "ATOMS.CAST.SPIN.64"
+
+
 def test_records_inside_the_kernel_keep_their_lines_when_another_lies_outside(
     tmp_path, monkeypatch
 ):

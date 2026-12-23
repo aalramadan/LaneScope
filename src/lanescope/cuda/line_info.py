@@ -4,6 +4,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import typing
 from collections.abc import Collection, Sequence
 
 SECTION = re.compile(r"^\.text\.(?P<name>\S+):\s*$")
@@ -14,6 +15,19 @@ OPCODE = re.compile(
 )
 # Instructions whose wavefronts follow rules of their own, beyond those of their width.
 RULE_OPCODES = ("LDSM", "STSM", "LDGSTS", "ATOMS")
+CODE = re.compile(
+    r"^\s*/\*(?P<offset>[0-9a-f]{4,})\*/\s+(?P<guard>@!?U?P\w+\s+)?"
+    r"(?P<opcode>[A-Z][\w.]*)\s*(?P<operands>[^;]*);"
+)
+LABEL = re.compile(r"^\.L\w*:")
+# The compare-and-swap of the loop of a shared atomic that the GPU lacks, such as atomicAdd on
+# floats, which the Compute Sanitizer reports to no patch.
+SPIN_OPCODE = "ATOMS.CAST.SPIN"
+# Instructions that end the run of lanes from a load to the compare-and-swap of its loop.
+CONTROL_OPCODES = frozenset(
+    {"BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "BSSY", "BSYNC"}
+    | {"WARPSYNC", "BREAK", "KILL", "BPT", "BAR"}
+)
 # Sources larger than this are no kernel files worth carrying in a trace.
 MAX_SOURCE_BYTES = 1 << 20
 # Line tables name any file the compiler read. Only absolute paths of source files
@@ -92,6 +106,70 @@ def opcodes(listing: str) -> dict[str, dict[int, str]]:
             if code["opcode"].split(".")[0] in RULE_OPCODES:
                 current[int(code["offset"], 16)] = code["opcode"]
     return functions
+
+
+def spin_loads(listing: str) -> dict[str, dict[int, int]]:
+    """Return the offset of the load that each ATOMS.CAST.SPIN swaps against, for each function.
+
+    ptxas writes such a loop for one atomic on one address, with the loaded value as the
+    expected one. The pair holds only where every lane that runs the load runs the
+    compare-and-swap next: no label, branch, guard, or write of the loaded value lies between.
+    """
+    functions: dict[str, dict[int, int]] = {}
+    current: dict[int, int] | None = None
+    load: _Load | None = None
+    for text in listing.splitlines():
+        if section := SECTION.match(text):
+            current, load = functions.setdefault(section["name"], {}), None
+        elif LABEL.match(text):
+            load = None
+        elif current is not None and (code := CODE.match(text)):
+            opcode, guard = code["opcode"], code["guard"]
+            operands = [part.strip() for part in code["operands"].split(",")]
+            if opcode.startswith(SPIN_OPCODE):
+                if (
+                    load
+                    and not guard
+                    and operands[2:3] == [load.value]
+                    and _size(opcode) == load.size
+                ):
+                    current[int(code["offset"], 16)] = load.offset
+                load = None
+            elif opcode.split(".")[0] == "LDS" and len(operands) == 2 and not guard:
+                size = _size(opcode)
+                load = _Load(
+                    int(code["offset"], 16), operands[0], size, _registers(operands[0], size)
+                )
+            elif opcode.split(".")[0] in CONTROL_OPCODES or opcode.startswith("LDS"):
+                load = None
+            elif load and _registers(operands[0], _size(opcode)) & load.registers:
+                load = None
+    return functions
+
+
+class _Load(typing.NamedTuple):
+    offset: int
+    value: str
+    size: str
+    registers: set[str]
+
+
+def _size(opcode: str) -> str:
+    sizes = re.findall(r"\.(U8|S8|U16|S16|64|128)\b", opcode)
+    if sizes:
+        return sizes[-1]
+    # Double-precision instructions and wide multiplies write a register pair.
+    return "64" if opcode.startswith("D") or ".WIDE" in opcode else "32"
+
+
+def _registers(operand: str, size: str) -> set[str]:
+    """Return the registers that an operand names, with the whole span of a wide destination."""
+    words = {"64": 2, "128": 4}.get(size, 1)
+    return {
+        f"{kind}{int(number) + word}"
+        for kind, number in re.findall(r"\b(U?R)(\d+)\b", operand)
+        for word in range(words)
+    }
 
 
 def function_symbols(cubin: bytes) -> dict[str, int]:

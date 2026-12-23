@@ -32,6 +32,8 @@ HALF_LINE_OFFSETS = (0, 32, 64, 96)
 ATOMIC_KERNELS = ("shared_atomic_add", "shared_atomic_cas", "global_atomic_add")
 # atomicAdd(&word, 1) on shared memory, which compiles to ATOMS.POPC.INC.
 ATOMIC_INCREMENT_KERNEL = "shared_atomic_increment"
+# atomicAdd on shared floats and doubles, which loops on a load and ATOMS.CAST.SPIN, by width.
+SPIN_ATOMIC_KERNELS = {"shared_atomic_add_float": 4, "shared_atomic_add_double": 8}
 # The global buffer starts at zero, the store cases write lane numbers below 64, and the
 # atomic cases add lane numbers to it a few hundred times at most. No loaded word, nor the
 # XOR of the words of one load, can therefore equal the sink.
@@ -324,6 +326,26 @@ def atomic_increment_cases() -> list[Case]:
     ]
 
 
+def spin_atomic_cases() -> list[Case]:
+    """Return the cases of atomicAdd on shared floats and doubles, on the atomic patterns."""
+    patterns = _atomic_patterns() | {
+        "bins-4-same-bank": (_lanes(lambda lane: 128 * (lane % 4)), ALL),
+    }
+    return [
+        Case(
+            f"{kernel.replace('_', '-')}-{name}",
+            Space.SHARED,
+            Kind.ATOMIC,
+            width,
+            tuple(offset * width // 4 for offset in offsets),
+            mask,
+            kernel,
+        )
+        for kernel, width in SPIN_ATOMIC_KERNELS.items()
+        for name, (offsets, mask) in patterns.items()
+    ]
+
+
 def _instruction_kernels() -> list[tuple[str, Kind, int]]:
     # ldmatrix gives each lane the address of one 16-byte row, and cp.async writes shared memory.
     found = [(kernel, Kind.LOAD, 16) for kernel in LDMATRIX_KERNELS]
@@ -353,6 +375,7 @@ def launch_groups(random_count: int = 0, seed: int = 0) -> list[tuple[str, list[
         ("atomic launches", atomic_cases()),
         ("cp.async launches that read half lines", half_line_copy_cases()),
         ("atomic increment launches", atomic_increment_cases()),
+        ("float and double atomic launches", spin_atomic_cases()),
     ]
     if random_count:
         groups += [
@@ -824,6 +847,26 @@ extern "C" __global__ void shared_atomic_increment(
     const unsigned lane = threadIdx.x;
     if ((mask >> lane) & 1u) {
         atomicAdd(reinterpret_cast<unsigned*>(smem + offsets.value[lane]), 1u);
+    }
+}
+
+extern "C" __global__ void shared_atomic_add_float(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<float*>(smem + offsets.value[lane]), 1.0f);
+    }
+}
+
+extern "C" __global__ void shared_atomic_add_double(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<double*>(smem + offsets.value[lane]), 1.0);
     }
 }
 

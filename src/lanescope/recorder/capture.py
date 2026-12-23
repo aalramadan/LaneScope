@@ -16,7 +16,7 @@ import numpy as np
 
 from lanescope.cuda import install_extras, line_info
 from lanescope.recorder.build import RecorderBuild
-from lanescope.trace import WARP_SIZE, WIDTHS, Trace
+from lanescope.trace import WARP_SIZE, WIDTHS, Kind, Space, Trace
 
 RECORD_DTYPE = np.dtype(
     [
@@ -45,13 +45,15 @@ PROCESS_BYTES = 1 << 23
 # would import the main script of the caller in each worker, which runs a script without a
 # __main__ guard again.
 IMPORT_WORKER = (sys.executable, "-m", "lanescope.recorder.import_worker")
-# The source lines, the origins of inlined instructions, and the counted opcodes of each
-# kernel of a module.
+# The source lines, the origins of inlined instructions, the counted opcodes, and the loads
+# of the compare-and-swap loops of each kernel of a module.
 ModuleLines = tuple[
     dict[str, line_info.FunctionLines],
     dict[str, line_info.FunctionLines],
     dict[str, dict[int, str]],
+    dict[str, dict[int, int]],
 ]
+TRACE_COLUMNS = tuple(field.name for field in dataclasses.fields(Trace) if field.name != "metadata")
 # The path of a saved trace, the module whose lines it took, and a warning about its launch.
 SavedTrace = tuple[pathlib.Path | None, pathlib.Path | None, str]
 # The files that a recording and its import write, which the next recording replaces.
@@ -537,10 +539,36 @@ def _module_listings(
             text = line_info.module_listing(disassemblers, cubin, kernels[cubin])
         except ValueError as error:
             return error
-        return line_info.parse_line_listing(text), line_info.origins(text), line_info.opcodes(text)
+        return (
+            line_info.parse_line_listing(text),
+            line_info.origins(text),
+            line_info.opcodes(text),
+            line_info.spin_loads(text),
+        )
 
     with concurrent.futures.ThreadPoolExecutor(min(len(kernels), os.cpu_count() or 1)) as pool:
         return dict(zip(kernels, pool.map(listing, kernels), strict=True))
+
+
+def _with_spin_swaps(trace: Trace, loads: dict[int, int]) -> Trace:
+    """Return the trace with a row of each ATOMS.CAST.SPIN after each row of its load.
+
+    The Compute Sanitizer reports no such compare-and-swap, but the lanes of each run of
+    its load run it next at the same addresses, as spin_loads finds.
+    """
+    swaps = {load: swap for swap, load in loads.items()}
+    rows = np.flatnonzero(np.isin(trace.pc, list(swaps)) & (trace.space == Space.SHARED))
+    if not rows.size:
+        return trace
+    added = {name: getattr(trace, name)[rows] for name in TRACE_COLUMNS}
+    added["pc"] = np.array([swaps[pc] for pc in added["pc"].tolist()], dtype=np.uint64)
+    added["kind"] = np.full(rows.size, Kind.ATOMIC)
+    # A stable sort puts each added row right after the row of its load.
+    order = np.argsort(np.concatenate([np.arange(len(trace)), rows]), kind="stable")
+    columns = {
+        name: np.concatenate([getattr(trace, name), added[name]])[order] for name in TRACE_COLUMNS
+    }
+    return Trace(**columns, metadata=trace.metadata)
 
 
 def save_trace(
@@ -575,12 +603,13 @@ def save_trace(
         module = None
     elif not isinstance(found := modules[module], ValueError):
         kernel = str(info.get("kernel", ""))
-        lines, inlined, codes = found
+        lines, inlined, codes, spins = found
         listed = kernel in codes
         data = line_info.metadata(lines.get(kernel, {}), inlined.get(kernel))
         if kernel_codes := codes.get(kernel):
             data["opcodes"] = {f"{offset:#x}": opcode for offset, opcode in kernel_codes.items()}
         trace = dataclasses.replace(trace, metadata=trace.metadata | data)
+        trace = _with_spin_swaps(trace, spins.get(kernel, {}))
     trace = dataclasses.replace(trace, metadata=trace.metadata | {"listing": listed})
     path = out_dir / f"trace-{number}.npz"
     trace.save(path)

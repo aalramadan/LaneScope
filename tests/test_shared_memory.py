@@ -574,6 +574,38 @@ def test_shared_increments_serve_lanes_on_one_word_together(addresses, wavefront
     assert (result.wavefronts, result.ideal) == (wavefronts, 1)
 
 
+# Words of one row of the spreading loop of cuFINUFFT 2.4 for float32, replayed alone.
+CUFINUFFT_SPIN_WORDS = [2790, 1910, 980, 2338, 2480, 1986, 1476, 2578, 1914, 1934, 824, 1578]
+CUFINUFFT_SPIN_WORDS += [760, 1928, 2070, 1394, 2608, 2618, 1868, 810, 1190, 1752, 1970, 1674]
+CUFINUFFT_SPIN_WORDS += [1018, 2336, 2756, 2102, 1458, 2716, 2702, 1718]
+
+
+# Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070 for one turn of the loop of a
+# shared atomicAdd on floats and doubles, in which one lane of each word succeeds per turn.
+@pytest.mark.parametrize(
+    ("addresses", "width", "wavefronts", "ideal"),
+    [
+        ([4 * lane for lane in range(WARP_SIZE)], 4, 2, 2),
+        ([0] * WARP_SIZE, 4, 2, 2),
+        ([0] * 3 + [None] * 29, 4, 2, 2),
+        ([4 * (lane // 4) for lane in range(WARP_SIZE)], 4, 2, 2),
+        ([128 * (lane % 4) for lane in range(WARP_SIZE)], 4, 8, 2),
+        ([4 * word for word in CUFINUFFT_SPIN_WORDS], 4, 52, 2),
+        ([8 * lane for lane in range(WARP_SIZE)], 8, 4, 4),
+        ([0] * WARP_SIZE, 8, 4, 4),
+        ([None] * 16 + [0] * 16, 8, 2, 2),
+        ([8 * (lane // 4) if lane % 4 else None for lane in range(WARP_SIZE)], 8, 4, 4),
+        ([8 * (lane // 4) if lane % 4 > 1 else None for lane in range(WARP_SIZE)], 8, 4, 2),
+    ],
+)
+def test_spin_compare_and_swaps_take_two_passes_over_each_line_of_their_words(
+    addresses, width, wavefronts, ideal
+):
+    opcode = "ATOMS.CAST.SPIN.64" if width == 8 else "ATOMS.CAST.SPIN"
+    result = shared_memory.analyze(addresses, width, atomic=True, opcode=opcode)
+    assert (result.wavefronts, result.ideal) == (wavefronts, ideal)
+
+
 @pytest.mark.parametrize(
     ("rows", "sources", "wavefronts"),
     [

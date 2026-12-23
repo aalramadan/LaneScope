@@ -193,6 +193,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         + calibration.atomic_cases()
         + calibration.half_line_copy_cases()
         + calibration.atomic_increment_cases()
+        + calibration.spin_atomic_cases()
     )
     random = (
         calibration.random_cases(3, 4)
@@ -208,6 +209,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         len(calibration.atomic_cases()),
         len(calibration.half_line_copy_cases()),
         len(calibration.atomic_increment_cases()),
+        len(calibration.spin_atomic_cases()),
         3,
         3,
         3,
@@ -373,3 +375,28 @@ def test_atomic_increment_cases_spread_aligned_words_over_bins():
         assert all(o % 4 == 0 and o + 4 <= calibration.SHARED_BYTES for o in case.offsets)
     shared_words = [len(set(case.offsets)) for case in cases if case.mask == calibration.ALL]
     assert min(shared_words) == 1 and max(shared_words) > 16
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_spin_atomic_kernels_keep_one_load_and_its_compare_and_swap(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_120", TOOLS))
+    functions = _sass_opcodes(cubin)
+    for kernel, width in calibration.SPIN_ATOMIC_KERNELS.items():
+        memory = [op for op in functions[kernel] if op.split(".")[0] in MEMORY_OPCODES]
+        suffix = ".64" if width == 8 else ""
+        assert memory == [f"LDS{suffix}", f"ATOMS.CAST.SPIN{suffix}"], kernel
+
+
+def test_spin_atomic_cases_use_words_of_their_width_inside_shared_memory():
+    cases = calibration.spin_atomic_cases()
+    assert {(case.kernel, case.width) for case in cases} == set(
+        calibration.SPIN_ATOMIC_KERNELS.items()
+    )
+    for case in cases:
+        assert case.space == Space.SHARED and case.kind == Kind.ATOMIC, case.name
+        assert all(
+            o % case.width == 0 and o + case.width <= calibration.SHARED_BYTES for o in case.offsets
+        ), case.name

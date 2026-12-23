@@ -14,6 +14,7 @@ import tempfile
 import time
 from typing import Any
 
+from lanescope import text_view
 from lanescope.tpu import chips, compiler_dumps, targets
 from lanescope.tpu.targets import Target, Value
 
@@ -175,7 +176,8 @@ def compile_target(
     names, takes_any = result["keywords"]
     unknown = sorted(({name for name, _ in choices} | set(fixed)) - set(names))
     if unknown and not takes_any:
-        raise ValueError(f"{target} takes no keyword {', '.join(unknown)}")
+        known = f". Its keywords are {text_view.listed(sorted(defaults))}" if defaults else ""
+        raise ValueError(f"{target} takes no keyword {', '.join(unknown)}{known}")
     grid = [
         params
         for params in targets.variants(choices, fixed)

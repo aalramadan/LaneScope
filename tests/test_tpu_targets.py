@@ -36,7 +36,7 @@ def test_a_colon_names_another_function(target_file):
 
 
 def test_a_missing_file_is_an_error(tmp_path):
-    with pytest.raises(ValueError, match="is no file"):
+    with pytest.raises(ValueError, match=r"is no file. Give FILE.py or FILE.py:FUNCTION"):
         targets.parse_target(str(tmp_path / "missing.py"))
 
 
@@ -64,7 +64,9 @@ def test_a_target_without_inputs_is_an_error(target_file):
 
 
 def test_a_target_without_the_function_is_an_error(target_file):
-    with pytest.raises(ValueError, match="defines no function absent"):
+    with pytest.raises(
+        ValueError, match=r"defines no function absent. Give one of its functions: kernel"
+    ):
         targets.load(Target(target_file, "absent"))
 
 

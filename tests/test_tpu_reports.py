@@ -266,3 +266,35 @@ def test_suggest_without_a_compiled_setting_says_so_in_place_of_the_table():
     assert "No setting compiles." in text
     assert "rank" not in text and "Time the best settings" not in text
     assert "bm=512 does not compile: ValueError" in text
+
+
+LONG_ERROR = "ValueError: " + "the block shape does not divide the array; " * 10 + "the end"
+
+
+def test_check_shows_the_whole_error():
+    compiled = _compiled(_variant(384, error=LONG_ERROR))
+
+    text = reports.check_report(compiled, lines=5)
+
+    assert f"does not compile: {LONG_ERROR}" in text
+
+
+def test_suggest_marks_a_cut_error_and_names_where_the_whole_one_is():
+    compiled = _compiled(_variant(256, 400), _variant(384, error=LONG_ERROR))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert f"bm=384 does not compile: {LONG_ERROR[:200]}…" in text
+    assert "--json keeps the whole errors." in text
+
+
+def test_time_marks_a_cut_error_and_names_where_the_whole_one_is():
+    timed = [
+        TimedVariant({"bm": 256}, "", 1.0, 2e-4, 1.9e-4),
+        TimedVariant({"bm": 384}, LONG_ERROR),
+    ]
+
+    text = reports.time_report(TARGET, "TPU v5 lite", timed, ["bm"], "the median of 3 samples")
+
+    assert f"bm=384 fails: {LONG_ERROR[:200]}…" in text
+    assert "--json keeps the whole errors." in text

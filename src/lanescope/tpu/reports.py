@@ -17,6 +17,8 @@ ESTIMATE_NOTE = (
     " most, and of limit its share of the VMEM limit."
 )
 ROLE_ORDER = ("input", "output", "scratch", "internal")
+SHOWN_ERROR = 200
+WHOLE_ERRORS = "--json keeps the whole errors."
 
 
 def check_report(compiled: CompiledTarget, lines: int) -> str:
@@ -26,7 +28,7 @@ def check_report(compiled: CompiledTarget, lines: int) -> str:
     if not variant.error:
         text[0] += f", compiled without a TPU in {variant.seconds:.1f} s"
     if variant.error:
-        return "\n".join([*text, failure(variant, compiled.chip)]) + "\n"
+        return "\n".join([*text, failure(variant, compiled.chip, cut=False)]) + "\n"
     text += _core_note(compiled.chip)
     text += [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
     if not variant.kernels:
@@ -102,12 +104,13 @@ def time_report(
     text += _table(rows)
     for variant in timed:
         if variant.error:
-            text.append(f"  {_setting(variant.params, names)} fails: {variant.error[:160]}")
+            text.append(f"  {_setting(variant.params, names)} fails: {_cut(variant.error)}")
         elif variant.output_differs:
             text.append(
                 f"  {_setting(variant.params, names)} differs from the current setting by up to"
                 f" {_share(variant.output_error)} of its largest value"
             )
+    text += _whole_errors([variant.error for variant in timed])
     text += _gap_lines(ran, names)
     return "\n".join(text) + "\n"
 
@@ -143,10 +146,10 @@ def _gap_lines(variants: list[CompiledVariant] | list[TimedVariant], names: list
     return text
 
 
-def failure(variant: CompiledVariant, chip: chips.Chip) -> str:
+def failure(variant: CompiledVariant, chip: chips.Chip, cut: bool = True) -> str:
     """Say why a setting does not compile, in one line."""
     if not variant.overflows_vmem:
-        return f"does not compile: {printable(variant.error[:200])}"
+        return f"does not compile: {_cut(variant.error) if cut else printable(variant.error)}"
     need = f": it asks for {_mib(variant.vmem_needed)}" if variant.vmem_needed else ""
     if variant.vmem_limit >= chip.physical_vmem:
         return f"does not fit in the {_mib(chip.physical_vmem)} of VMEM of a TPU {chip.name}{need}"
@@ -155,6 +158,15 @@ def failure(variant: CompiledVariant, chip: chips.Chip) -> str:
         f"{need + ' at this limit' if need else ''}, and a vmem_limit_bytes up to the"
         f" {_mib(chip.physical_vmem)} of a TPU {chip.name} may fit it"
     )
+
+
+def _cut(error: str) -> str:
+    text = printable(error)
+    return text if len(text) <= SHOWN_ERROR else text[:SHOWN_ERROR] + "…"
+
+
+def _whole_errors(errors: list[str]) -> list[str]:
+    return [WHOLE_ERRORS] if any(len(printable(e)) > SHOWN_ERROR for e in errors) else []
 
 
 def _core_note(chip: chips.Chip) -> list[str]:
@@ -263,7 +275,7 @@ def _failures(failed: list[CompiledVariant], names: list[str], chip: chips.Chip)
         )
     for variant in [v for v in failed if not v.overflows_vmem]:
         text.append(f"{_setting(variant.params, names)} {failure(variant, chip)}")
-    return text
+    return text + _whole_errors([v.error for v in failed if not v.overflows_vmem])
 
 
 def _vmem_groups(

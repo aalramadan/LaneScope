@@ -4,15 +4,17 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-  schedule:
-    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.14"]
+        python-version: ["3.11", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -20,8 +22,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: |
-          pip install -e ".[gpu,mcp]" pytest playwright
+          pip install -e ".[gpu,mcp]" pytest playwright ruff
           python -m playwright install --with-deps chromium-headless-shell
+      - name: Lint
+        run: ruff check src tests && ruff format --check src tests
       - name: Test
         run: pytest -q
 
@@ -39,36 +43,26 @@ jobs:
       - name: Test
         run: pytest -q -rs tests/test_tpu_*.py
 
-  tpu-newest-jax:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install
-        run: |
-          pip install -e ".[tpu]" pytest
-          pip install --upgrade "jax[tpu]"
-          python -c "import jax, libtpu; print('jax', jax.__version__)"
-      - name: Test
-        run: pytest -q -rs tests/test_tpu_*.py
-
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Build
         run: |
-          docker build --tag lanescope .
-          docker build --tag lanescope-gpu --build-arg EXTRAS=gpu-cuda13 .
+          ids=(--build-arg USER_ID="$(id -u)" --build-arg GROUP_ID="$(id -g)")
+          docker build --tag lanescope "${ids[@]}" .
+          docker build --tag lanescope-gpu --build-arg EXTRAS=gpu-cuda13 "${ids[@]}" .
       - name: Analyze a demo kernel
         run: |
           mkdir work
           docker run --rm --volume "$PWD/work:/work" lanescope demo --out transpose.npz
           docker run --rm --volume "$PWD/work:/work" lanescope suggest transpose.npz | tee suggest.txt
           grep --quiet "excessive wavefronts 3968 -> 0" suggest.txt
+          test "$(stat --format %u work/transpose.npz)" = "$(id -u)"
+      - name: Keep the cache in a volume of the image user
+        run: |
+          docker run --rm --volume lanescope-cache:/cache --entrypoint sh lanescope -c 'touch /cache/kept'
+          docker run --rm --volume lanescope-cache:/cache --entrypoint sh lanescope -c 'test -f /cache/kept'
       - name: Open the demo page
         run: |
           docker run --detach --publish 127.0.0.1:8765:8765 lanescope

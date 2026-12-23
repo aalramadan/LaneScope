@@ -9,8 +9,7 @@ if ! command -v g++ >/dev/null; then
   echo "g++ is missing. Install it with: sudo apt install g++" >&2
   exit 1
 fi
-lanescope_install "[gpu]"
-"$venv/bin/lanescope" gpu-info
+lanescope_install
 
 # The CUDA wheels must not be newer than the CUDA version of the driver.
 cuda="$("$venv/bin/lanescope" gpu-info --cuda-version)"
@@ -19,6 +18,17 @@ minor="${cuda#*.}"
 if [ "$major" -lt 12 ] || { [ "$major" -eq 12 ] && [ "$minor" -lt 4 ]; }; then
   echo "The driver supports CUDA $cuda. LaneScope needs CUDA 12.4 or later, so update the NVIDIA driver." >&2
   exit 1
+fi
+if [ "$major" -eq 13 ] && [ "$minor" -lt 2 ]; then
+  # The gpu-cuda13 extra holds the tools of CUDA 13.2, and nvdisasm has no wheel before 13.2.
+  "$venv/bin/pip" install --quiet \
+    "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]==13.$minor.*" \
+    "nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"
+  export LANESCOPE_USE_WHEELS=1
+elif [ "$major" -ge 13 ]; then
+  "$venv/bin/pip" install --quiet -e "${package}[gpu-cuda13]"
+else
+  "$venv/bin/pip" install --quiet -e "${package}[gpu]"
 fi
 if [ "$major" -eq 12 ] && [ "$minor" -lt 9 ]; then
   # Some minor versions, such as 12.7, have no wheels, so the limit is an upper bound.
@@ -29,6 +39,7 @@ if [ "$major" -eq 12 ] && [ "$minor" -lt 9 ]; then
   # A CUDA toolkit on this machine would take precedence and may be newer than the driver.
   export LANESCOPE_USE_WHEELS=1
 fi
+"$venv/bin/lanescope" gpu-info
 
 # Nsight Compute ships apart from the CUDA wheels. Without one on this machine, the
 # command fetches the version that suits the driver, a download of 300 to 600 MB.

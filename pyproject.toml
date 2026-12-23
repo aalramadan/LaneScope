@@ -6,11 +6,35 @@ build-backend = "setuptools.build_meta"
 name = "lanescope"
 version = "1.1.0"
 description = "Lane-level explanations of the shared and global memory counters of CUDA kernels"
-readme = "README.md"
+readme = { file = "README.md", content-type = "text/markdown" }
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "Ali Al-Ramadan" }]
 requires-python = ">=3.11"
+keywords = [
+    "cuda", "gpu", "shared-memory", "bank-conflicts", "nsight-compute", "profiling",
+    "performance", "tpu", "pallas", "jax",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: GPU :: NVIDIA CUDA :: 12",
+    "Environment :: GPU :: NVIDIA CUDA :: 13",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: System :: Hardware",
+]
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
@@ -23,21 +47,21 @@ gpu = [
     "nvidia-cuda-nvdisasm>=13.0",
     "ncu-report>=2025.1",
 ]
+# One release for every CUDA tool, since nvcc fails on the headers of another minor version.
+# 13.2 is the release that PyTorch 2.16 pins, and the first with an nvdisasm wheel.
 gpu-cuda13 = [
-    "nvidia-cuda-nvrtc>=13.0",
-    "nvidia-cuda-nvcc>=13.0",
-    "nvidia-cuda-crt>=13.0",
-    "nvidia-cuda-sanitizer-api>=13.0",
-    "nvidia-cuda-runtime>=13.0",
-    "nvidia-cuda-cupti>=13.0",
-    "nvidia-cuda-nvdisasm>=13.0",
+    "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer,nvdisasm]==13.2.*",
     "ncu-report>=2025.1",
 ]
 mcp = ["mcp>=2.3"]
 tpu = ["jax[tpu]>=0.12.2,<0.13"]
 
 [project.urls]
+Homepage = "https://github.com/aalramadan/LaneScope"
 Repository = "https://github.com/aalramadan/LaneScope"
+Issues = "https://github.com/aalramadan/LaneScope/issues"
+Releases = "https://github.com/aalramadan/LaneScope/releases"
+Demo = "https://aalramadan.github.io/LaneScope/"
 
 [project.scripts]
 lanescope = "lanescope.cli:main"

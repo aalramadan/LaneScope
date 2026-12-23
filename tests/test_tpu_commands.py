@@ -214,3 +214,9 @@ def test_suggest_fails_when_no_setting_compiles(monkeypatch, capsys):
 
     assert cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm=256"]) == 1
     assert "No setting compiles." in capsys.readouterr().out
+
+
+def test_v4_is_no_chip_since_libtpu_cannot_estimate_its_cycles(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["tpu", "check", EXAMPLE, "--chip", "v4"])
+    assert "invalid choice: 'v4'" in capsys.readouterr().err

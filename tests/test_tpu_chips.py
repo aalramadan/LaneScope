@@ -8,7 +8,6 @@ def test_the_chip_table_holds_the_physical_vmem_and_the_tensor_cores():
     }
 
     assert table == {
-        "v4": (16, 16, 2),
         "v5e": (16, 128, 1),
         "v5p": (16, 64, 2),
         "v6e": (32, 128, 1),

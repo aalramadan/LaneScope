@@ -1,6 +1,7 @@
 import importlib.metadata
 import json
 import pathlib
+import sys
 import tomllib
 import urllib.parse
 
@@ -31,8 +32,9 @@ def tools_install_command(version: int | None) -> str:
     if version is not None and CUDA_13 <= version < GPU_CUDA13_RELEASE:
         release = f"{version // 1000}.{version % 1000 // 10}"
         # nvdisasm has no wheel before CUDA 13.2 and runs without the driver.
+        add = "pipx inject lanescope" if _in_pipx() else "pip install"
         return (
-            f'pip install "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]=={release}.*" '
+            f'{add} "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]=={release}.*" '
             '"nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"'
         )
     return install_command(gpu_extra(version))
@@ -43,7 +45,8 @@ def install_command(extra: str) -> str:
 
     A clone that holds this package installs from its folder, written as . when the command
     runs there, and keeps an editable install editable. An install from an address names
-    that address, and any other the repository.
+    that address, and any other the repository. pipx replaces the environment that it made,
+    where pip would install into another one.
     """
     clone = _clone_folder()
     origin = _install_origin()
@@ -51,10 +54,16 @@ def install_command(extra: str) -> str:
         editable = origin is not None and origin[0] == clone and origin[1]
         where = "." if clone == pathlib.Path.cwd().resolve() else str(clone)
         return f'pip install {"-e " if editable else ""}"{where}[{extra}]"'
+    install = "pipx install --force" if _in_pipx() else "pip install"
     if origin is not None and isinstance(origin[0], pathlib.Path):
-        return f'pip install "{origin[0]}[{extra}]"'
+        return f'{install} "{origin[0]}[{extra}]"'
     source = origin[0] if origin is not None else f"git+{REPOSITORY}"
-    return f'pip install "lanescope[{extra}] @ {source}"'
+    return f'{install} "lanescope[{extra}] @ {source}"'
+
+
+def _in_pipx() -> bool:
+    """Return whether pipx made the environment of this process."""
+    return (pathlib.Path(sys.prefix) / "pipx_metadata.json").is_file()
 
 
 def _clone_folder() -> pathlib.Path | None:

@@ -71,6 +71,18 @@ def test_a_driver_before_the_release_of_gpu_cuda13_takes_the_tools_of_its_own_re
     )
 
 
+def test_an_environment_of_pipx_gets_the_commands_of_pipx(monkeypatch, from_git, tmp_path):
+    (tmp_path / "pipx_metadata.json").write_text("{}")
+    monkeypatch.setattr(install_extras.sys, "prefix", str(tmp_path))
+    assert install_extras.install_command("gpu-cuda13") == (
+        f'pipx install --force "lanescope[gpu-cuda13] @ {GIT}"'
+    )
+    assert install_extras.tools_install_command(13010) == (
+        'pipx inject lanescope "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]==13.1.*" '
+        '"nvidia-cuda-nvdisasm>=13.0" "ncu-report>=2025.1"'
+    )
+
+
 def test_the_release_of_gpu_cuda13_is_the_one_that_pyproject_pins():
     project = tomllib.loads((CLONE / "pyproject.toml").read_text())["project"]
     major, minor = (

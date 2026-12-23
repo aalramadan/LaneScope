@@ -103,9 +103,10 @@ def find_toolchain(environ: Mapping[str, str] | None = None) -> Toolchain:
         # A toolkit without CUPTI, such as one installed without its extras, takes the wheel.
         wheels = [*_wheel_dirs("nvidia.cu13"), *_wheel_dirs("nvidia.cuda_cupti")]
         cupti_include, cupti_lib = _cupti([root, root / "extras" / "CUPTI", *wheels])
+        sanitizer_include, sanitizer_lib = _sanitizer(root)
         return Toolchain(
-            sanitizer_include=root / "compute-sanitizer" / "include",
-            sanitizer_lib=root / "compute-sanitizer",
+            sanitizer_include=sanitizer_include,
+            sanitizer_lib=sanitizer_lib,
             cuda_include=root / "include",
             ptxas=_first_file([root / "bin" / "ptxas"]),
             nvcc=root / "bin" / "nvcc",
@@ -175,15 +176,20 @@ def cache_folder(environ: Mapping[str, str] | None = None) -> Path | None:
 
 
 def _complete(root: Path) -> bool:
-    return all(
-        (root / part).is_file()
-        for part in (
-            "bin/nvcc",
-            "include/cuda.h",
-            "compute-sanitizer/include/sanitizer.h",
-            "compute-sanitizer/libsanitizer-public.so",
-        )
-    )
+    tools = all((root / part).is_file() for part in ("bin/nvcc", "include/cuda.h"))
+    return tools and _sanitizer(root) != (None, None)
+
+
+def _sanitizer(root: Path) -> tuple[Path | None, Path | None]:
+    """Return the folders of the headers and of the library of the Compute Sanitizer."""
+    # The wheels keep them in the folder of a toolkit since CUDA 13.4 only.
+    for include, lib in (
+        (root / "compute-sanitizer" / "include", root / "compute-sanitizer"),
+        (root / "include", root / "lib"),
+    ):
+        if (include / "sanitizer.h").is_file() and (lib / "libsanitizer-public.so").is_file():
+            return include, lib
+    return None, None
 
 
 def _cupti(folders: Sequence[Path]) -> tuple[Path | None, Path | None]:

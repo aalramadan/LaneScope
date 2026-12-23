@@ -330,8 +330,12 @@ def test_find_takes_the_wheels_over_a_complete_toolkit_on_request(tmp_path, monk
     assert found.nvrtc == wheels["nvidia.cuda_nvrtc"] / "lib" / "libnvrtc.so.12"
 
 
+# The wheels up to CUDA 13.3 keep the Compute Sanitizer beside the other headers and libraries.
+@pytest.mark.parametrize(
+    ("include", "lib"), [("compute-sanitizer/include", "compute-sanitizer"), ("include", "lib")]
+)
 def test_find_takes_the_cuda_13_wheels_as_one_toolkit_after_a_complete_toolkit(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, include, lib
 ):
     make_toolkit(tmp_path / "toolkit")
     wheel = tmp_path / "cu13"
@@ -339,8 +343,8 @@ def test_find_takes_the_cuda_13_wheels_as_one_toolkit_after_a_complete_toolkit(
         "bin/nvcc",
         "bin/ptxas",
         "include/cuda.h",
-        "compute-sanitizer/include/sanitizer.h",
-        "compute-sanitizer/libsanitizer-public.so",
+        f"{include}/sanitizer.h",
+        f"{lib}/libsanitizer-public.so",
         "lib/libnvrtc.so.13",
     ):
         (wheel / part).parent.mkdir(parents=True, exist_ok=True)
@@ -352,7 +356,7 @@ def test_find_takes_the_cuda_13_wheels_as_one_toolkit_after_a_complete_toolkit(
     assert toolchain.find_toolchain(environ).nvcc == tmp_path / "toolkit" / "bin" / "nvcc"
     found = toolchain.find_toolchain(environ | {"LANESCOPE_USE_WHEELS": "1"})
     assert found.nvcc == wheel / "bin" / "nvcc"
-    assert found.sanitizer_lib == wheel / "compute-sanitizer"
+    assert (found.sanitizer_include, found.sanitizer_lib) == (wheel / include, wheel / lib)
     assert found.nvrtc == wheel / "lib" / "libnvrtc.so.13"
 
 

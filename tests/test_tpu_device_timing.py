@@ -2,11 +2,11 @@ import types
 
 import numpy as np
 import pytest
-from jax.experimental import pallas as pl
 
 device_timing = pytest.importorskip("lanescope.tpu.device_timing")
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
+pl = pytest.importorskip("jax.experimental.pallas")
 
 
 def scaled(x, scale=2, fail=False):

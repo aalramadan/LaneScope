@@ -243,6 +243,39 @@ def test_gpu_script_stops_on_a_driver_older_than_cuda_12_4(layout):
     assert not any("validate" in call for call in calls)
 
 
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ is needed")
+@pytest.mark.parametrize("cuda", ["13.2", "13.5", "14.0"])
+def test_gpu_script_takes_the_cuda_13_tools_on_a_driver_of_cuda_13_or_later(layout, cuda):
+    make_venv(layout, cuda=cuda)
+    result, calls = run(layout, "gpu_validate.sh", str(layout / "out"))
+    assert result.returncode == 0, result.stderr
+    assert f"pip install --quiet -e {layout}/lanescope[gpu-cuda13]" in calls
+    assert not any(call.endswith("lanescope[gpu]") for call in installs(calls))
+    assert "LANESCOPE_USE_WHEELS=" in result.stdout.splitlines()
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ is needed")
+@pytest.mark.parametrize("minor", ["0", "1"])
+def test_gpu_script_keeps_the_cuda_13_tools_at_the_minor_version_of_an_older_driver(layout, minor):
+    make_venv(layout, cuda=f"13.{minor}")
+    result, calls = run(layout, "gpu_validate.sh", str(layout / "out"))
+    assert result.returncode == 0, result.stderr
+    toolkit = "cuda-toolkit[nvcc,crt,nvrtc,cudart,cupti,sanitizer]"
+    pinned = [call for call in installs(calls) if toolkit in call]
+    assert pinned and f"{toolkit}==13.{minor}.*" in pinned[0]
+    assert not any("lanescope[gpu" in call for call in installs(calls))
+    assert "LANESCOPE_USE_WHEELS=1" in result.stdout.splitlines()
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ is needed")
+def test_gpu_script_reads_the_driver_before_it_installs_the_cuda_tools(layout):
+    make_venv(layout, cuda="12.9")
+    _, calls = run(layout, "gpu_validate.sh", str(layout / "out"))
+    version = calls.index("lanescope gpu-info --cuda-version")
+    tools = next(i for i, call in enumerate(calls) if "lanescope[gpu" in call)
+    assert version < tools
+
+
 def test_scripts_with_a_shebang_are_executable():
     for name in sorted(os.listdir(SCRIPTS)):
         path = os.path.join(SCRIPTS, name)

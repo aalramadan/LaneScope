@@ -195,14 +195,17 @@ def test_the_tpu_extra_pins_a_range_of_jax_that_holds_the_tested_release():
 
 
 def test_the_workflow_runs_the_tpu_tests_with_the_tpu_extra_and_weekly_on_the_newest_jax():
-    workflow = (pathlib.Path(__file__).parents[1] / ".github/workflows/tests.yml").read_text()
-    tpu_job = workflow.split("\n  tpu:\n", 1)[1].split("\n  docker:\n", 1)[0]
+    workflows = pathlib.Path(__file__).parents[1] / ".github/workflows"
+    tests = (workflows / "tests.yml").read_text()
+    tpu_job = tests.split("\n  tpu:\n", 1)[1].split("\n  docker:\n", 1)[0]
+    weekly = (workflows / "tpu-newest-jax.yml").read_text()
 
     assert 'pip install -e ".[tpu]" pytest' in tpu_job
-    assert tpu_job.count("pytest -q -rs tests/test_tpu_*.py") == 2
-    assert 'pip install --upgrade "jax[tpu]"' in tpu_job
-    assert "if: github.event_name == 'schedule'" in tpu_job
-    assert "schedule:\n    - cron:" in workflow
+    assert "pytest -q -rs tests/test_tpu_*.py" in tpu_job
+    assert "schedule:" not in tests
+    assert 'pip install --upgrade "jax[tpu]"' in weekly
+    assert "pytest -q -rs tests/test_tpu_*.py" in weekly
+    assert "schedule:\n    - cron:" in weekly
 
 
 def test_suggest_fails_when_no_setting_compiles(monkeypatch, capsys):

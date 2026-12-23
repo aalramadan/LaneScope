@@ -220,6 +220,8 @@ def _compile(
             "LIBTPU_INIT_ARGS": options,
             "JAX_PLATFORMS": "cpu",
             "ALLOW_MULTIPLE_LIBTPU_LOAD": "1",
+            # libtpu keeps the logs of each process in /tmp/tpu_logs unless told otherwise.
+            "TPU_LOG_DIR": str(folder / "logs"),
         }
         request = {"chip": chip.name, "params": params}
         result = _run_child(

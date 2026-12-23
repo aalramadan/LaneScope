@@ -178,3 +178,24 @@ def test_the_available_memory_of_linux_comes_from_meminfo(monkeypatch, tmp_path)
     monkeypatch.setattr(variant_runs, "MEMINFO", meminfo)
 
     assert variant_runs.available_memory() == 11 * 2**30
+
+
+def test_the_logs_of_libtpu_go_into_the_folder_of_the_compile(monkeypatch):
+    seen = {}
+
+    def run_child(module, target, folder, request, environment, timeout):
+        seen["folder"], seen["logs"] = folder, environment["TPU_LOG_DIR"]
+        return {
+            "defaults": {},
+            "keywords": [[], False],
+            "vmem_limits": [],
+            "error": "x",
+            "seconds": 1,
+        }
+
+    monkeypatch.setattr(variant_runs, "_run_child", run_child)
+
+    variant_runs._compile(TARGET, chips.CHIPS["v5e"], {}, timeout=None)
+
+    assert pathlib.Path(seen["logs"]).parent == seen["folder"]
+    assert not seen["folder"].exists()

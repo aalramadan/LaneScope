@@ -170,17 +170,46 @@ def _gpu_info(args: argparse.Namespace) -> int:
 
 def _get_ncu(args: argparse.Namespace) -> int:
     found = find_toolchain().ncu
-    if found is None or args.force or args.cuda_version is not None:
-        folder = cache_folder()
-        if folder is None:
-            raise ValueError("set HOME or LANESCOPE_CACHE to a folder for the download")
-        cuda = args.cuda_version
-        if cuda is None:
-            driver = Driver()
-            version = driver.version()
-            driver.close()
-            cuda = (version // 1000, version % 1000 // 10)
-        print(f"downloading Nsight Compute for CUDA {cuda[0]}.{cuda[1]} from NVIDIA", flush=True)
-        found = installer.install(cuda, folder, replace=args.force)
+    cuda = args.cuda_version
+    if found is not None and not args.force and cuda is None:
+        cuda = _driver_cuda()
+        if _keeps_found_ncu(found, cuda):
+            print(f"Nsight Compute is at {found}")
+            return 0
+    folder = cache_folder()
+    if folder is None:
+        raise ValueError("set HOME or LANESCOPE_CACHE to a folder for the download")
+    cuda = cuda or _driver_cuda()
+    print(f"downloading Nsight Compute for CUDA {cuda[0]}.{cuda[1]} from NVIDIA", flush=True)
+    found = installer.install(cuda, folder, replace=args.force)
     print(f"Nsight Compute is at {found}")
     return 0
+
+
+def _driver_cuda() -> tuple[int, int]:
+    """Return the CUDA version that the driver supports, such as (12, 9)."""
+    driver = Driver()
+    version = driver.version()
+    driver.close()
+    return version // 1000, version % 1000 // 10
+
+
+def _keeps_found_ncu(found: pathlib.Path, cuda: tuple[int, int]) -> bool:
+    """Return whether a found ncu is as new as the Nsight Compute of the CUDA release of the
+    driver, or stays since that release cannot be looked up, and say which with both versions."""
+    have = installer.ncu_version(found)
+    named = f"Nsight Compute {have}" if have else "Nsight Compute"
+    release = f"the release of CUDA {cuda[0]}.{cuda[1]}"
+    try:
+        wanted = installer.release_version(cuda)
+    except (OSError, ValueError) as error:
+        print(f"{named} at {found} stays, since {release} could not be looked up ({error}).")
+        return True
+    if have is None:
+        print(f"{named} at {found} names no version, while {release} has {wanted}.")
+        return False
+    if installer.is_older(have, wanted):
+        print(f"{named} at {found} is older than {wanted}, {release}.")
+        return False
+    print(f"{named} at {found} is as new as {wanted}, {release}.")
+    return True

@@ -155,12 +155,93 @@ def test_install_replaces_a_damaged_copy_on_request(tmp_path, monkeypatch):
     assert repaired.read_text().startswith("#!/bin/sh")
 
 
-def test_get_ncu_reports_an_ncu_that_is_found_without_downloading(monkeypatch, capsys, tmp_path):
-    ncu = tmp_path / "ncu"
-    monkeypatch.setattr(nsight_check, "find_toolchain", lambda: _tools(ncu))
-    monkeypatch.setattr(installer, "install", lambda *args: pytest.fail("no download expected"))
+class DriverOfCuda129:
+    def version(self):
+        return 12090
+
+    def close(self):
+        pass
+
+
+def fake_ncu(folder, version):
+    """Write an ncu that reports a version as Nsight Compute does."""
+    ncu = folder / f"ncu-{version}"
+    ncu.write_text(
+        "#!/bin/sh\necho 'NVIDIA (R) Nsight Compute Command Line Profiler'\n"
+        f"echo 'Version {version} (build 35000000) (public-release)'\n"
+    )
+    ncu.chmod(0o755)
+    return ncu
+
+
+@pytest.fixture
+def found_ncu(tmp_path, monkeypatch):
+    """Let get-ncu find an ncu of a given version beside the redist of CUDA 12.9.1."""
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist)
+    # get-ncu reads the redist of NVIDIA, whose pages this copy answers by their names.
+    monkeypatch.setattr(
+        installer,
+        "_text",
+        lambda url: (redist / (url.rsplit("/", 1)[1] or "index.html")).read_text(),
+    )
+    monkeypatch.setattr(nsight_check, "Driver", DriverOfCuda129)
+    monkeypatch.setattr(nsight_check, "cache_folder", lambda: tmp_path / "cache")
+
+    def find(version):
+        ncu = fake_ncu(tmp_path, version)
+        monkeypatch.setattr(nsight_check, "find_toolchain", lambda: _tools(ncu))
+        return ncu
+
+    return find
+
+
+def test_get_ncu_keeps_a_found_ncu_as_new_as_the_release_of_the_driver(
+    found_ncu, monkeypatch, capsys
+):
+    ncu = found_ncu("2025.3.0.0")
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
     assert main(["get-ncu"]) == 0
-    assert str(ncu) in capsys.readouterr().out
+    assert capsys.readouterr().out.splitlines() == [
+        f"Nsight Compute 2025.3.0.0 at {ncu} is as new as {VERSION}, the release of CUDA 12.9.",
+        f"Nsight Compute is at {ncu}",
+    ]
+
+
+def test_get_ncu_replaces_a_found_ncu_older_than_the_release_of_the_driver(
+    found_ncu, tmp_path, monkeypatch, capsys
+):
+    ncu = found_ncu("2024.1.0.0")
+    calls = []
+
+    def install(cuda, folder, replace=False):
+        calls.append((cuda, folder, replace))
+        return tmp_path / "cache" / "ncu"
+
+    monkeypatch.setattr(installer, "install", install)
+    assert main(["get-ncu"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        f"Nsight Compute 2024.1.0.0 at {ncu} is older than {VERSION}, the release of CUDA 12.9."
+    )
+    assert calls == [((12, 9), tmp_path / "cache", False)]
+    assert lines[-1] == f"Nsight Compute is at {tmp_path / 'cache' / 'ncu'}"
+
+
+def test_get_ncu_keeps_a_found_ncu_when_nvidia_cannot_be_reached(found_ncu, monkeypatch, capsys):
+    ncu = found_ncu("2024.1.0.0")
+
+    def offline(url):
+        raise OSError("Name or service not known")
+
+    monkeypatch.setattr(installer, "_text", offline)
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
+    assert main(["get-ncu"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"Nsight Compute 2024.1.0.0 at {ncu} stays, since the release of CUDA 12.9 could not be "
+        "looked up (Name or service not known)."
+    )
 
 
 def test_get_ncu_downloads_for_a_given_cuda_version_even_beside_another_ncu(monkeypatch, tmp_path):

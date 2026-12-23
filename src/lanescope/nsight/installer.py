@@ -4,6 +4,7 @@ import pathlib
 import platform
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -80,9 +81,7 @@ def install(
     # A run that a signal ended, such as from a closed terminal, leaves its scratch folder.
     for stale in folder.glob(".download-*"):
         shutil.rmtree(stale, ignore_errors=True)
-    release = newest_supported_release(releases(_text(base_url)), cuda)
-    manifest = json.loads(_text(f"{base_url}redistrib_{'.'.join(map(str, release))}.json"))
-    version, path, digest = ncu_archive_entry(manifest)
+    version, path, digest = _release_entry(cuda, base_url)
     target = folder / f"{PREFIX}{version}"
     found = None if replace else find_ncu(target)
     if found is None:
@@ -111,6 +110,34 @@ def install(
     return found
 
 
+def release_version(cuda: tuple[int, int], base_url: str = REDIST_URL) -> str:
+    """Return the version of the Nsight Compute that suits the CUDA version, such as 2025.2.1.3."""
+    return _release_entry(cuda, base_url)[0]
+
+
+def _release_entry(cuda: tuple[int, int], base_url: str) -> tuple[str, str, str]:
+    release = newest_supported_release(releases(_text(base_url)), cuda)
+    manifest = json.loads(_text(f"{base_url}redistrib_{'.'.join(map(str, release))}.json"))
+    return ncu_archive_entry(manifest)
+
+
+def ncu_version(ncu: pathlib.Path) -> str | None:
+    """Return the version that an ncu program reports, such as 2025.2.1.0, or None."""
+    try:
+        result = subprocess.run(
+            [str(ncu), "--version"], capture_output=True, text=True, timeout=TIMEOUT, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r"Version (\d+(?:\.\d+)+)", result.stdout)
+    return found[1] if found else None
+
+
+def is_older(version: str, than: str) -> bool:
+    """Return whether one version of Nsight Compute, such as 2024.1.0.0, precedes another."""
+    return _numbers(version) < _numbers(than)
+
+
 def cached_ncu(folder: pathlib.Path) -> pathlib.Path | None:
     """Return the ncu that the last install chose, or else the newest one in the cache."""
     try:
@@ -129,7 +156,10 @@ def cached_ncu(folder: pathlib.Path) -> pathlib.Path | None:
 
 
 def _version(name: str) -> tuple[int, ...]:
-    text = name.removeprefix(PREFIX)
+    return _numbers(name.removeprefix(PREFIX))
+
+
+def _numbers(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split(".")) if re.fullmatch(r"[0-9.]+", text) else ()
 
 

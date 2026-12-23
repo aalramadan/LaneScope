@@ -1,0 +1,25 @@
+name: TPU on the newest JAX
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tpu-newest-jax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: |
+          pip install -e ".[tpu]" pytest
+          pip install --upgrade "jax[tpu]"
+          python -c "import jax, libtpu; print('jax', jax.__version__)"
+      - name: Test
+        run: pytest -q -rs tests/test_tpu_*.py

@@ -1146,6 +1146,23 @@ def test_suggest_json_of_a_recording_names_the_picked_trace(recording, capsys):
     assert data["picked"]["pc"] == "0x120"
 
 
+def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):
+    path = tmp_path / "copy.npz"
+    rows = tuple(4 * lane for lane in range(WARP_SIZE))
+    accesses = [
+        Access(pc, Space.SHARED, kind, 4, rows)
+        for pc, kind in ((0x10, Kind.STORE), (0x20, Kind.LOAD))
+    ]
+    Trace.from_accesses(accesses, {"kernel": "copy_rows"}).save(path)
+    assert main(["suggest", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "fixes for" not in out
+    assert out.splitlines() == [
+        "copy_rows has no bank conflicts: its 2 shared-memory passes are the fewest its accesses "
+        "need, and no layout change lowers them"
+    ]
+
+
 def test_suggest_of_a_folder_without_traces_says_so(tmp_path, capsys):
     assert main(["suggest", str(tmp_path)]) == 2
     assert f"found no trace files in {tmp_path}" in capsys.readouterr().err

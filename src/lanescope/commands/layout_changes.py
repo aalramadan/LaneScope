@@ -137,6 +137,9 @@ def _suggest(args: argparse.Namespace) -> int:
         trace = Trace.load(args.trace)
         if pc is not None:
             trace_views.require_pc(trace, pc, Space.SHARED)
+        elif args.buffer is None and not args.json and (line := _no_conflicts_line(trace)):
+            print(line)
+            return 0
     data = trace_reports.suggest(
         trace,
         args.buffer,
@@ -159,6 +162,19 @@ def _suggest(args: argparse.Namespace) -> int:
         )
     _print_suggestions(data, _timing_note(data, path, trace))
     return 0
+
+
+def _no_conflicts_line(trace: Trace) -> str | None:
+    """Return the line that a trace with shared accesses has no bank conflicts, or None."""
+    data = trace_reports.overview(trace)
+    passes = data["totals"].get("wavefronts")
+    if passes is None or passes["excessive"]:
+        return None
+    kernel = text_view.printable(data["name"]) if data["name"] else "The kernel"
+    return (
+        f"{kernel} has no bank conflicts: its {passes['achieved']:,} shared-memory passes are "
+        "the fewest its accesses need, and no layout change lowers them"
+    )
 
 
 def _launch_resources(path: pathlib.Path, trace: Trace) -> list[dict]:

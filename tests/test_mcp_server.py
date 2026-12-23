@@ -196,7 +196,10 @@ def test_server_reports_the_version_of_lanescope():
     assert info is not None and info.version == lanescope.__version__
 
 
-@pytest.mark.parametrize(("options", "added"), [([], []), (["--allow-run"], ["record", "time"])])
+@pytest.mark.parametrize(
+    ("options", "added"),
+    [([], []), (["--allow-run"], ["record", "time", "tpu_check", "tpu_suggest"])],
+)
 def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output(options, added):
     client = {"name": "test", "version": "1"}
     hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
@@ -289,10 +292,11 @@ def test_the_server_says_on_stderr_that_it_speaks_mcp_and_how_a_client_adds_it(m
     assert captured.err == (
         "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
         "as the command lanescope with the argument mcp. It offers the tools that read "
-        "recordings; lanescope mcp --allow-run adds record and time, which run programs.\n"
+        "recordings; lanescope mcp --allow-run adds record, time, tpu_check, and "
+        "tpu_suggest, which run programs.\n"
     )
     mcp_server.serve(allow_run=True)
-    assert "It offers record and time, which run programs on this machine" in (
+    assert "It offers record, time, tpu_check, and tpu_suggest, which run programs" in (
         capsys.readouterr().err
     )
 
@@ -472,6 +476,13 @@ if arguments[0] == "time":
         times = {"launches": [1], "nanoseconds": [700]}
         result = {"format": 1, "rounds": 1, "kernels": {"k": times}}
         (pathlib.Path(folder) / "kernel-times.json").write_text(json.dumps(result))
+if arguments[0] == "tpu":
+    broken = any("broken" in part for part in arguments)
+    result = {"target": arguments[2], "current": {"error": broken}}
+    pathlib.Path(arguments[arguments.index("--json") + 1]).write_text(json.dumps(result))
+    print(f"{arguments[2]} for TPU v5e")
+    if broken:
+        sys.exit(1)
 if "fail" in arguments:
     print("cudaErrorNoDevice", file=sys.stderr)
     print("lanescope: the program exited with status 1.", file=sys.stderr)
@@ -763,6 +774,8 @@ def test_the_server_marks_the_tools_that_read_recordings_as_read_only():
     assert hints == {tool.__name__: True for tool in mcp_server.TOOLS} | {
         "record": False,
         "time": False,
+        "tpu_check": True,
+        "tpu_suggest": True,
     }
 
 
@@ -783,3 +796,44 @@ def test_the_instructions_give_the_loop_of_a_fix_with_when_to_use_each_tool():
         place.start() for place in places if place
     )
     assert "--allow-run" in instructions and "root" in instructions
+
+
+def test_tpu_check_tool_runs_the_command_line_and_returns_its_report_and_result(
+    tmp_path, fake_lanescope
+):
+    arguments = {
+        "target": "kernels.py:matmul",
+        "working_folder": str(tmp_path),
+        "inputs": "shapes",
+        "settings": ["bm=128"],
+        "chip": "v6e",
+    }
+    data = answer(call("tpu_check", arguments, allow_run=True)[1])
+    called = json.loads((fake_lanescope / "arguments.json").read_text())
+    assert called[:3] == ["tpu", "check", "kernels.py:matmul"]
+    assert called[3:] == [
+        "--inputs", "shapes", "--set", "bm=128", "--chip", "v6e", "--lines", "8", "--json",
+        called[-1],
+    ]  # fmt: skip
+    assert data["report"] == "kernels.py:matmul for TPU v5e\n"
+    assert data["result"] == {"target": "kernels.py:matmul", "current": {"error": False}}
+    assert data["compiled"] is True
+
+
+def test_tpu_suggest_tool_ranks_the_tried_values_and_keeps_a_failed_compile(
+    tmp_path, fake_lanescope
+):
+    arguments = {"target": "kernels.py", "working_folder": str(tmp_path), "tries": ["bm=64,broken"]}
+    data = answer(call("tpu_suggest", arguments, allow_run=True)[1])
+    called = json.loads((fake_lanescope / "arguments.json").read_text())
+    assert called[:3] == ["tpu", "suggest", "kernels.py"]
+    assert ["--try", "bm=64,broken"] == called[called.index("--try") : called.index("--try") + 2]
+    assert data["compiled"] is False
+    assert data["result"]["current"]["error"] is True
+
+
+def test_tpu_tools_name_their_gaps(tmp_path):
+    with pytest.raises(ValueError, match="tries needs at least one NAME=V1,V2"):
+        mcp_server.tpu_suggest("kernels.py", str(tmp_path), tries=[])
+    with pytest.raises(ValueError, match="chip takes one of"):
+        mcp_server.tpu_check("kernels.py", str(tmp_path), chip="v99")

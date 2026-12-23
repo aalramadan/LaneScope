@@ -5,6 +5,7 @@ import pathlib
 import signal
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwi
 from lanescope.model.counters import count_instructions, worst_first
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
+from lanescope.tpu import chips
 from lanescope.trace import Trace
 
 try:
@@ -64,7 +66,9 @@ the speedup of each kernel.
 explain and lanes show the counts of every instruction of a trace and the lanes of one \
 access, for a closer look at a line. A tool that takes a trace also takes a recording \
 folder and then reads the trace of its worst line. A relative path names a file in a \
-root of the client; an absolute path always works."""
+root of the client; an absolute path always works. With --allow-run, tpu_check and \
+tpu_suggest compile the Pallas kernels of a JAX function for a TPU without one and rank \
+their block sizes by the cycles that the TPU compiler estimates."""
 
 
 def explain(trace_path: str) -> dict:
@@ -404,9 +408,90 @@ def time(folders: list[str], rounds: int = 5, timeout_seconds: float = DEFAULT_T
     }
 
 
+def tpu_check(
+    target: str,
+    working_folder: str,
+    inputs: str = "inputs",
+    settings: list[str] | None = None,
+    chip: str = "",
+    lines: int = 8,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Compile the Pallas kernels of a JAX function for a TPU, as lanescope tpu check does.
+
+    It needs no TPU and changes no file. target is FILE[:FUNCTION], the function kernel by
+    default, with FILE relative to working_folder, where the command runs. inputs names
+    the shapes and dtypes of the arguments in that file, or a function that returns them,
+    settings holds NAME=VALUE keyword values of the function, and chip the TPU generation,
+    v5e by default. The answer gives the text of the command in report, with the estimated
+    cycles, spills, VMEM buffers, and the lines busiest source lines of each kernel, and its
+    JSON in result: the target, the chip with its VMEM limit, and in current the setting
+    with its error, its kernels, and grid_gaps that may make the result wrong. compiled is
+    false when the compile failed, whose reason report and current.error give.
+    """
+    options = ["--lines", str(lines)]
+    return _tpu("check", target, working_folder, inputs, settings, chip, options, timeout_seconds)
+
+
+def tpu_suggest(
+    target: str,
+    working_folder: str,
+    tries: list[str],
+    inputs: str = "inputs",
+    settings: list[str] | None = None,
+    chip: str = "",
+    top: int = 10,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Rank the block sizes or other keyword values of a Pallas kernel, as lanescope tpu suggest.
+
+    It compiles each combination of the tries, such as bm=128,256,512, for a TPU without
+    one and ranks them by the cycles that the TPU compiler estimates, which a timed run on
+    the TPU should confirm. It changes no file. target, working_folder, inputs, settings,
+    and chip are those of tpu_check, and top the settings that report shows. result gives
+    the current setting in current and the others in others, each with its params, its
+    error, and its kernels. compiled is false when no setting compiled.
+    """
+    if not tries:
+        raise ValueError("tries needs at least one NAME=V1,V2, such as bm=128,256")
+    options = ["--top", str(top)] + [part for values in tries for part in ("--try", values)]
+    return _tpu("suggest", target, working_folder, inputs, settings, chip, options, timeout_seconds)
+
+
 TOOLS = (explain, lanes, whatif, suggest, summary, compare)
 # The tools that run programs, which a server offers only with --allow-run.
 RUN_TOOLS = (record, time)
+# The tools that compile and run the JAX code of a file for a TPU, also only with --allow-run.
+TPU_TOOLS = (tpu_check, tpu_suggest)
+
+
+def _tpu(
+    action: str,
+    target: str,
+    working_folder: str,
+    inputs: str,
+    settings: list[str] | None,
+    chip: str,
+    options: list[str],
+    timeout: float,
+) -> dict:
+    """Run lanescope tpu with an action and return its report, its JSON, and its messages."""
+    if chip and chip not in chips.CHIPS:
+        raise ValueError(f"chip takes one of {', '.join(sorted(chips.CHIPS))}, not {chip!r}")
+    cwd = pathlib.Path(working_folder)
+    arguments = ["tpu", action, target, "--inputs", inputs]
+    arguments += [part for setting in settings or () for part in ("--set", setting)]
+    if chip:
+        arguments += ["--chip", chip]
+    with tempfile.TemporaryDirectory(prefix="lanescope-tpu-") as folder:
+        result = pathlib.Path(folder) / "result.json"
+        done = _run_lanescope([*arguments, *options, "--json", str(result)], cwd, timeout, (0, 1))
+        return {
+            "report": done.stdout,
+            "result": _json_file(result),
+            "compiled": done.returncode == 0,
+            "messages": _messages(done.stderr),
+        }
 
 
 def _load(path: pathlib.Path) -> tuple[Trace, list[dict]]:
@@ -495,16 +580,20 @@ def build_mcp_server(allow_run: bool = False):
     running = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
     for tool in RUN_TOOLS if allow_run else ():
         mcp.tool(annotations=running)(_reported(tool))
+    # The TPU tools write no file, but they run the Python code of the target.
+    compiling = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+    for tool in TPU_TOOLS if allow_run else ():
+        mcp.tool(annotations=compiling)(_reported(tool))
     return mcp
 
 
 def _run_lanescope(
-    arguments: list[str], cwd: pathlib.Path, timeout: float
+    arguments: list[str], cwd: pathlib.Path, timeout: float, accepted: tuple[int, ...] = (0,)
 ) -> subprocess.CompletedProcess:
     """Run a command of the lanescope command line and return it, raising ValueError on failure.
 
     The command runs in a session of its own, which lets a time limit stop the program
-    that it runs as well.
+    that it runs as well. A status outside accepted is a failure.
     """
     source = str(pathlib.Path(lanescope.__file__).parent.parent)
     path = os.environ.get("PYTHONPATH")
@@ -529,7 +618,7 @@ def _run_lanescope(
             f"the program still ran after {timeout:g} s and was stopped. A program that waits "
             "for input or hangs never ends; a longer run needs a larger timeout_seconds."
         ) from None
-    if process.returncode:
+    if process.returncode not in accepted:
         # The last message of the command line says why it stopped, and the program's own
         # last lines of error output often say why it failed.
         messages = _messages(err)
@@ -598,11 +687,11 @@ def serve(allow_run: bool = False) -> None:
     """
     server = build_mcp_server(allow_run)
     mode = (
-        "It offers record and time, which run programs on this machine, beside the tools "
-        "that read recordings."
+        "It offers record, time, tpu_check, and tpu_suggest, which run programs on this "
+        "machine, beside the tools that read recordings."
         if allow_run
-        else "It offers the tools that read recordings; lanescope mcp --allow-run adds record "
-        "and time, which run programs."
+        else "It offers the tools that read recordings; lanescope mcp --allow-run adds record, "
+        "time, tpu_check, and tpu_suggest, which run programs."
     )
     # Standard output carries the messages of the protocol, therefore the line goes to stderr.
     print(

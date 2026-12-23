@@ -2,16 +2,10 @@ import html
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from lanescope import __version__, text_view, trace_reports
+from lanescope import __version__, summary_text, text_view, trace_reports
 from lanescope.fixes import ranking
 from lanescope.model import global_memory, shared_memory
-from lanescope.model.counters import (
-    InstructionCounters,
-    count_instructions,
-    guessed_source_instructions,
-    lacks_opcode_rules,
-    worst_first,
-)
+from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
 from lanescope.trace import WARP_SIZE, Space, Trace
 
 CELL = 14
@@ -66,7 +60,9 @@ def render_trace_report(
     counters = worst_first(count_instructions(trace))
     worst = [counter for counter in counters if counter.excessive > 0]
     drawn = {_anchor(counter) for counter in worst[:limit]}
-    kernel = html.escape(str(trace.metadata.get("kernel", "kernel")))
+    recorded = trace_reports.explain(trace)
+    kernel = html.escape(recorded["name"] or "kernel")
+    full_name = html.escape(recorded["full_name"] or "")
     arch = html.escape(str(trace.metadata.get("arch", "unknown architecture")))
     parts = [
         "<!doctype html>",
@@ -75,10 +71,10 @@ def render_trace_report(
         f"<title>LaneScope report of {kernel}</title>",
         f"<style>{_css()}</style></head>",
         '<body><main class="viz-root">',
-        f"<h1>{kernel}</h1>",
+        f'<h1 title="{full_name}">{kernel}</h1>',
         f'<p class="sub">{arch}, {len(trace)} warp-level accesses, LaneScope {__version__}</p>',
         "<h2>Memory instructions</h2>",
-        _instruction_table(trace, counters, drawn),
+        _instruction_table(trace, counters, drawn, recorded["instructions"]),
         "<h2>Worst accesses</h2>",
     ]
     if not worst:
@@ -107,7 +103,13 @@ def degree_class(degree: int) -> int:
     raise ValueError(f"a bank serves 1 to 32 distinct words, not {degree}")
 
 
-def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn: set[str]) -> str:
+def _instruction_table(
+    trace: Trace,
+    counters: list[InstructionCounters],
+    drawn: set[str],
+    records: list[dict],
+) -> str:
+    """Return the table of the counters, with the marks that explain gives each in `records`."""
     head = "".join(
         f'<th class="num">{name}</th>' if numeric else f"<th>{name}</th>"
         for name, numeric in (
@@ -116,24 +118,15 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
             ("Requests", True), ("Unit", False), ("Achieved", True), ("Ideal", True),
         )
     )  # fmt: skip
-    guessed = guessed_source_instructions(trace)
-    plain = lacks_opcode_rules(trace)
-    marked = {text_view.GUESSED_MARK: False, text_view.PLAIN_RULES_MARK: False}
     rows = []
-    for counter in counters:
+    for counter, record in zip(counters, records, strict=True):
         line = trace.source_line(counter.pc)
         pc = f"{counter.pc:#06x}"
         # Only the worst instructions up to the limit get a section to link to.
         if _anchor(counter) in drawn:
             pc = f'<a href="#{_anchor(counter)}">{pc}</a>'
-        flags = trace_reports.estimate_flags(counter, guessed, plain)
-        marks = {
-            text_view.GUESSED_MARK: flags["guessed_zero_fill"],
-            text_view.PLAIN_RULES_MARK: flags["without_opcode_rules"],
-        }
-        for mark, found in marks.items():
-            marked[mark] |= found
-        pc += "".join(f" {mark}" for mark, found in marks.items() if found)
+        if marks := summary_text.line_marks(record):
+            pc += f" {marks}"
         conflicts = counter.conflicts if counter.space == Space.SHARED else ""
         origin = text_view.describe_origin(trace, counter.pc)
         cells = [
@@ -153,15 +146,11 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
             f'<td class="num">{counter.ideal}</td>',
         ]
         rows.append(f"<tr>{''.join(cells)}</tr>")
-    notes = {
-        text_view.GUESSED_MARK: text_view.GUESSED_ZERO_FILL,
-        text_view.PLAIN_RULES_MARK: text_view.WITHOUT_OPCODE_RULES,
-    }
-    footnotes = "".join(
-        f'<p class="sub">{mark} {html.escape(notes[mark])}</p>'
-        for mark, found in marked.items()
-        if found
-    )
+    notes = summary_text.estimate_notes(records)
+    if any(record["data_dependent"] for record in records):
+        note = summary_text.data_dependent_note("instruction")
+        notes.insert(0, summary_text.plain_sentence(note))
+    footnotes = "".join(f'<p class="sub">{html.escape(note)}</p>' for note in notes)
     return f'<div class="scroll"><table><tr>{head}</tr>{"".join(rows)}</table></div>{footnotes}'
 
 

@@ -1,4 +1,5 @@
 import ctypes
+import dataclasses
 import json
 import os
 import pathlib
@@ -1717,3 +1718,19 @@ def test_summary_markdown_escapes_the_marks_of_estimated_lines(
 def test_whatif_without_device_facts_prints_no_launch_line(trace_path, capsys):
     assert main(["whatif", str(trace_path), "--buffer", "0:4096", "--pad", "128:4"]) == 0
     assert "launch" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("arch", "noted"), [("sm_89", False), ("sm_90", True), ("sm_120", True)])
+def test_summary_says_that_distributed_shared_memory_and_tma_go_unrecorded_where_the_gpu_has_them(
+    tmp_path, capsys, arch, noted
+):
+    trace = demos.transpose_trace()
+    trace = dataclasses.replace(trace, metadata=trace.metadata | {"arch": arch})
+    trace.save(tmp_path / "trace-0.npz")
+    assert main(["summary", str(tmp_path)]) == 0
+    notes = [
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if "distributed shared memory" in line and "TMA" in line
+    ]
+    assert len(notes) == int(noted)

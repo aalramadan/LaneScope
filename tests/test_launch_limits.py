@@ -1,8 +1,15 @@
+import ctypes
 import json
 import pathlib
+import shutil
+import sys
 
 import pytest
 
+from lanescope import trace_reports
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver, DriverError
+from lanescope.cuda.toolchain import find_toolchain
 from lanescope.model.launch_limits import (
     BlockShared,
     DeviceLimits,
@@ -12,10 +19,13 @@ from lanescope.model.launch_limits import (
     block_threads,
     charged_shared_bytes,
     device_limits,
+    driver_blocks,
     layout_verdict,
     resident_blocks,
     shared_limit,
 )
+from lanescope.recorder import capture
+from lanescope.recorder.build import build_recorder
 from lanescope.trace import Access, Kind, Space, Trace
 
 # Nsight Compute 2026.4.0.10 launch limits of one small kernel on an RTX 5070 Laptop GPU
@@ -491,3 +501,106 @@ def test_a_padding_of_dynamic_shared_memory_names_the_bytes_that_the_launch_must
     assert verdict.sentence.endswith(
         "The launch must also ask for 64 more bytes of dynamic shared memory."
     )
+
+
+def test_the_driver_limit_counts_only_below_the_blocks_of_the_model():
+    assert resident_blocks(256, 4096, LIMITS, 32, driver_blocks=2).blocks == 2
+    assert resident_blocks(256, 4096, LIMITS, 32, driver_blocks=2).by_driver == 2
+    model = resident_blocks(256, 4096, LIMITS, 32)
+    assert resident_blocks(256, 4096, LIMITS, 32, driver_blocks=model.blocks) == model
+    assert resident_blocks(256, 4096, LIMITS, 32, driver_blocks=24) == model
+
+
+def test_a_padding_keeps_the_driver_limit_when_it_stays_below_the_model():
+    verdict = layout_verdict(exact(4096), 128, 256, LIMITS, 32, driver_blocks=2)
+    assert (verdict.blocks_before.blocks, verdict.blocks_after.blocks) == (2, 2)
+    assert verdict.outcome is Outcome.FITS
+
+
+def test_driver_blocks_come_from_the_recorded_occupancy():
+    assert driver_blocks({"max_active_blocks": 3}) == 3
+    assert driver_blocks({"max_active_blocks": 0}) is None
+    assert driver_blocks({}) is None
+
+
+def _has_gpu() -> bool:
+    try:
+        Driver().close()
+    except DriverError:
+        return False
+    return True
+
+
+TOOLS = find_toolchain()
+# A block that waits at barrier 7 holds eight of the barriers that the blocks of an SM share.
+BARRIER_KERNELS = """
+extern "C" __global__ void one_barrier(float* out) {
+    __shared__ float tile[32];
+    tile[threadIdx.x] = threadIdx.x;
+    __syncthreads();
+    out[threadIdx.x] = tile[31 - threadIdx.x];
+}
+extern "C" __global__ void eight_barriers(float* out) {
+    __shared__ float tile[32];
+    tile[threadIdx.x] = threadIdx.x;
+    asm volatile("bar.sync 7, %0;" :: "r"(blockDim.x) : "memory");
+    out[threadIdx.x] = tile[31 - threadIdx.x];
+}
+"""
+BARRIER_LAUNCH = """
+import ctypes
+import pathlib
+import sys
+
+from lanescope.cuda.driver import Driver
+
+driver = Driver()
+module = driver.load(pathlib.Path(sys.argv[1]).read_bytes())
+out = driver.alloc(4 * 32)
+for name in ("one_barrier", "eight_barriers"):
+    driver.launch(driver.function(module, name), (1, 1, 1), (32, 1, 1), [ctypes.c_uint64(out)])
+driver.close()
+"""
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or shutil.which("g++") is None or not _has_gpu(),
+    reason="NVRTC, g++, and a GPU are needed",
+)
+def test_a_recorded_kernel_of_many_barriers_holds_the_blocks_that_the_driver_allows(tmp_path):
+    driver = Driver()
+    try:
+        arch = driver.arch()
+        cubin = nvrtc.compile_cuda(
+            BARRIER_KERNELS, "barriers.cu", [f"--gpu-architecture={arch}"], TOOLS.nvrtc
+        ).cubin
+        module = driver.load(cubin)
+        allowed = []
+        for name in ("one_barrier", "eight_barriers"):
+            blocks = ctypes.c_int()
+            driver._call_driver_function(
+                "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                ctypes.byref(blocks),
+                driver.function(module, name),
+                32,
+                ctypes.c_size_t(0),
+            )
+            allowed.append(blocks.value)
+    finally:
+        driver.close()
+    (tmp_path / "barriers.cubin").write_bytes(cubin)
+    script = tmp_path / "launch.py"
+    script.write_text(BARRIER_LAUNCH)
+    build = build_recorder(tmp_path / "build", arch, TOOLS)
+    command = [sys.executable, str(script), str(tmp_path / "barriers.cubin")]
+    assert capture.record_command(command, build, tmp_path / "record", ctas=(0, 1)) == 0
+    paths = capture.import_recording(tmp_path / "record", TOOLS.disassemblers)
+    one, eight = (Trace.load(path) for path in paths)
+    assert [trace.metadata["max_active_blocks"] for trace in (one, eight)] == allowed
+    launch = trace_reports.recorded_launch(eight)
+    assert launch is not None
+    assert launch["limited_by"] == ["driver"]
+    assert launch["blocks"]["blocks"] == allowed[1] < launch["blocks"]["by_threads"]
+    plain = trace_reports.recorded_launch(one)
+    assert plain is not None
+    assert plain["blocks"]["by_driver"] is None

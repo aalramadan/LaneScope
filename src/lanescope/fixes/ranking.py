@@ -136,12 +136,13 @@ class LaunchCheck:
     registers: int | None = None
     static_bytes: int | None = None
     dynamic_limit: int | None = None
+    driver_blocks: int | None = None
 
     @property
     def blocks(self) -> launch_limits.ResidentBlocks:
         """Return the blocks per SM of the recorded launch."""
         return launch_limits.resident_blocks(
-            self.threads, self.shared.bytes, self.limits, self.registers
+            self.threads, self.shared.bytes, self.limits, self.registers, self.driver_blocks
         )
 
     def verdict(
@@ -165,6 +166,7 @@ class LaunchCheck:
             static_bytes=self.static_bytes,
             dynamic_limit=self.dynamic_limit,
             static_buffer=static_buffer,
+            driver_blocks=self.driver_blocks,
         )
 
 
@@ -408,6 +410,7 @@ def launch_check(
         launch_limits.block_registers(trace, launch_resources),
         launch_limits.block_static_bytes(trace, launch_resources),
         launch_limits.dynamic_shared_limit(trace.metadata),
+        launch_limits.driver_blocks(trace.metadata),
     )
 
 

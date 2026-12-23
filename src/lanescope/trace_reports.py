@@ -43,6 +43,11 @@ BLOCK_LIMITS = (
     ("by_threads", "threads", "the thread limit"),
     ("by_device", "device", "the block limit of the GPU"),
     ("by_registers", "registers", "registers"),
+    (
+        "by_driver",
+        "driver",
+        "the occupancy that the driver gives, which also counts block barriers",
+    ),
 )
 # An untouched tail this short is more often the pad of the last row of the array than a gap.
 SHORT_TAIL_BYTES = 128
@@ -409,10 +414,10 @@ def recorded_launch(
 ) -> dict | None:
     """Return the threads, the shared memory, and the blocks per SM of the recorded launch.
 
-    `limited_by` names the limits that set the blocks per SM: shared, threads, device, or
-    registers. `registers` gives the registers per thread of the recorded kernel, or None.
-    Without a register count, the blocks per SM are an upper bound. Without the block size
-    and the device facts of the trace, the answer is None.
+    `limited_by` names the limits that set the blocks per SM: shared, threads, device,
+    registers, or driver. `registers` gives the registers per thread of the recorded kernel,
+    or None. Without a register count, the blocks per SM are an upper bound. Without the
+    block size and the device facts of the trace, the answer is None.
     """
     check = ranking.launch_check(trace, launch_resources)
     if check is None:
@@ -460,6 +465,7 @@ def _blocks_record(blocks: launch_limits.ResidentBlocks) -> dict:
         "by_threads": blocks.by_threads,
         "by_device": blocks.by_device,
         "by_registers": blocks.by_registers,
+        "by_driver": blocks.by_driver,
     }
 
 

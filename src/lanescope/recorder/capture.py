@@ -72,7 +72,7 @@ MANIFEST_COUNTS = (
 # The facts of a launch that its trace keeps under the same names.
 LAUNCH_FACTS = (
     "pid", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes", "compiled_registers",
-    "exited", "threads", "device",
+    "max_active_blocks", "exited", "threads", "device",
 )  # fmt: skip
 # The header and the counters of a launch in pinned memory, before its records.
 BUFFER_BYTES = 72
@@ -328,6 +328,7 @@ LAUNCH_FIELDS = {
     "static_shared_bytes": _count,
     "max_dynamic_shared_bytes": _count,
     "compiled_registers": _count,
+    "max_active_blocks": _count,
     "exited": _count,
     "threads": _count,
     "device": lambda value: isinstance(value, dict) and all(_count(v) for v in value.values()),

@@ -79,18 +79,23 @@ class BlockShared:
 class ResidentBlocks:
     """The thread blocks per SM that shared memory, threads, registers, and the device allow.
 
-    The register limit is None without the register count of the kernel or of the SM.
+    The register limit is None without the register count of the kernel or of the SM. The
+    driver limit is the occupancy that the driver gave the recorded launch, which also
+    counts block barriers, and None where it allows as many blocks as the other limits.
     """
 
     by_shared: int
     by_threads: int
     by_device: int
     by_registers: int | None = None
+    by_driver: int | None = None
 
     @property
     def blocks(self) -> int:
         """Return the blocks per SM that all the known limits allow together."""
-        known = (self.by_shared, self.by_threads, self.by_device, self.by_registers)
+        known = (
+            self.by_shared, self.by_threads, self.by_device, self.by_registers, self.by_driver
+        )  # fmt: skip
         return min(limit for limit in known if limit is not None)
 
 
@@ -313,6 +318,16 @@ def block_static_bytes(
     return static if _count(static) else None
 
 
+def driver_blocks(metadata: Mapping[str, Any]) -> int | None:
+    """Return the blocks per SM that the driver allowed the recorded launch, or None if unknown.
+
+    The recorder asks the driver without dynamic shared memory, which the launch data of the
+    sanitizer does not give, so the count holds every limit but that one.
+    """
+    found = metadata.get("max_active_blocks")
+    return found if _count(found) and found > 0 else None
+
+
 def dynamic_shared_limit(metadata: Mapping[str, Any]) -> int | None:
     """Return the dynamic shared memory that the kernel allows a block, or None if unknown."""
     found = metadata.get("max_dynamic_shared_bytes")
@@ -326,11 +341,17 @@ def charged_shared_bytes(request: int, limits: DeviceLimits) -> int:
 
 
 def resident_blocks(
-    threads: int, request: int, limits: DeviceLimits, registers: int | None = None
+    threads: int,
+    request: int,
+    limits: DeviceLimits,
+    registers: int | None = None,
+    driver_blocks: int | None = None,
 ) -> ResidentBlocks:
     """Return the blocks per SM for a block of `threads` threads that asks for `request` bytes.
 
     `registers` is the register count of a thread, which the register limit needs.
+    `driver_blocks` is the occupancy that the driver gave the launch, which counts only when
+    it allows fewer blocks than the other limits.
     """
     charged = charged_shared_bytes(request, limits)
     by_shared = limits.shared_bytes_per_sm // charged if charged else limits.blocks_per_sm
@@ -338,9 +359,12 @@ def resident_blocks(
     by_registers = None
     if registers is not None and limits.registers_per_sm is not None:
         by_registers = register_blocks(warps, registers, limits.registers_per_sm)
-    return ResidentBlocks(
+    found = ResidentBlocks(
         by_shared, limits.threads_per_sm // (warps * WARP_SIZE), limits.blocks_per_sm, by_registers
     )
+    if driver_blocks is not None and driver_blocks < found.blocks:
+        return dataclasses.replace(found, by_driver=driver_blocks)
+    return found
 
 
 def register_blocks(warps: int, registers: int, registers_per_sm: int) -> int:
@@ -368,21 +392,23 @@ def layout_verdict(
     static_bytes: int | None = None,
     dynamic_limit: int | None = None,
     static_buffer: bool | None = None,
+    driver_blocks: int | None = None,
 ) -> LayoutVerdict:
     """Return what adding `extra_bytes` of shared memory to every block does to the launch.
 
     `registers` is the register count of a thread, without which the blocks per SM are an
     upper bound. `static_bytes`, the dynamic shared memory limit that the kernel set, and
     whether the buffer is a static array judge a change past 48 KB; without them a change
-    that passes 48 KB is over the limit.
+    that passes 48 KB is over the limit. `driver_blocks` is the occupancy that the driver
+    gave the recorded launch.
     """
     after = shared.bytes + extra_bytes
     return LayoutVerdict(
         bytes_before=shared.bytes,
         bytes_after=after,
         lower_bound=shared.lower_bound,
-        blocks_before=resident_blocks(threads, shared.bytes, limits, registers),
-        blocks_after=resident_blocks(threads, after, limits, registers),
+        blocks_before=resident_blocks(threads, shared.bytes, limits, registers, driver_blocks),
+        blocks_after=resident_blocks(threads, after, limits, registers, driver_blocks),
         limit_before=shared_limit(shared.bytes, limits),
         limit_after=shared_limit(after, limits),
         shared_bytes_per_block=limits.shared_bytes_per_block,

@@ -931,3 +931,20 @@ def test_a_fix_tab_opened_before_the_ranking_arrives_takes_its_best_fix(
         expect(page.locator("#result .hero .figure")).to_have_text("0")
         assert swizzle_controls(page) == ["5", "2", "5"]
         page.close()
+
+
+def test_the_summary_on_a_phone_keeps_room_for_the_line_and_kernel_names(browser, tmp_path, serve):
+    demos.transpose_trace().save(tmp_path / "trace-0.npz")
+    demos.row_sums_trace().save(tmp_path / "trace-1.npz")
+    with serve([tmp_path]) as server:
+        context = browser.new_context(viewport={"width": 390, "height": 844})
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        page.wait_for_selector("#summary-lines tr")
+        tables = page.locator("table.ranking")
+        for table, names in ((tables.nth(0), ("Line", "Kernel")), (tables.nth(1), ("Kernel",))):
+            for name in names:
+                header = table.locator("th", has_text=re.compile(f"^{name}$"))
+                box = header.bounding_box()
+                assert box is not None and box["width"] >= 96, (name, box)
+        context.close()

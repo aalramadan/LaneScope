@@ -1,6 +1,9 @@
+import functools
+import http.server
 import json
 import pathlib
 import runpy
+import threading
 
 import pytest
 
@@ -90,3 +93,24 @@ def test_browser_api_sums_the_demo_in_one_call_without_threads(api):
     assert "demo/5_histogram.npz" in runs
     histogram = next(line for line in data["lines"] if line["run"] == "demo/5_histogram.npz")
     assert histogram["data_dependent"] is True
+
+
+def test_built_page_that_cannot_load_python_says_so_in_place_of_loading(tmp_path, browser):
+    build_site = runpy.run_path(str(ROOT / "scripts" / "build_site.py"))
+    build_site["assemble"](tmp_path, "lanescope-1.0.0-py3-none-any.whl")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        page = browser.new_page()
+        page.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/")
+        banner = page.locator("#banner")
+        banner.wait_for(state="visible")
+        assert "cdn.jsdelivr.net" in banner.inner_text()
+        assert "reload" in banner.inner_text()
+        assert page.locator("#pyodide-status").count() == 0
+        page.close()
+    finally:
+        server.shutdown()
+        server.server_close()

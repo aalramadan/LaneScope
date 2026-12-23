@@ -187,7 +187,6 @@ export function diagnosis(record, access, totals) {
   const noun = shared ? "passes" : "sectors";
   const kernelExcess = totals[record.unit]?.excessive ?? 0;
   const part = share(kernelExcess > 0 ? record.excessive / kernelExcess : 0);
-  const where = record.line ? "This line" : "This instruction";
   const memory = shared ? "shared-memory passes" : "global-memory sectors";
   const all = totals[record.unit]?.achieved ?? 0;
   const cut = all ? ` Removing them would cut the ${memory} of the kernel by ${percent(record.excessive, all)}.` : "";
@@ -198,7 +197,7 @@ export function diagnosis(record, access, totals) {
     cause: shared ? sharedCause(record, access, kind) : globalCause(access, kind),
     cost:
       `Over the whole run, this ${kind} ${verb} ${count(record.achieved)} ${noun} where ${count(record.ideal)} would do. ` +
-      `${where} causes ${part === "all" ? "all the" : `${part} of the`} extra ${noun} of the kernel.${cut}`,
+      `This instruction causes ${part === "all" ? "all the" : `${part} of the`} extra ${noun} of the kernel.${cut}`,
     advice: shared
       ? ""
       : `Fix by letting neighboring threads touch neighboring addresses. A warp then fills each sector it ${verb}.`,

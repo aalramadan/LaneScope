@@ -57,7 +57,7 @@ def test_the_card_explains_the_conflict_and_its_fix_in_plain_words(page):
     expect(card.locator(".diagnosis-title")).to_have_text("Bank conflicts")
     expect(card.locator(".diagnosis-badge")).to_have_text("32× the passes it needs")
     expect(card).to_contain_text("up to 32 threads hit different words in the same bank")
-    expect(card).to_contain_text("This line causes all the extra passes of the kernel.")
+    expect(card).to_contain_text("This instruction causes all the extra passes of the kernel.")
     fix = card.locator(".fix-line")
     expect(fix).to_contain_text("This removes all 3,968 extra passes on this buffer.")
 
@@ -900,4 +900,51 @@ def test_the_summary_notes_say_what_a_partial_recording_left_out(browser, tmp_pa
         expect(page.locator("#summary-notes li").first).to_have_text(
             "Partial recording: the first 8 thread blocks of each launch."
         )
+        context.close()
+
+
+def swizzle_controls(page):
+    return [page.locator(f"#swizzle-{name}").input_value() for name in ("bits", "base", "shift")]
+
+
+def test_each_fix_tab_opens_on_the_best_ranked_fix_of_its_kind_after_another_tab(page):
+    expect(page.locator("#suggestion-list li").first).to_be_visible()
+    page.locator('input[name="kind"][value="padding"]').check(force=True)
+    expect(page.locator("#result .hero .figure")).to_have_text("0")
+    page.locator('input[name="kind"][value="swizzle"]').check(force=True)
+    expect(page.locator("#result .hero .figure")).to_have_text("0")
+    assert swizzle_controls(page) == ["5", "2", "5"]
+
+
+def test_a_fix_tab_opened_before_the_ranking_arrives_takes_its_best_fix(
+    browser, tmp_path, serve, monkeypatch, slow
+):
+    demos.transpose_trace().save(tmp_path / "transpose.npz")
+    monkeypatch.setattr(gui.LoadedTrace, "suggest", slow(gui.LoadedTrace.suggest, 1.5))
+    with serve([tmp_path]) as server:
+        page = browser.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/#trace=0/transpose.npz")
+        expect(page.locator("#fix-form")).to_be_visible()
+        expect(page.locator("#suggestions-note")).to_contain_text("Searching")
+        page.locator('input[name="kind"][value="swizzle"]').check(force=True)
+        expect(page.locator("#suggestion-list li").first).to_be_visible(timeout=20000)
+        expect(page.locator("#result .hero .figure")).to_have_text("0")
+        assert swizzle_controls(page) == ["5", "2", "5"]
+        page.close()
+
+
+def test_the_summary_on_a_phone_keeps_room_for_the_line_and_kernel_names(browser, tmp_path, serve):
+    demos.transpose_trace().save(tmp_path / "trace-0.npz")
+    demos.row_sums_trace().save(tmp_path / "trace-1.npz")
+    with serve([tmp_path]) as server:
+        context = browser.new_context(viewport={"width": 390, "height": 844})
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        page.wait_for_selector("#summary-lines tr")
+        tables = page.locator("table.ranking")
+        for table, names in ((tables.nth(0), ("Line", "Kernel")), (tables.nth(1), ("Kernel",))):
+            for name in names:
+                header = table.locator("th", has_text=re.compile(f"^{name}$"))
+                box = header.bounding_box()
+                assert box is not None and box["width"] >= 96, (name, box)
         context.close()

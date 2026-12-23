@@ -1330,6 +1330,18 @@ table.ranking {
   width: 96px;
 }
 
+/* A phone keeps the extra passes, the line, and the kernel, the columns that name a fix. */
+@media (max-width: 600px) {
+  .ranking .share-col,
+  .ranking .launches-col,
+  .ranking .time-col {
+    display: none;
+  }
+  .ranking .extra-col {
+    width: 96px;
+  }
+}
+
 .ranking th {
   color: var(--muted);
   font-weight: 500;

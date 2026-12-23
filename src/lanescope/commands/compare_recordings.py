@@ -301,9 +301,24 @@ def _timing_steps(
 
     lanescope time runs the stored command of a folder, which a folder without run.json
     lacks, and times the two sides in turns whenever each of them has one, since times of
-    separate calls do not compare.
+    separate calls do not compare. Two sides in one folder, or a side whose folder holds
+    other traces, need folders of their own, since kernel times cover a whole folder.
     """
     folders = [recording_comparison.times_folder(path) for path in (before, after)]
+    if folders[0] == folders[1] and before != after:
+        return [
+            (
+                "Next step: ",
+                Code(str(folders[0])),
+                " holds both sides, and its kernel times would not tell them apart. ",
+                Code("lanescope record --out before -- ./my_app"),
+                " and ",
+                Code("lanescope record --out after -- ./my_app"),
+                " record each build into a folder of its own, and ",
+                Code("lanescope time before after"),
+                " then times the two in turns.",
+            )
+        ]
     if all(_has_command(folder) for folder in folders):
         shown = " ".join(quoted(folder) for folder in folders)
         return [
@@ -316,9 +331,24 @@ def _timing_steps(
             )
         ]
     steps: list[Sentence] = []
+    paths = {"before": before, "after": after}
     for side, folder in untimed:
         shown = quoted(folder)
-        if _has_command(folder):
+        if _holds_other_traces(folder, paths[side]):
+            steps.append(
+                (
+                    f"Next step for the {side} side: ",
+                    Code(str(folder)),
+                    " holds other traces beside ",
+                    Code(paths[side].name),
+                    ", whose kernel times would mix with its own. ",
+                    Code(f"lanescope record --out {side} -- ./my_app"),
+                    " records the program into a folder of its own, and ",
+                    Code(f"lanescope time {side}"),
+                    " then times its kernels.",
+                )
+            )
+        elif _has_command(folder):
             steps.append(
                 (
                     f"Next step for the {side} side: ",
@@ -345,6 +375,11 @@ def _timing_steps(
 
 def _has_command(folder: pathlib.Path) -> bool:
     return (folder / kernel_times.RUN_FILE).is_file()
+
+
+def _holds_other_traces(folder: pathlib.Path, path: pathlib.Path) -> bool:
+    """Return whether a side given as a trace file shares its folder with other traces."""
+    return not path.is_dir() and any(found != path for found in folder.glob("*.npz"))
 
 
 def _row_name(row: dict) -> Code:

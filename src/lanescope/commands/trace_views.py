@@ -1,6 +1,7 @@
 import argparse
 import json
 import pathlib
+import re
 import sys
 
 import numpy as np
@@ -9,7 +10,7 @@ from lanescope import kernel_times, summary, summary_text, text_view, trace_repo
 from lanescope.commands import argument_types
 from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
 from lanescope.model.data_dependence import data_dependent
-from lanescope.trace import Space, Trace
+from lanescope.trace import Space, Trace, read_metadata
 
 TRACE_HELP = "trace file, or recording folder for the trace with its worst line"
 
@@ -26,6 +27,8 @@ BANK_GRID_KEY = """key:
 NAMED = 10
 # A summary of more traces than this shows its progress on a terminal.
 PROGRESS_TRACES = 8
+# GPUs from sm_90 on run thread block clusters and TMA copies, which the recorder leaves out.
+CLUSTER_ARCH = 90
 
 TABLE_HEADER = (
     f"{'pc':8}{'line':>5}  {'space':7}{'kind':6}{'width':>5}{'requests':>10}  {'unit':11}"
@@ -122,10 +125,26 @@ def pick_trace(
         )
     if not path.is_dir():
         return path, None
-    paths = summary.trace_files(path, summary.MAX_TRACES)
+    trace, pc = worst_trace(path)
+    shown = text_view.printable(path)
+    if pc is None:
+        why = f"the first trace in {shown}, since no line adds extra passes or sectors"
+    else:
+        at_pc = f", at pc {pc}" if with_pc else ""
+        why = f"the trace of the worst line in {shown}{at_pc}"
+    print(f"lanescope: {command} shows {text_view.printable(trace)}, {why}.", file=sys.stderr)
+    return trace, pc
+
+
+def worst_trace(folder: pathlib.Path) -> tuple[pathlib.Path, str | None]:
+    """Return the trace of the worst line of a recording folder with its PC.
+
+    A recording without extra passes or sectors gives its first readable trace, without a PC.
+    """
+    paths = summary.trace_files(folder, summary.MAX_TRACES)
     if not paths:
         raise ValueError(
-            f"{path} holds no trace files. lanescope record --out {summary_text.quoted(path)} "
+            f"{folder} holds no trace files. lanescope record --out {summary_text.quoted(folder)} "
             "-- ./my_app records a program into it."
         )
     facts = list(summary.read_many(paths, processes=True))
@@ -133,17 +152,11 @@ def pick_trace(
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
     place = summary.worst_place(data)
-    shown = text_view.printable(path)
     if place is None:
-        trace = next(found for found, read in zip(paths, facts, strict=True) if read is not None)
-        why = f"the first trace in {shown}, since no line adds extra passes or sectors"
-        pc = None
-    else:
-        trace, pc = pathlib.Path(place[0]), place[1]
-        at_pc = f", at pc {pc}" if with_pc else ""
-        why = f"the trace of the worst line in {shown}{at_pc}"
-    print(f"lanescope: {command} shows {text_view.printable(trace)}, {why}.", file=sys.stderr)
-    return trace, pc
+        return next(
+            found for found, read in zip(paths, facts, strict=True) if read is not None
+        ), None
+    return pathlib.Path(place[0]), place[1]
 
 
 def print_explanation(args: argparse.Namespace) -> int:
@@ -238,7 +251,8 @@ def _summary(args: argparse.Namespace) -> int:
     paths = list(found.values())
     if not paths:
         raise ValueError(f"found no trace files in {', '.join(str(root) for root in args.paths)}")
-    data = summary.summarize_files(paths, _read_facts(paths), by_template=not args.instances)
+    facts = _read_facts(paths)
+    data = summary.summarize_files(paths, facts, by_template=not args.instances)
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
     unit = "sectors" if args.global_memory else "wavefronts"
@@ -266,6 +280,14 @@ def _summary(args: argparse.Namespace) -> int:
         )
     for note in summary_text.notes(data):
         print(f"lanescope: {note}", file=sys.stderr)
+    first = next(path for path, read in zip(paths, facts, strict=True) if read is not None)
+    arch = str(read_metadata(first).get("arch", ""))
+    if (number := re.match(r"sm_(\d+)", arch)) and int(number[1]) >= CLUSTER_ARCH:
+        print(
+            "lanescope: LaneScope does not record distributed shared memory or TMA copies, "
+            f"which kernels on {arch} can use, and these counts leave them out.",
+            file=sys.stderr,
+        )
     if len(paths) == summary.MAX_TRACES:
         limit = f"{summary.MAX_TRACES:,}"
         print(f"lanescope: summed only the first {limit} trace files", file=sys.stderr)

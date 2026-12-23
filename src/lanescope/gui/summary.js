@@ -95,10 +95,10 @@ function renderLines(data, unit, open) {
       const row = openingRow(line.worst, open);
       row.append(
         extraCell(line, peak),
-        tableCell(format.percent(line.excessive, line.kernel_achieved), "num"),
+        tableCell(format.percent(line.excessive, line.kernel_achieved), "num share-col"),
         lineCell(line),
         kernelCell(line, data.runs.length > 1, line.instances),
-        tableCell(format.count(line.launches), "num"),
+        tableCell(format.count(line.launches), "num launches-col"),
       );
       return row;
     }),
@@ -154,15 +154,15 @@ function kernelRow(entry, unit, peak, open, name, runTimes) {
   extra.append(meter(counts.excessive, peak));
   row.append(
     extra,
-    tableCell(format.percent(counts.excessive, counts.achieved), "num"),
+    tableCell(format.percent(counts.excessive, counts.achieved), "num share-col"),
     name,
-    tableCell(format.count(entry.launches), "num"),
+    tableCell(format.count(entry.launches), "num launches-col"),
   );
   if (runTimes) {
     const timed = entry.time_ns !== null;
     row.append(
-      tableCell(timed ? format.duration(entry.time_ns) : "–", "num"),
-      tableCell(timed ? format.percent(entry.time_ns, runTimes.get(entry.run) ?? 0) : "–", "num"),
+      tableCell(timed ? format.duration(entry.time_ns) : "–", "num time-col"),
+      tableCell(timed ? format.percent(entry.time_ns, runTimes.get(entry.run) ?? 0) : "–", "num share-col"),
     );
   }
   return row;

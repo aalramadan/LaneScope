@@ -1,26 +1,36 @@
-import functools
+import inspect
 import json
 import os
 import pathlib
 import signal
 import subprocess
 import sys
+import tempfile
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
+from typing import Annotated
 
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
 from lanescope.commands import trace_views
+from lanescope.commands.layout_changes import _worst_fixable_line
 from lanescope.cuda import install_extras
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
+from lanescope.model.counters import count_instructions, worst_first
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
+from lanescope.tpu import chips
 from lanescope.trace import Trace
 
 try:
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.mcpserver.resolve import ListRoots, Resolve
+    from mcp.types import ListRootsResult, ToolAnnotations
 except ImportError:  # The MCP SDK is an optional dependency.
-    MCPServer = ToolError = None
+    Context = MCPServer = ToolError = ListRoots = Resolve = ListRootsResult = None
+    ToolAnnotations = None
 
 # A program that runs longer than this under record or time is stopped, unless the call
 # gives another limit.
@@ -32,6 +42,33 @@ LISTED_TRACES = 50
 LANESCOPE = [sys.executable, "-m", "lanescope"]
 # A failed run quotes this many of the last lines of the error output of its program.
 QUOTED_LINES = 5
+# The arguments that name files or folders, which a relative path names inside a root of
+# the client, or inside the folder of the server for a client without roots.
+PATH_ARGUMENTS = ("trace_path", "recording_path", "before_path", "after_path", "working_folder")
+# What a coding agent reads first: the loop of a fix and when to use each tool.
+INSTRUCTIONS = """\
+LaneScope counts the shared-memory bank conflicts and global-memory sectors of CUDA \
+kernels as Nsight Compute does, from a recording of their memory accesses, and ranks \
+the layout changes that remove them. The loop of a fix:
+1. record runs a CUDA program under the recorder and writes a recording folder. The \
+server offers it when it runs as lanescope mcp --allow-run; otherwise run lanescope \
+record --out FOLDER -- ./my_app in a shell.
+2. summary ranks the kernels and source lines of a recording by their extra wavefronts \
+and sectors. Use it first on every recording; each line names its trace and pc.
+3. suggest ranks paddings, swizzles, and column layouts of the shared buffer of the worst \
+line, or of a trace and pc that summary names, with the C++ of each change.
+4. whatif predicts the counts of one chosen change before the code changes, such as a \
+padding that the code can take more easily than the best change.
+5. After the change, record the new build into a second folder. time runs the stored \
+commands of both folders in turns and measures each kernel; it also needs --allow-run.
+6. compare sets the second recording against the first, with the counts and, after time, \
+the speedup of each kernel.
+explain and lanes show the counts of every instruction of a trace and the lanes of one \
+access, for a closer look at a line. A tool that takes a trace also takes a recording \
+folder and then reads the trace of its worst line. A relative path names a file in a \
+root of the client; an absolute path always works. With --allow-run, tpu_check and \
+tpu_suggest compile the Pallas kernels of a JAX function for a TPU without one and rank \
+their block sizes by the cycles that the TPU compiler estimates."""
 
 
 def explain(trace_path: str) -> dict:
@@ -51,22 +88,38 @@ def explain(trace_path: str) -> dict:
     count, which makes the blocks an upper bound), limited_by naming the limits that set
     them, and a sentence to show. It is null for a trace without device facts, such as one
     recorded by an earlier version. After lanescope time of the recording, the shared memory
-    is the one measured at launch, with lower_bound false.
+    is the one measured at launch, with lower_bound false. A recording folder in trace_path
+    stands for the trace of its worst line, which picked names with the pc of that line.
     """
-    trace, resources = _load(trace_path)
-    return trace_reports.explain(trace, resources)
+    path, picked = _picked(trace_path)
+    trace, resources = _load(path)
+    return _with_picked(picked, trace_reports.explain(trace, resources))
 
 
-def lanes(trace_path: str, pc: str) -> str:
+def lanes(trace_path: str, pc: str = "") -> str:
     """Return the lane-by-bank or lane-by-sector view of the worst access of an instruction.
 
     For an instruction whose conflicts follow the values the kernel reads, a last line says
     that a layout change may remove a part of them and that lanescope suggest ranks each
-    change on the recorded values.
+    change on the recorded values. A recording folder in trace_path stands for the trace of
+    its worst line, and pc for that line by default; a first line then names both. Without
+    pc, a trace file shows its worst instruction.
     """
-    trace = Trace.load(trace_path)
-    view = trace_reports.lanes(trace, int(pc, 0))
-    note = trace_views.data_dependent_lanes_note(trace, int(pc, 0))
+    path, picked = _picked(trace_path)
+    trace = Trace.load(path)
+    if pc:
+        address = _address(pc)
+    elif picked is not None and picked["pc"] is not None:
+        address = int(picked["pc"], 16)
+    else:
+        counters = worst_first(count_instructions(trace))
+        if not counters:
+            raise ValueError(f"{path} holds no memory access")
+        address = counters[0].pc
+    view = trace_reports.lanes(trace, address)
+    if picked is not None:
+        view = f"pc {address:#x} of {path}, the trace of the worst line in {trace_path}\n\n{view}"
+    note = trace_views.data_dependent_lanes_note(trace, address)
     return f"{view}\n\n{note}" if note else view
 
 
@@ -98,7 +151,9 @@ def whatif(
     blocks_before and blocks_after with the limit of each of shared memory, threads, the
     device, and registers (by_registers, null without a register count), the shared memory
     limit it stays under in limit_before and limit_after (default, opt-in, or beyond the
-    opt-in), and a sentence to show. It is null for a trace without device facts.
+    opt-in), and a sentence to show. It is null for a trace without device facts. A
+    recording folder in trace_path stands for the trace of its worst line, which picked
+    names with the pc of that line.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -122,8 +177,9 @@ def whatif(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
             "for a column layout"
         )
-    trace, resources = _load(trace_path)
-    return trace_reports.whatif(trace, buffer, change, resources)
+    path, picked = _picked(trace_path)
+    trace, resources = _load(path)
+    return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources))
 
 
 def suggest(
@@ -169,19 +225,35 @@ def suggest(
     limits of shared memory, threads, the device, or registers that set its blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that
     keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
+    A recording folder in trace_path, without pc and buffer, stands for the trace of its
+    worst line that a layout change can fix, which picked names with its pc, kernel, and
+    excessive wavefronts.
     """
     if buffer_start and not buffer_size:
         raise ValueError("a buffer needs buffer_size beside buffer_start")
     buffer = Buffer(buffer_start, buffer_size) if buffer_size else None
-    trace, resources = _load(trace_path)
-    return trace_reports.suggest(
-        trace,
-        buffer,
-        int(pc, 0) if pc else None,
-        limit,
-        element_bytes or None,
-        same_launch,
-        resources,
+    path = pathlib.Path(trace_path)
+    picked = None
+    if path.is_dir():
+        if pc or buffer is not None:
+            raise ValueError(
+                "a recording folder takes no pc or buffer; give one of its traces, such as the "
+                "trace that summary names for the line"
+            )
+        picked = _worst_fixable_line(path)
+        path, pc = pathlib.Path(picked["trace"]), picked["pc"]
+    trace, resources = _load(path)
+    return _with_picked(
+        picked,
+        trace_reports.suggest(
+            trace,
+            buffer,
+            _address(pc) if pc else None,
+            limit,
+            element_bytes or None,
+            same_launch,
+            resources,
+        ),
     )
 
 
@@ -336,15 +408,159 @@ def time(folders: list[str], rounds: int = 5, timeout_seconds: float = DEFAULT_T
     }
 
 
+def tpu_check(
+    target: str,
+    working_folder: str,
+    inputs: str = "inputs",
+    settings: list[str] | None = None,
+    chip: str = "",
+    lines: int = 8,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Compile the Pallas kernels of a JAX function for a TPU, as lanescope tpu check does.
+
+    It needs no TPU and changes no file. target is FILE[:FUNCTION], the function kernel by
+    default, with FILE relative to working_folder, where the command runs. inputs names
+    the shapes and dtypes of the arguments in that file, or a function that returns them,
+    settings holds NAME=VALUE keyword values of the function, and chip the TPU generation,
+    v5e by default. The answer gives the text of the command in report, with the estimated
+    cycles, spills, VMEM buffers, and the lines busiest source lines of each kernel, and its
+    JSON in result: the target, the chip with its VMEM limit, and in current the setting
+    with its error, its kernels, and grid_gaps that may make the result wrong. compiled is
+    false when the compile failed, whose reason report and current.error give.
+    """
+    options = ["--lines", str(lines)]
+    return _tpu("check", target, working_folder, inputs, settings, chip, options, timeout_seconds)
+
+
+def tpu_suggest(
+    target: str,
+    working_folder: str,
+    tries: list[str],
+    inputs: str = "inputs",
+    settings: list[str] | None = None,
+    chip: str = "",
+    top: int = 10,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Rank the block sizes or other keyword values of a Pallas kernel, as lanescope tpu suggest.
+
+    It compiles each combination of the tries, such as bm=128,256,512, for a TPU without
+    one and ranks them by the cycles that the TPU compiler estimates, which a timed run on
+    the TPU should confirm. It changes no file. target, working_folder, inputs, settings,
+    and chip are those of tpu_check, and top the settings that report shows. result gives
+    the current setting in current and the others in others, each with its params, its
+    error, and its kernels. compiled is false when no setting compiled.
+    """
+    if not tries:
+        raise ValueError("tries needs at least one NAME=V1,V2, such as bm=128,256")
+    options = ["--top", str(top)] + [part for values in tries for part in ("--try", values)]
+    return _tpu("suggest", target, working_folder, inputs, settings, chip, options, timeout_seconds)
+
+
 TOOLS = (explain, lanes, whatif, suggest, summary, compare)
 # The tools that run programs, which a server offers only with --allow-run.
 RUN_TOOLS = (record, time)
+# The tools that compile and run the JAX code of a file for a TPU, also only with --allow-run.
+TPU_TOOLS = (tpu_check, tpu_suggest)
 
 
-def _load(trace_path: str) -> tuple[Trace, list[dict]]:
+def _tpu(
+    action: str,
+    target: str,
+    working_folder: str,
+    inputs: str,
+    settings: list[str] | None,
+    chip: str,
+    options: list[str],
+    timeout: float,
+) -> dict:
+    """Run lanescope tpu with an action and return its report, its JSON, and its messages."""
+    if chip and chip not in chips.CHIPS:
+        raise ValueError(f"chip takes one of {', '.join(sorted(chips.CHIPS))}, not {chip!r}")
+    cwd = pathlib.Path(working_folder)
+    arguments = ["tpu", action, target, "--inputs", inputs]
+    arguments += [part for setting in settings or () for part in ("--set", setting)]
+    if chip:
+        arguments += ["--chip", chip]
+    with tempfile.TemporaryDirectory(prefix="lanescope-tpu-") as folder:
+        result = pathlib.Path(folder) / "result.json"
+        done = _run_lanescope([*arguments, *options, "--json", str(result)], cwd, timeout, (0, 1))
+        return {
+            "report": done.stdout,
+            "result": _json_file(result),
+            "compiled": done.returncode == 0,
+            "messages": _messages(done.stderr),
+        }
+
+
+def _load(path: pathlib.Path) -> tuple[Trace, list[dict]]:
     """Return a trace with the launch configurations that lanescope time measured for it."""
-    trace = Trace.load(trace_path)
-    return trace, kernel_times.trace_launch_resources(pathlib.Path(trace_path), trace.metadata)
+    trace = Trace.load(path)
+    return trace, kernel_times.trace_launch_resources(path, trace.metadata)
+
+
+def _picked(trace_path: str) -> tuple[pathlib.Path, dict | None]:
+    """Return the trace file of a path, with the trace and the PC picked in a recording folder."""
+    path = pathlib.Path(trace_path)
+    if not path.is_dir():
+        return path, None
+    trace, pc = trace_views.worst_trace(path)
+    return trace, {"trace": str(trace), "pc": pc}
+
+
+def _with_picked(picked: dict | None, data: dict) -> dict:
+    return data if picked is None else {"picked": picked} | data
+
+
+def _address(pc: str) -> int:
+    try:
+        return int(pc, 0)
+    except ValueError:
+        raise ValueError(f"pc takes an address such as 0x120, not {pc!r}") from None
+
+
+def _client_roots(ctx: Context) -> ListRoots | None:
+    """Ask the client for its roots, where it declared that it has them."""
+    capabilities = ctx.client_capabilities
+    if capabilities is None or capabilities.roots is None:
+        return None
+    assert ListRoots is not None
+    return ListRoots()
+
+
+def _root_folders(roots: ListRootsResult | None) -> list[pathlib.Path]:
+    """Return the local folders of the roots of a client."""
+    if roots is None:
+        return []
+    locations = [urllib.parse.urlparse(str(root.uri)) for root in roots.roots]
+    return [
+        pathlib.Path(urllib.request.url2pathname(location.path))
+        for location in locations
+        if location.scheme == "file"
+    ]
+
+
+def _resolved(given: str, roots: list[pathlib.Path]) -> str:
+    """Return the absolute path of a file or folder that a tool takes, which must exist.
+
+    A relative path names the first root of the client that holds it, or the folder of the
+    server for a client without roots.
+    """
+    path = pathlib.Path(given).expanduser()
+    if path.is_absolute():
+        if not path.exists():
+            raise ValueError(f"no such file or folder: {given}")
+        return str(path)
+    bases = roots or [pathlib.Path.cwd()]
+    for base in bases:
+        if (base / path).exists():
+            return str(base / path)
+    if roots:
+        where = f"in any root of the client: {', '.join(map(str, roots))}"
+    else:
+        where = f"in {bases[0]}, the folder of this server, since the client names no roots"
+    raise ValueError(f"no such file or folder: {given} {where}. Give an absolute path.")
 
 
 def build_mcp_server(allow_run: bool = False):
@@ -354,20 +570,30 @@ def build_mcp_server(allow_run: bool = False):
     mcp = MCPServer(
         "lanescope",
         version=__version__,
-        instructions="Lane-level analyses of CUDA memory counters.",
+        instructions=INSTRUCTIONS,
     )
-    for tool in TOOLS + (RUN_TOOLS if allow_run else ()):
-        mcp.tool()(_reported(tool))
+    assert ToolAnnotations is not None
+    for tool in TOOLS:
+        reading = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+        mcp.tool(annotations=reading)(_reported(tool))
+    # record replaces the recording in its folder and time the kernel times of each folder.
+    running = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
+    for tool in RUN_TOOLS if allow_run else ():
+        mcp.tool(annotations=running)(_reported(tool))
+    # The TPU tools write no file, but they run the Python code of the target.
+    compiling = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+    for tool in TPU_TOOLS if allow_run else ():
+        mcp.tool(annotations=compiling)(_reported(tool))
     return mcp
 
 
 def _run_lanescope(
-    arguments: list[str], cwd: pathlib.Path, timeout: float
+    arguments: list[str], cwd: pathlib.Path, timeout: float, accepted: tuple[int, ...] = (0,)
 ) -> subprocess.CompletedProcess:
     """Run a command of the lanescope command line and return it, raising ValueError on failure.
 
     The command runs in a session of its own, which lets a time limit stop the program
-    that it runs as well.
+    that it runs as well. A status outside accepted is a failure.
     """
     source = str(pathlib.Path(lanescope.__file__).parent.parent)
     path = os.environ.get("PYTHONPATH")
@@ -392,7 +618,7 @@ def _run_lanescope(
             f"the program still ran after {timeout:g} s and was stopped. A program that waits "
             "for input or hangs never ends; a longer run needs a larger timeout_seconds."
         ) from None
-    if process.returncode:
+    if process.returncode not in accepted:
         # The last message of the command line says why it stopped, and the program's own
         # last lines of error output often say why it failed.
         messages = _messages(err)
@@ -418,16 +644,39 @@ def _json_file(path: pathlib.Path) -> dict | None:
 
 
 def _reported(tool: Callable) -> Callable:
-    # The SDK hides the text of unexpected exceptions, while an agent needs the reason
-    # to correct its call. A ToolError reaches the agent with its message.
-    @functools.wraps(tool)
-    def call(*args, **kwargs):
-        try:
-            return tool(*args, **kwargs)
-        except (ValueError, OSError) as error:
-            assert ToolError is not None
-            raise ToolError(str(error)) from error
+    """Return a tool that takes its paths in the roots of the client and reports its errors.
 
+    The SDK hides the text of unexpected exceptions, while an agent needs the reason to
+    correct its call. A ToolError reaches the agent with its message.
+    """
+    assert ToolError is not None and Resolve is not None and ListRootsResult is not None
+    reported = ToolError
+
+    def call(roots: ListRootsResult | None, **arguments):
+        try:
+            folders = _root_folders(roots)
+            for name in PATH_ARGUMENTS:
+                if name in arguments:
+                    arguments[name] = _resolved(arguments[name], folders)
+            if "folders" in arguments:
+                arguments["folders"] = [
+                    _resolved(folder, folders) for folder in arguments["folders"]
+                ]
+            return tool(**arguments)
+        except (ValueError, OSError) as error:
+            raise reported(str(error)) from error
+
+    # The SDK fills a parameter marked with Resolve from the client and keeps it out of the
+    # arguments that the agent sees.
+    signature = inspect.signature(tool)
+    roots = inspect.Parameter(
+        "roots",
+        inspect.Parameter.KEYWORD_ONLY,
+        annotation=Annotated[ListRootsResult | None, Resolve(_client_roots)],
+    )
+    call.__signature__ = signature.replace(parameters=[*signature.parameters.values(), roots])
+    call.__annotations__ = tool.__annotations__ | {"roots": roots.annotation}
+    call.__name__, call.__qualname__, call.__doc__ = tool.__name__, tool.__name__, tool.__doc__
     return call
 
 
@@ -438,11 +687,11 @@ def serve(allow_run: bool = False) -> None:
     """
     server = build_mcp_server(allow_run)
     mode = (
-        "It offers record and time, which run programs on this machine, beside the tools "
-        "that read recordings."
+        "It offers record, time, tpu_check, and tpu_suggest, which run programs on this "
+        "machine, beside the tools that read recordings."
         if allow_run
-        else "It offers the tools that read recordings; lanescope mcp --allow-run adds record "
-        "and time, which run programs."
+        else "It offers the tools that read recordings; lanescope mcp --allow-run adds record, "
+        "time, tpu_check, and tpu_suggest, which run programs."
     )
     # Standard output carries the messages of the protocol, therefore the line goes to stderr.
     print(

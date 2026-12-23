@@ -36,7 +36,12 @@ def machine(monkeypatch, tmp_path):
             environment_check, "find_toolchain", lambda: tools or full_tools(tmp_path)
         )
         monkeypatch.setattr(environment_check, "read_driver", lambda: driver)
-        monkeypatch.setattr(environment_check, "cuda_tools_version", lambda found: version)
+        versions = {name: version for name in environment_check.VERSIONED_TOOLS}
+        if isinstance(version, dict):
+            versions = version
+        elif version is None:
+            versions = {}
+        monkeypatch.setattr(environment_check, "cuda_tool_versions", lambda found: versions)
         monkeypatch.setattr(environment_check, "nvcc_error", lambda found: None)
 
     return install
@@ -56,8 +61,8 @@ def found_items(rest):
     names = [
         "Python", "NumPy", "g++", "C++ demangler", "NVIDIA driver", "GPU 0", "nvcc", "ptxas",
         "NVRTC", "Compute Sanitizer library", "Compute Sanitizer headers", "CUDA headers",
-        "CUPTI", "nvdisasm", "CRT headers", "CUDA tools for the driver", "Nsight Compute",
-        "MCP SDK", "recording",
+        "CUPTI", "nvdisasm", "CRT headers", "CUDA tools for the driver", "CUDA tool versions",
+        "Nsight Compute", "MCP SDK", "recording",
     ]  # fmt: skip
     return [name for name in names if rest.startswith(name + " ")]
 
@@ -163,8 +168,8 @@ def test_doctor_takes_nvrtc_with_ptxas_in_place_of_nvcc(machine, tmp_path, capsy
     ("driver_version", "tools_version", "state", "ending"),
     [
         (13010, (12, 8), "warning", '(fix: pip install ".[gpu-cuda13]")'),
-        (12080, (13, 0), "missing", "newer than the driver (fix: update the NVIDIA driver, or set "
-         "LANESCOPE_USE_WHEELS=1 to use the CUDA wheels)"),
+        (12080, (13, 0), "missing", "newer than the driver of CUDA 12.8 (fix: update the NVIDIA "
+         "driver, or set LANESCOPE_USE_WHEELS=1 to use the CUDA wheels)"),
         (12080, (12, 4), "ok", "tools of CUDA 12.4, driver of CUDA 12.8"),
     ],
 )  # fmt: skip
@@ -270,3 +275,58 @@ def test_doctor_follows_get_ncu_in_the_help(capsys):
 def test_the_extras_that_doctor_names_exist_in_pyproject():
     extras = tomllib.loads((CLONE / "pyproject.toml").read_text())["project"]
     assert {"gpu", "gpu-cuda13", "mcp"} <= set(extras["optional-dependencies"])
+
+
+def test_cuda_tool_versions_reads_nvcc_the_compute_sanitizer_and_the_cuda_headers(tmp_path):
+    nvcc = tmp_path / "nvcc"
+    nvcc.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 13.5, V13.5.79'\n", encoding="utf-8"
+    )
+    nvcc.chmod(0o755)
+    sanitizer = tmp_path / "compute-sanitizer"
+    (sanitizer / "docs").mkdir(parents=True)
+    (sanitizer / "docs" / "VERSION").write_text("13.4\n")
+    headers = tmp_path / "include"
+    headers.mkdir()
+    (headers / "cuda_runtime_api.h").write_text("#define CUDART_VERSION  13020\n")
+    tools = full_tools(
+        tmp_path, nvcc=nvcc, sanitizer_lib=sanitizer, cuda_include=headers, nvrtc=None
+    )
+    assert environment_check.cuda_tool_versions(tools) == {
+        "nvcc": (13, 5),
+        "Compute Sanitizer": (13, 4),
+        "CUDA headers": (13, 2),
+    }
+
+
+def test_doctor_names_the_cuda_tool_that_is_newer_than_the_driver(machine, capsys):
+    versions = {"NVRTC": (13, 2), "nvcc": (13, 5), "Compute Sanitizer": (13, 5)}
+    machine(driver=environment_check.DriverFacts(13020, (GPU,)), version=versions)
+    main(["doctor"])
+    state, found = lines_by_item(capsys.readouterr().out)["CUDA tools for the driver"]
+    assert state == "missing"
+    assert found.startswith("nvcc and Compute Sanitizer of CUDA 13.5, newer than the driver")
+
+
+def test_doctor_warns_about_cuda_tools_of_mixed_versions(machine, capsys):
+    versions = {
+        "NVRTC": (13, 2),
+        "nvcc": (13, 5),
+        "Compute Sanitizer": (13, 5),
+        "CUDA headers": (13, 2),
+    }
+    machine(driver=environment_check.DriverFacts(13050, (GPU,)), version=versions)
+    assert main(["doctor"]) == 0
+    lines = lines_by_item(capsys.readouterr().out)
+    assert lines["CUDA tools for the driver"][0] == "ok"
+    state, found = lines["CUDA tool versions"]
+    assert state == "warning"
+    assert found.startswith(
+        "NVRTC and CUDA headers of CUDA 13.2, nvcc and Compute Sanitizer of CUDA 13.5"
+    )
+
+
+def test_doctor_reports_no_version_line_for_cuda_tools_of_one_version(machine, capsys):
+    machine()
+    main(["doctor"])
+    assert "CUDA tool versions" not in lines_by_item(capsys.readouterr().out)

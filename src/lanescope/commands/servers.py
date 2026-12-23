@@ -15,7 +15,8 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     agents.add_argument(
         "--allow-run",
         action="store_true",
-        help="add the tools record and time, which run programs on this machine",
+        help="add the tools record, time, tpu_check, and tpu_suggest, which run programs on "
+        "this machine",
     )
     agents.set_defaults(run=_mcp)
 

@@ -220,3 +220,21 @@ def test_table_marks_estimated_counts_with_one_footnote_per_kind(zero_fill_copy)
     assert page.count('<p class="sub">+ Estimated: some lanes of a cp.async copy') == 1
     assert "~ Estimated" not in page
     assert re.search(r"0x0040</a> \+</td>", page)
+
+
+def test_the_excess_and_the_bank_conflicts_stay_in_view_at_a_width_of_1200_pixels(browser):
+    trace = demos.transpose_trace()
+    source = list(trace.metadata["source"])
+    # A source line as long as those of a CUTLASS kernel widens the table past the page.
+    source[9] = (
+        "    out[(y + j) * n + x] = alpha * tile[threadIdx.x][threadIdx.y + j] + beta * c[k];"
+    )
+    trace = dataclasses.replace(trace, metadata=trace.metadata | {"source": source})
+    page = browser.new_page(viewport={"width": 1200, "height": 800})
+    page.set_content(html_report.render_trace_report(trace))
+    view = page.locator(".scroll").first.bounding_box()
+    assert view is not None
+    for name in ("Excessive", "Bank conflicts"):
+        cell = page.locator(".scroll th", has_text=name).first.bounding_box()
+        assert cell is not None and cell["x"] + cell["width"] <= view["x"] + view["width"], name
+    page.close()

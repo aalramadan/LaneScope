@@ -32,15 +32,30 @@ function inBrowser() {
 }
 
 async function startBrowserApi() {
-  const { loadPyodide } = await import(`${PYODIDE}pyodide.mjs`);
-  const pyodide = await loadPyodide({ indexURL: PYODIDE });
-  await pyodide.loadPackage(["numpy", "micropip"]);
+  try {
+    return await loadBrowserApi();
+  } finally {
+    document.getElementById("pyodide-status")?.remove();
+  }
+}
+
+async function loadBrowserApi() {
+  let pyodide;
+  try {
+    const { loadPyodide } = await import(`${PYODIDE}pyodide.mjs`);
+    pyodide = await loadPyodide({ indexURL: PYODIDE });
+    await pyodide.loadPackage(["numpy", "micropip"]);
+  } catch (error) {
+    const host = new URL(PYODIDE).host;
+    throw new RequestError(
+      `This page could not load Python from ${host} (${error.message}). ` +
+        "Allow that address or check the connection, then reload the page.",
+    );
+  }
   const wheel = document.querySelector('meta[name="lanescope-wheel"]').content;
   pyodide.globals.set("lanescope_wheel", new URL(wheel, document.baseURI).href);
   await pyodide.runPythonAsync("import micropip\nawait micropip.install(lanescope_wheel, deps=False)");
-  const api = pyodide.pyimport("lanescope.gui.browser").BrowserApi("/demo");
-  document.getElementById("pyodide-status")?.remove();
-  return api;
+  return pyodide.pyimport("lanescope.gui.browser").BrowserApi("/demo");
 }
 
 async function answerInBrowser(method, path, payload, signal) {

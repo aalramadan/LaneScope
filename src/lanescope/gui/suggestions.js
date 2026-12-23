@@ -2,7 +2,7 @@ import { getJSON, isAbort } from "./api.js";
 import { showError } from "./banner.js";
 import { renderDiagnosis } from "./diagnosis.js";
 import { $ } from "./dom.js";
-import { readControls, writeControls } from "./fix-form.js";
+import { readControls, seedOpenKind, writeControls } from "./fix-form.js";
 import * as format from "./format.js";
 import { fixControlsMatchSelection, latest, state } from "./state.js";
 import { scheduleWhatif } from "./whatif.js";
@@ -50,7 +50,8 @@ export function applySuggestion(item) {
   if (!fixControlsMatchSelection()) {
     return;
   }
-  state.touched = true;
+  state.edited.add(item.params.kind);
+  state.unseeded = null;
   writeControls(item.params);
   state.change = readControls();
   scheduleWhatif(0);
@@ -93,6 +94,7 @@ async function runSuggestions(request, key) {
   state.suggestionKey = key;
   if (state.selected?.space === "shared") {
     renderSuggestions();
+    seedOpenKind();
   }
 }
 

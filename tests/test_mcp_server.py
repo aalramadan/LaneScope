@@ -17,20 +17,26 @@ from lanescope.cuda.driver import Driver, DriverError
 
 try:
     from mcp.client.client import Client
-    from mcp.types import TextContent
+    from mcp.types import ListRootsResult, Root, TextContent
 except ImportError:  # The MCP SDK is an optional dependency.
-    Client = TextContent = None
+    Client = ListRootsResult = Root = TextContent = None
 
 SOURCE = pathlib.Path(__file__).parent.parent / "src"
 pytestmark = pytest.mark.skipif(mcp_server.MCPServer is None, reason="the MCP SDK is needed")
 
 
-def call(name, arguments, allow_run=False):
-    assert Client is not None
-    client_type = Client
+def call(name, arguments, allow_run=False, roots=None):
+    """Call a tool through a client that names the given folders as its roots, if any."""
+    assert Client is not None and ListRootsResult is not None and Root is not None
+    client_type, result_type, root_type = Client, ListRootsResult, Root
+
+    async def list_roots(context):
+        return result_type(roots=[root_type(uri=folder.as_uri()) for folder in roots])
 
     async def run():
-        async with client_type(mcp_server.build_mcp_server(allow_run)) as client:
+        server = mcp_server.build_mcp_server(allow_run)
+        callback = list_roots if roots is not None else None
+        async with client_type(server, list_roots_callback=callback) as client:
             tools = await client.list_tools()
             result = await client.call_tool(name, arguments)
             return [tool.name for tool in tools.tools], result
@@ -190,7 +196,10 @@ def test_server_reports_the_version_of_lanescope():
     assert info is not None and info.version == lanescope.__version__
 
 
-@pytest.mark.parametrize(("options", "added"), [([], []), (["--allow-run"], ["record", "time"])])
+@pytest.mark.parametrize(
+    ("options", "added"),
+    [([], []), (["--allow-run"], ["record", "time", "tpu_check", "tpu_suggest"])],
+)
 def test_lanescope_mcp_serves_the_tools_over_standard_input_and_output(options, added):
     client = {"name": "test", "version": "1"}
     hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
@@ -283,10 +292,11 @@ def test_the_server_says_on_stderr_that_it_speaks_mcp_and_how_a_client_adds_it(m
     assert captured.err == (
         "lanescope: this server speaks MCP on stdio and waits for a client. A client adds it "
         "as the command lanescope with the argument mcp. It offers the tools that read "
-        "recordings; lanescope mcp --allow-run adds record and time, which run programs.\n"
+        "recordings; lanescope mcp --allow-run adds record, time, tpu_check, and "
+        "tpu_suggest, which run programs.\n"
     )
     mcp_server.serve(allow_run=True)
-    assert "It offers record and time, which run programs on this machine" in (
+    assert "It offers record, time, tpu_check, and tpu_suggest, which run programs" in (
         capsys.readouterr().err
     )
 
@@ -466,6 +476,13 @@ if arguments[0] == "time":
         times = {"launches": [1], "nanoseconds": [700]}
         result = {"format": 1, "rounds": 1, "kernels": {"k": times}}
         (pathlib.Path(folder) / "kernel-times.json").write_text(json.dumps(result))
+if arguments[0] == "tpu":
+    broken = any("broken" in part for part in arguments)
+    result = {"target": arguments[2], "current": {"error": broken}}
+    pathlib.Path(arguments[arguments.index("--json") + 1]).write_text(json.dumps(result))
+    print(f"{arguments[2]} for TPU v5e")
+    if broken:
+        sys.exit(1)
 if "fail" in arguments:
     print("cudaErrorNoDevice", file=sys.stderr)
     print("lanescope: the program exited with status 1.", file=sys.stderr)
@@ -625,3 +642,198 @@ def test_an_agent_records_a_fix_times_both_sides_and_compares_them_through_the_t
     assert transpose["before"]["wavefronts"]["excessive"] == 31_744
     assert transpose["after"]["wavefronts"]["excessive"] == 0
     assert transpose["before"]["time_ns"] > 0
+
+
+def recording_folder(folder: pathlib.Path) -> pathlib.Path:
+    """Write a recording whose worst line lies in its second trace and return its folder."""
+    demos.row_sums_trace().save(folder / "trace-0.npz")
+    demos.transpose_trace().save(folder / "trace-1.npz")
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("explain", {}),
+        ("suggest", {"limit": 1}),
+        ("whatif", {"buffer_start": 0, "buffer_size": 4096, "pad_row_bytes": 128, "pad_bytes": 4}),
+    ],
+)
+def test_reading_tools_take_a_recording_folder_and_name_the_trace_of_its_worst_line(
+    tmp_path, tool, arguments
+):
+    folder = recording_folder(tmp_path)
+    _, result = call(tool, {"trace_path": str(folder), **arguments})
+    data = answer(result)
+    assert data["picked"]["trace"] == str(folder / "trace-1.npz")
+    assert data["picked"]["pc"] == hex(demos.PC_LOAD_TILE)
+
+
+def test_lanes_tool_takes_a_recording_folder_and_shows_its_worst_line(tmp_path):
+    folder = recording_folder(tmp_path)
+    _, result = call("lanes", {"trace_path": str(folder)})
+    content = result.content[0]
+    assert TextContent is not None and isinstance(content, TextContent)
+    assert not result.is_error, content.text
+    first, *_ = content.text.splitlines()
+    assert str(folder / "trace-1.npz") in first and hex(demos.PC_LOAD_TILE) in first
+
+
+def test_a_relative_path_names_a_file_inside_a_root_of_the_client(tmp_path):
+    (tmp_path / "other").mkdir()
+    (tmp_path / "run1").mkdir()
+    recording_folder(tmp_path / "run1")
+    roots = [tmp_path / "other", tmp_path]
+    for arguments in ({"trace_path": "run1/trace-1.npz"}, {"trace_path": "run1"}):
+        _, result = call("explain", arguments, roots=roots)
+        assert answer(result)["instructions"][0]["excessive"] == 3968
+    _, result = call("summary", {"recording_path": "run1"}, roots=roots)
+    assert answer(result)["traces"] == 2
+
+
+def test_a_missing_relative_path_names_the_roots_of_the_client(tmp_path):
+    roots = [tmp_path / "a", tmp_path / "b"]
+    _, result = call("explain", {"trace_path": "run1/trace-0.npz"}, roots=roots)
+    text = error_text(result)
+    assert "run1/trace-0.npz" in text and str(roots[0]) in text and str(roots[1]) in text
+    assert "absolute path" in text
+
+
+def test_a_relative_path_without_client_roots_names_the_folder_of_the_server(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    _, result = call("explain", {"trace_path": "t.npz"})
+    assert answer(result)["instructions"][0]["excessive"] == 3968
+    _, result = call("compare", {"before_path": "t.npz", "after_path": "missing"})
+    text = error_text(result)
+    assert "missing" in text and str(tmp_path) in text and "absolute path" in text
+
+
+def test_lanes_tool_names_a_pc_that_is_no_number(tmp_path):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    _, result = call("lanes", {"trace_path": str(tmp_path / "t.npz"), "pc": "zz"})
+    assert error_text(result) == "pc takes an address such as 0x120, not 'zz'"
+
+
+def test_lanescope_mcp_asks_a_client_of_the_handshake_protocol_for_its_roots(tmp_path):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    client = {"name": "test", "version": "1"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}, "clientInfo": client}
+    explain = {"name": "explain", "arguments": {"trace_path": "t.npz"}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": explain},
+    ]
+    process = subprocess.Popen(
+        [sys.executable, "-m", "lanescope", "mcp"],
+        cwd=SOURCE,
+        env=dict(os.environ, PYTHONPATH=str(SOURCE)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    watchdog = threading.Timer(120, process.kill)
+    watchdog.start()
+    replies = {}
+    try:
+        for message in messages:
+            process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+        while 2 not in replies and (line := process.stdout.readline()):
+            message = json.loads(line)
+            if message.get("method") == "roots/list":
+                roots = {"roots": [{"uri": tmp_path.as_uri()}]}
+                reply = {"jsonrpc": "2.0", "id": message["id"], "result": roots}
+                process.stdin.write(json.dumps(reply) + "\n")
+                process.stdin.flush()
+            elif "id" in message:
+                replies[message["id"]] = message["result"]
+    finally:
+        process.stdin.close()
+        process.wait()
+        watchdog.cancel()
+    assert not replies[2]["isError"], replies[2]
+    assert json.loads(replies[2]["content"][0]["text"])["instructions"][0]["excessive"] == 3968
+
+
+def test_the_server_marks_the_tools_that_read_recordings_as_read_only():
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server(allow_run=True)) as client:
+            return (await client.list_tools()).tools
+
+    hints = {
+        tool.name: tool.annotations.read_only_hint if tool.annotations else None
+        for tool in asyncio.run(run())
+    }
+    assert hints == {tool.__name__: True for tool in mcp_server.TOOLS} | {
+        "record": False,
+        "time": False,
+        "tpu_check": True,
+        "tpu_suggest": True,
+    }
+
+
+def test_the_instructions_give_the_loop_of_a_fix_with_when_to_use_each_tool():
+    assert Client is not None
+    client_type = Client
+
+    async def run():
+        async with client_type(mcp_server.build_mcp_server()) as client:
+            return client.instructions
+
+    instructions = asyncio.run(run())
+    assert instructions is not None
+    loop = ["record", "summary", "suggest", "whatif", "time", "compare"]
+    places = [re.search(rf"\b{name}\b", instructions) for name in loop]
+    assert all(places), instructions
+    assert [place.start() for place in places if place] == sorted(
+        place.start() for place in places if place
+    )
+    assert "--allow-run" in instructions and "root" in instructions
+
+
+def test_tpu_check_tool_runs_the_command_line_and_returns_its_report_and_result(
+    tmp_path, fake_lanescope
+):
+    arguments = {
+        "target": "kernels.py:matmul",
+        "working_folder": str(tmp_path),
+        "inputs": "shapes",
+        "settings": ["bm=128"],
+        "chip": "v6e",
+    }
+    data = answer(call("tpu_check", arguments, allow_run=True)[1])
+    called = json.loads((fake_lanescope / "arguments.json").read_text())
+    assert called[:3] == ["tpu", "check", "kernels.py:matmul"]
+    assert called[3:] == [
+        "--inputs", "shapes", "--set", "bm=128", "--chip", "v6e", "--lines", "8", "--json",
+        called[-1],
+    ]  # fmt: skip
+    assert data["report"] == "kernels.py:matmul for TPU v5e\n"
+    assert data["result"] == {"target": "kernels.py:matmul", "current": {"error": False}}
+    assert data["compiled"] is True
+
+
+def test_tpu_suggest_tool_ranks_the_tried_values_and_keeps_a_failed_compile(
+    tmp_path, fake_lanescope
+):
+    arguments = {"target": "kernels.py", "working_folder": str(tmp_path), "tries": ["bm=64,broken"]}
+    data = answer(call("tpu_suggest", arguments, allow_run=True)[1])
+    called = json.loads((fake_lanescope / "arguments.json").read_text())
+    assert called[:3] == ["tpu", "suggest", "kernels.py"]
+    assert ["--try", "bm=64,broken"] == called[called.index("--try") : called.index("--try") + 2]
+    assert data["compiled"] is False
+    assert data["result"]["current"]["error"] is True
+
+
+def test_tpu_tools_name_their_gaps(tmp_path):
+    with pytest.raises(ValueError, match="tries needs at least one NAME=V1,V2"):
+        mcp_server.tpu_suggest("kernels.py", str(tmp_path), tries=[])
+    with pytest.raises(ValueError, match="chip takes one of"):
+        mcp_server.tpu_check("kernels.py", str(tmp_path), chip="v99")

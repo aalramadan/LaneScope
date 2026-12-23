@@ -84,12 +84,14 @@ def explain(trace_path: str) -> dict:
     even where it is an ldmatrix, a cp.async, or a shared atomic. launch gives the recorded
     launch: the threads and the shared memory of a block, shared_bytes being a lower bound
     when lower_bound is true, the blocks per SM in blocks with the limit of each of shared
-    memory, threads, the device, and registers (by_registers, null without a register
-    count, which makes the blocks an upper bound), limited_by naming the limits that set
-    them, and a sentence to show. It is null for a trace without device facts, such as one
-    recorded by an earlier version. After lanescope time of the recording, the shared memory
-    is the one measured at launch, with lower_bound false. A recording folder in trace_path
-    stands for the trace of its worst line, which picked names with the pc of that line.
+    memory, threads, the device, registers (by_registers, null without a register count,
+    which makes the blocks an upper bound), and the driver (by_driver, which also counts
+    block barriers, null where it allows as many blocks as the others), limited_by naming
+    the limits that set them, and a sentence to show. It is null for a trace without device
+    facts, such as one recorded by an earlier version. After lanescope time of the
+    recording, the shared memory is the one measured at launch, with lower_bound false. A
+    recording folder in trace_path stands for the trace of its worst line, which picked names
+    with the pc of that line.
     """
     path, picked = _picked(trace_path)
     trace, resources = _load(path)
@@ -142,9 +144,9 @@ def whatif(
     columns_row_bytes and columns_element_bytes to store the rows of the buffer by columns
     of elements. Give exactly one of the three. split_pcs names the instructions with lanes
     inside and outside the buffer, of which the change moves only the lanes inside.
-    split_accesses gives the pcs of the plain loads and stores that the change needs split
-    into accesses of into_bytes bytes, since it moves their parts apart, or null; the
-    counters after count them split. launch
+    split_accesses gives the pcs of the plain loads and stores whose alignment the change
+    breaks, which the compiler then issues as narrower ones, or null; the counters after
+    count them as accesses of into_bytes bytes. launch
     says what the extra bytes do to the launch of the kernel: the outcome (same launch,
     fits, fewer blocks, or over the limit), the shared memory of a block before and after in
     bytes_before and bytes_after, whether it is a lower bound, the blocks per SM in
@@ -218,11 +220,12 @@ def suggest(
     takes, gives the sample on which each change was estimated, the distinct accesses, and
     the best estimates that were counted in full and alone are listed; null otherwise.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
-    whatif does, and in split_accesses the plain loads and stores that it needs split, as
-    whatif does. Among changes of equal counts, one that keeps every access whole ranks
-    first, then one that keeps the launch. The
+    whatif does, and in split_accesses the plain loads and stores whose alignment it
+    breaks, as whatif does. Among changes of equal counts, one that keeps every access
+    aligned ranks first, then one that keeps the launch. The
     top-level launch gives the recorded launch as explain does, with limited_by naming the
-    limits of shared memory, threads, the device, or registers that set its blocks per SM.
+    limits of shared memory, threads, the device, registers, or the driver that set its
+    blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that
     keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
     A recording folder in trace_path, without pc and buffer, stands for the trace of its

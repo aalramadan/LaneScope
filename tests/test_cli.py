@@ -119,8 +119,8 @@ def test_suggest_and_whatif_name_the_accesses_that_a_change_needs_split(
     path = tmp_path / "filled.npz"
     vector_filled_transpose.save(path)
     note = (
-        "the change needs the accesses of pc 0x10 split into 4-byte accesses, since it moves "
-        "their 4-byte parts apart"
+        "the change breaks the alignment of the wide accesses of pc 0x10, which the compiler "
+        "then issues as narrower ones, therefore its counts assume 4-byte accesses"
     )
     assert main(["suggest", str(path), "--limit", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()

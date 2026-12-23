@@ -206,8 +206,9 @@ def test_suggestions_with_measured_launch_resources_say_the_exact_launch(crowded
 def test_suggestions_name_the_accesses_that_a_change_needs_split(vector_filled_transpose):
     page = html_report.render_trace_report(vector_filled_transpose)
     assert (
-        '<tr class="split"><td colspan="4">The change needs the accesses of pc 0x10 split into '
-        "4-byte accesses, since it moves their 4-byte parts apart.</td></tr>"
+        '<tr class="split"><td colspan="4">The change breaks the alignment of the wide accesses '
+        "of pc 0x10, which the compiler then issues as narrower ones, therefore its counts "
+        "assume 4-byte accesses.</td></tr>"
     ) in page
 
 

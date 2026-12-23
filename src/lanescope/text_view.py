@@ -52,10 +52,10 @@ def pc_names(pcs: list[str]) -> str:
 
 
 def split_accesses_note(pcs: list[str], piece: int) -> str:
-    """Return the sentence on the accesses that a layout change needs split into narrower ones."""
+    """Return the sentence on the wide accesses whose alignment a layout change breaks."""
     return (
-        f"the change needs the accesses of {pc_names(pcs)} split into {piece}-byte accesses, "
-        f"since it moves their {piece}-byte parts apart"
+        f"the change breaks the alignment of the wide accesses of {pc_names(pcs)}, which the "
+        f"compiler then issues as narrower ones, therefore its counts assume {piece}-byte accesses"
     )
 
 

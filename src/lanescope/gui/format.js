@@ -349,9 +349,11 @@ function splitAccesses(split) {
   return `the accesses of ${instructionNames(split.pcs)} split into ${split.into_bytes}-byte accesses`;
 }
 
-// The sentence under a change that needs the wide accesses of a buffer split.
+// The sentence under a change that breaks the alignment of the wide accesses of a buffer.
 export function splitNote(split) {
-  return sentence(`The change needs ${splitAccesses(split)}, since it moves their ${split.into_bytes}-byte parts apart`);
+  return sentence(
+    `The change breaks the alignment of the wide accesses of ${instructionNames(split.pcs)}, which the compiler then issues as narrower ones, therefore its counts assume ${split.into_bytes}-byte accesses`,
+  );
 }
 
 // What the top-ranked change does, such as "removes all 3,968 extra passes on this buffer".

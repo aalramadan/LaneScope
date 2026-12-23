@@ -508,3 +508,33 @@ def test_compare_warns_when_a_recording_is_compared_with_itself(sides, capsys):
     assert f"lanescope: before and after name the same recording, {before}, therefore" in (
         capsys.readouterr().err
     )
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_compare_of_two_trace_files_of_one_folder_gives_one_step_into_folders_of_their_own(
+    tmp_path, capsys, stored
+):
+    demos.transpose_trace().save(tmp_path / "before.npz")
+    padded_transpose().save(tmp_path / "after.npz")
+    if stored:
+        kernel_times.write_stored_command(tmp_path, ["./my_app"])
+    assert main(["compare", str(tmp_path / "before.npz"), str(tmp_path / "after.npz")]) == 0
+    steps = [line for line in capsys.readouterr().out.splitlines() if "Next step" in line]
+    assert len(steps) == 1
+    assert "lanescope record --out before -- ./my_app" in steps[0]
+    assert "lanescope time before after" in steps[0]
+    assert f"--out {tmp_path}" not in steps[0]
+
+
+def test_compare_does_not_record_into_a_folder_that_holds_other_traces(tmp_path, capsys):
+    shared, own = tmp_path / "shared", tmp_path / "own"
+    shared.mkdir()
+    own.mkdir()
+    demos.transpose_trace().save(shared / "before.npz")
+    demos.row_sums_trace().save(shared / "other.npz")
+    padded_transpose().save(own / "trace-0.npz")
+    assert main(["compare", str(shared / "before.npz"), str(own)]) == 0
+    out = capsys.readouterr().out
+    assert f"--out {shared}" not in out
+    assert "lanescope record --out before -- ./my_app" in out
+    assert f"lanescope record --out {own}" in out

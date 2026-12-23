@@ -46,7 +46,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--ctas",
         type=argument_types.ctas,
         help="with a program, FIRST:COUNT of the CTAs to record, every CTA by default, as "
-        "Nsight Compute counts them",
+        "Nsight Compute counts them. Only the launches whose CTAs it keeps whole are compared",
     )
     check.add_argument(
         "--launches",

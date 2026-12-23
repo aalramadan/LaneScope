@@ -876,6 +876,31 @@ def test_each_ranked_fix_and_the_header_show_the_launch_with_a_warning_for_fewer
         context.close()
 
 
+def test_a_launch_line_in_the_top_bar_leaves_the_panels_inside_the_window(
+    browser, tmp_path, serve, crowded_transpose
+):
+    crowded_transpose.save(tmp_path / "crowded.npz")
+    with serve([tmp_path]) as server:
+        page = browser.new_page(viewport={"width": 1500, "height": 900})
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        expect(page.locator("#launch-info")).to_be_visible()
+        expect(page.locator("#suggestion-list button").first).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollHeight") == 900
+        page.close()
+
+
+def test_the_top_bar_scrolls_away_on_a_phone(browser, tmp_path, serve, crowded_transpose):
+    crowded_transpose.save(tmp_path / "crowded.npz")
+    with serve([tmp_path]) as server:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        expect(page.locator("#suggestion-list button").first).to_be_visible()
+        page.mouse.wheel(0, 600)
+        page.wait_for_function("window.scrollY > 500")
+        expect(page.locator(".topbar")).not_to_be_in_viewport()
+        page.close()
+
+
 def test_a_trace_without_device_facts_shows_no_launch(page):
     expect(page.locator("#suggestion-list button").first).to_be_visible()
     expect(page.locator("#launch-info")).to_be_hidden()

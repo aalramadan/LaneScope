@@ -272,7 +272,7 @@ html {
   grid-template-columns: minmax(280px, 360px) minmax(0, 1fr) minmax(300px, 360px);
   gap: 12px;
   padding: 12px;
-  height: calc(100vh - 57px);
+  height: calc(100vh - var(--topbar-height, 57px));
 }
 
 .sidebar {
@@ -349,6 +349,13 @@ html {
   }
   .totals {
     margin-left: 0;
+  }
+}
+
+/* On a phone the wrapped bar would cover a third of the window. */
+@media (max-width: 600px) {
+  .topbar {
+    position: static;
   }
 }
 

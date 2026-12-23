@@ -276,3 +276,17 @@ def test_install_refuses_a_machine_without_an_archive_before_downloading(tmp_pat
     with pytest.raises(ValueError, match="x86_64 and aarch64 Linux, not for ppc64le"):
         installer.install((12, 9), tmp_path / "cache", base_url(redist))
     assert not (tmp_path / "cache").exists()
+
+
+def test_install_removes_the_partial_download_of_a_run_that_was_killed(tmp_path, monkeypatch):
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist)
+    monkeypatch.setattr(installer, "_text", _local_text(redist))
+    cache = tmp_path / "cache"
+    stale = cache / ".download-k1ll3d"
+    stale.mkdir(parents=True)
+    (stale / "archive.tar.xz").write_bytes(b"\xfd7zXZ" + b"\0" * 64)
+    installer.install((12, 9), cache, base_url(redist))
+    assert not stale.exists()
+    assert not list(cache.glob(".download-*"))

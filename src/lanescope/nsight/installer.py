@@ -77,6 +77,9 @@ def install(
     for a fresh download, such as after a damaged unpack. The old copy stays until
     the new one is checked and unpacked, so a failed download loses nothing.
     """
+    # A run that a signal ended, such as from a closed terminal, leaves its scratch folder.
+    for stale in folder.glob(".download-*"):
+        shutil.rmtree(stale, ignore_errors=True)
     release = newest_supported_release(releases(_text(base_url)), cuda)
     manifest = json.loads(_text(f"{base_url}redistrib_{'.'.join(map(str, release))}.json"))
     version, path, digest = ncu_archive_entry(manifest)

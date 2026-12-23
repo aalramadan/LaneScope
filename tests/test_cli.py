@@ -1423,18 +1423,36 @@ def test_lanes_without_a_pc_shows_the_worst_instruction_of_a_trace(trace_path, c
 def test_a_trace_command_names_the_next_step_for_a_missing_path_or_an_empty_folder(
     tmp_path, capsys
 ):
-    for command, out in (("explain", []), ("lanes", []), ("report", ["-o", "r.html"])):
-        assert main([command, str(tmp_path / "missing"), *out]) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for command, *more in (
+        ("explain",),
+        ("lanes",),
+        ("report", "-o", "r.html"),
+        ("summary",),
+        ("suggest",),
+        ("whatif", "--pad", "128:4"),
+        ("compare", str(empty)),
+    ):
+        assert main([command, str(tmp_path / "missing"), *more]) == 2
         assert (
             f"lanescope: no such file or folder: {tmp_path / 'missing'}. lanescope record --out "
             "FOLDER -- ./my_app records a program, and lanescope demo writes a trace to try."
-        ) in capsys.readouterr().err
-    (tmp_path / "empty").mkdir()
-    assert main(["explain", str(tmp_path / "empty")]) == 2
-    assert (
-        f"lanescope: {tmp_path / 'empty'} holds no trace files. lanescope record --out "
-        f"{tmp_path / 'empty'} -- ./my_app records a program into it."
-    ) in capsys.readouterr().err
+        ) in capsys.readouterr().err, command
+        assert main([command, str(empty), *more]) == 2
+        assert (
+            f"lanescope: found no trace files in {empty}. lanescope record --out {empty} "
+            "-- ./my_app records a program into it."
+        ) in capsys.readouterr().err, command
+
+
+def test_suggest_of_a_folder_without_any_readable_trace_gives_the_reason(tmp_path, capsys):
+    broken = tmp_path / "trace-0.npz"
+    broken.write_bytes(b"no zip file")
+    for command in (["suggest"], ["whatif", "--pad", "128:4"]):
+        assert main([*command, str(tmp_path)]) == 2
+        err = capsys.readouterr().err
+        assert f"found no readable trace: {broken} is no .npz trace file" in err
 
 
 def test_version_flag_prints_the_version(capsys):

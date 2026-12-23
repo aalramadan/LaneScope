@@ -709,6 +709,14 @@ def test_a_relative_path_without_client_roots_names_the_folder_of_the_server(tmp
     assert "missing" in text and str(tmp_path) in text and "absolute path" in text
 
 
+def test_a_missing_absolute_path_names_the_closest_folder_that_exists(tmp_path):
+    _, result = call("explain", {"trace_path": str(tmp_path / "run1" / "trace-0.npz")})
+    assert error_text(result) == (
+        f"no such file or folder: {tmp_path / 'run1' / 'trace-0.npz'}. The closest folder that "
+        f"exists is {tmp_path}."
+    )
+
+
 def test_lanes_tool_names_a_pc_that_is_no_number(tmp_path):
     demos.transpose_trace().save(tmp_path / "t.npz")
     _, result = call("lanes", {"trace_path": str(tmp_path / "t.npz"), "pc": "zz"})

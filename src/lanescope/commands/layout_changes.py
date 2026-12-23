@@ -141,6 +141,8 @@ def _whatif(args: argparse.Namespace) -> int:
 
 def _trace_and_pc(args: argparse.Namespace) -> tuple[pathlib.Path, Trace, int | None, dict | None]:
     """Return the trace file, the trace, the PC, and the line that a recording folder picked."""
+    if not args.trace.exists():
+        raise ValueError(summary_text.missing_path(args.trace))
     if not args.trace.is_dir():
         trace = Trace.load(args.trace)
         if args.pc is not None:
@@ -236,8 +238,10 @@ def worst_fixable_line(root: pathlib.Path) -> dict:
     """
     paths = summary.trace_files(root, summary.MAX_TRACES)
     if not paths:
-        raise ValueError(f"found no trace files in {root}")
+        raise ValueError(summary_text.no_trace_files(root))
     data = summary.summarize_files(paths, summary.read_many(paths, processes=True))
+    if not data["traces"]:
+        raise ValueError(summary_text.no_readable_trace(data))
     lines = [
         line
         for line in data["lines"]

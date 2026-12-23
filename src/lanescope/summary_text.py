@@ -528,6 +528,22 @@ def unreadable_files_note(data: dict) -> str:
     return f"skipped {plural(data['unreadable'], 'file')} without a trace{_reasons(data)}"
 
 
+def missing_path(path: object) -> str:
+    """Return the error of a path that names nothing, with the commands that give a trace."""
+    return (
+        f"no such file or folder: {path}. lanescope record --out FOLDER -- ./my_app records "
+        "a program, and lanescope demo writes a trace to try."
+    )
+
+
+def no_trace_files(*paths: object) -> str:
+    """Return the error of folders without a trace file, with the command that fills the first."""
+    return (
+        f"found no trace files in {', '.join(map(str, paths))}. lanescope record --out "
+        f"{quoted(paths[0])} -- ./my_app records a program into it."
+    )
+
+
 def no_readable_trace(data: dict) -> str:
     """Return the error of a summary whose files hold no readable trace."""
     return f"found no readable trace{_reasons(data)}"

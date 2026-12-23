@@ -20,6 +20,7 @@ from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwi
 from lanescope.model.counters import count_instructions, worst_first
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
+from lanescope.summary_text import missing_path, no_trace_files
 from lanescope.tpu import chips
 from lanescope.trace import Trace
 
@@ -293,10 +294,10 @@ def summary(recording_path: str, limit: int = 20) -> dict:
         raise ValueError("limit must be zero or more")
     root = pathlib.Path(recording_path)
     if not root.exists():
-        raise ValueError(f"no such file or folder: {recording_path}")
+        raise ValueError(missing_path(recording_path))
     paths = trace_files(root, MAX_TRACES)
     if not paths:
-        raise ValueError(f"found no trace files in {recording_path}")
+        raise ValueError(no_trace_files(recording_path))
     data = summarize_files(paths, read_many(paths))
     kept = [
         line for unit in UNITS for line in [x for x in data["lines"] if x["unit"] == unit][:limit]
@@ -553,7 +554,10 @@ def _resolved(given: str, roots: list[pathlib.Path]) -> str:
     path = pathlib.Path(given).expanduser()
     if path.is_absolute():
         if not path.exists():
-            raise ValueError(f"no such file or folder: {given}")
+            closest = next(parent for parent in path.parents if parent.exists())
+            raise ValueError(
+                f"no such file or folder: {given}. The closest folder that exists is {closest}."
+            )
         return str(path)
     bases = roots or [pathlib.Path.cwd()]
     for base in bases:

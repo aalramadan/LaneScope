@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from lanescope import demos, trace_reports
 from lanescope.fixes import layouts
@@ -117,6 +118,52 @@ def test_the_qk_chunk_store_of_the_llama_cpp_recording_takes_four_times_its_idea
         if counter.space == Space.SHARED and (trace.source_line(counter.pc) or (0, ""))[0] == 147
     ]
     assert stores and all(counter.achieved == 4 * counter.ideal for counter in stores)
+
+
+# The text of each line with excess wavefronts at the upstream commit of each recording:
+# llama.cpp 4b77dee and 5d7d4ae, which merged the fix, and nvForest 3011188 and 0d4ad9e.
+# The fixed indexer has no such line and pins the lines of the stores that the fix changed.
+EVALUATE_TREE = (
+    "evaluate_tree<has_vector_leaves, has_categorical_nodes, has_nonlocal_categories, false>("
+)
+UPSTREAM_LINES = {
+    "6_llama_cpp_indexer.npz": {
+        109: "q_shared[0][i_head][i_embd4*4 + 1] = (half) q.y;",
+        111: "q_shared[0][i_head][i_embd4*4 + 3] = (half) q.w;",
+        147: "qk_chunk[head_local][kv_local] = Dqk.x[l];",
+        158: "q_shared[nbuf][i_head][i_embd4*4 + 0] = (half) q_next[j].x;",
+        159: "q_shared[nbuf][i_head][i_embd4*4 + 1] = (half) q_next[j].y;",
+        161: "q_shared[nbuf][i_head][i_embd4*4 + 3] = (half) q_next[j].w;",
+    },
+    "7_llama_cpp_indexer_fixed.npz": {
+        110: "ggml_cuda_memcpy_1<sizeof(qh)>(&q_shared[0][i_head][i_embd4*4], qh);",
+        146: "qk_chunk[head_local][kv_local] = Dqk.x[l];",
+        158: "ggml_cuda_memcpy_1<sizeof(qh)>(&q_shared[nbuf][i_head][i_embd4*4], qh);",
+    },
+    "8_nvforest_infer.npz": {
+        145: EVALUATE_TREE,
+        163: "output_workspace[output_offset + output_index * num_grove] +=",
+    },
+    "9_nvforest_infer_fixed.npz": {152: EVALUATE_TREE},
+}
+
+
+@pytest.mark.parametrize("name", sorted(UPSTREAM_LINES))
+def test_each_recording_shows_the_upstream_text_of_its_conflict_lines(name):
+    trace = demos.recorded_traces()[name]
+    pinned = UPSTREAM_LINES[name]
+    conflicts = {
+        trace.source_line(counter.pc)[0]
+        for counter in count_instructions(trace)
+        if counter.space == Space.SHARED and counter.excessive
+    }
+    assert conflicts <= set(pinned)
+    texts = {
+        line: trace.source_line(int(pc, 16))[1]
+        for pc, line in trace.metadata["lines"].items()
+        if line in pinned
+    }
+    assert texts == pinned
 
 
 def test_the_nvforest_recordings_show_the_conflicts_that_the_fix_removes():

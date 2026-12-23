@@ -14,12 +14,8 @@ _NO_WORD = np.uint64(np.iinfo(np.uint64).max)
 # Rows counted in one NumPy pass, which bounds the memory of the word arrays of 16-byte rows.
 _CHUNK_ROWS = 4096
 # The lanes that one bank phase serves: the whole warp, half-warps for 8 bytes, and quarters
-# for 16 bytes, as the groups of a shared store or a narrow load in shared_memory.
+# for 16 bytes, as the groups of a shared store, atomic, or narrow load in shared_memory.
 _GROUP_LANES = {width: len(groups[0]) for width, groups in shared_memory._GROUPS.items()}
-_ATOMIC_GROUP_LANES = {
-    width: WARP_SIZE if width <= WORD_BYTES else len(shared_memory._HALF_WARPS[0])
-    for width in WIDTHS
-}
 # The lanes of each span inside which a load of 8 or 16 bytes merges its groups into one.
 _SPAN_LANES = {width: len(spans[0]) for width, spans in shared_memory._MERGE_SPANS.items()}
 _MATRIX_LANES = len(shared_memory._QUARTERS[0])
@@ -227,11 +223,8 @@ class RowShapes:
         other than an increment.
         """
         width = self.width.astype(np.int64)
-        plain, atomic = (
-            np.array([lanes.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
-            for lanes in (_GROUP_LANES, _ATOMIC_GROUP_LANES)
-        )
-        lanes = np.select([self.matrix, self.atomic], [_MATRIX_LANES, atomic], plain)
+        plain = np.array([_GROUP_LANES.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
+        lanes = np.where(self.matrix, _MATRIX_LANES, plain)
         groups = _LANES[None, :] // lanes[:, None]
         moving = self.active & ~(
             self.matrix[:, None] & (_LANES // _MATRIX_LANES >= self.matrices[:, None])
@@ -440,11 +433,10 @@ def _bank_counts(
     # Phases serve each distinct word of a bank once, but a shared atomic serves every lane,
     # unless it is an increment.
     found = np.zeros((4, width.size), dtype=np.int64)
-    lanes = _ATOMIC_GROUP_LANES if atomic else _GROUP_LANES
     distinct = not atomic or increment
     for size in np.unique(width).tolist():
         at = np.flatnonzero(width == size)
-        passes = _bank_passes(addresses[at], active[at], size, lanes[size], distinct)
+        passes = _bank_passes(addresses[at], active[at], size, _GROUP_LANES[size], distinct)
         achieved = passes.sum(axis=1)
         needed = -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES)
         found[0, at] = achieved

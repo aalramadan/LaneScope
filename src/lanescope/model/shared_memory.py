@@ -53,9 +53,6 @@ _INCREMENT_SUFFIX = ".POPC.INC"
 # The compare-and-swap of the loop of an atomic that the GPU lacks, such as atomicAdd on floats,
 # serves one 128-byte line of its words per wavefront, as measured on an RTX 5070.
 _SPIN_SUFFIX = ".CAST.SPIN"
-# A 64-bit shared atomic serves each half-warp in passes of its own, as measured on an
-# RTX 5070. A 32-bit one serves the whole warp together.
-_HALF_WARPS = (tuple(range(16)), tuple(range(16, 32)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -355,9 +352,10 @@ def _atomic(
     addresses: tuple[int | None, ...], width: int, swap: bool, increment: bool
 ) -> SharedAccess:
     # Lanes that hit one word still take a turn each, except in an increment.
-    # A compare-and-swap takes two passes.
+    # A compare-and-swap takes two passes. As measured on an RTX 5070, the lanes of the
+    # whole warp, of a half-warp for 8 bytes, and of a quarter for 16 bytes share a pass.
     lanes = _active(addresses, _ALL_LANES)
-    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
+    groups = [_active(addresses, group) for group in _GROUPS[width]]
     phase = _phase if increment else _lane_phase
     phases = tuple(phase(addresses, group, width) for group in groups if group)
     passes = 2 if swap else 1
@@ -369,7 +367,7 @@ def _atomic(
 def _spin_swap(addresses: tuple[int | None, ...], width: int) -> SharedAccess:
     # Each line of the words of a group of lanes takes a wavefront in each of two passes.
     lanes = _active(addresses, _ALL_LANES)
-    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
+    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALVES)
     phases = tuple(
         _phase(addresses, line, width) for group in groups for line in _line_lanes(addresses, group)
     )

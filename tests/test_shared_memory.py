@@ -558,6 +558,30 @@ def test_shared_atomics_take_a_wavefront_for_every_lane_on_one_bank(
     assert (result.wavefronts, result.ideal) == (wavefronts, ideal)
 
 
+# Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070 for 128-bit atomics of one warp.
+@pytest.mark.parametrize(
+    ("lanes", "opcode", "wavefronts", "ideal"),
+    [
+        (dict.fromkeys(range(WARP_SIZE), 0), "ATOMS.EXCH.128", 32, 4),
+        ({lane: lane // 4 for lane in range(WARP_SIZE)}, "ATOMS.EXCH.128", 16, 4),
+        (
+            {0: 0, 4: 4, 10: 10, 11: 11, 15: 15, 17: 17, 18: 18, 23: 23, 24: 24, 29: 29},
+            "ATOMS.EXCH.128",
+            4,
+            2,
+        ),
+        ({0: 394, 13: 407, 15: 409, 22: 416, 31: 425}, "ATOMS.CAS.128", 8, 2),
+        ({lane: lane // 4 for lane in range(WARP_SIZE)}, "ATOMS.CAS.128", 32, 8),
+    ],
+)
+def test_128_bit_shared_atomics_serve_each_quarter_of_the_warp_apart(
+    lanes, opcode, wavefronts, ideal
+):
+    addresses = [16 * lanes[lane] if lane in lanes else None for lane in range(WARP_SIZE)]
+    result = shared_memory.analyze(addresses, 16, atomic=True, opcode=opcode)
+    assert (result.wavefronts, result.ideal) == (wavefronts, ideal)
+
+
 # Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070 for atomicAdd(&word, 1).
 @pytest.mark.parametrize(
     ("addresses", "wavefronts"),

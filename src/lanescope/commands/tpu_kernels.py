@@ -134,7 +134,7 @@ def _time(args: argparse.Namespace) -> int:
     settings = [fixed, *targets.variants(args.choices, fixed)] if args.choices else [fixed]
     device, timed = variant_runs.time_target(target, settings, args.repeats, args.calls)
     names = [name for name, _ in args.choices]
-    samples = f"the median of {args.repeats} samples of {args.calls} calls"
+    samples = f"the median of {args.repeats} samples of {args.calls} calls, taken in rounds"
     print(reports.time_report(target, device, timed, names, samples), end="")
     _write_json(args.json, {"target": target, "device": device, "settings": timed})
     return 0

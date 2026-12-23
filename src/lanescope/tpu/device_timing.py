@@ -30,10 +30,14 @@ def time_on_device(spec: dict[str, Any]) -> dict[str, Any]:
 def time_variants(
     function: Any, inputs: list[Any], variants: list[dict[str, Any]], repeats: int, calls: int
 ) -> list[dict[str, Any]]:
-    """Time each distinct set of keyword values of the function on the default device."""
+    """Time each distinct set of keyword values of the function on the default device.
+
+    The repeats go in rounds over the settings, which spreads a drift of the clock over all.
+    """
     arrays = [_array(item, seed) for seed, item in enumerate(inputs)]
     defaults = targets.keyword_defaults(function)
     rows = []
+    timed: list[tuple[dict[str, Any], Any, list[float]]] = []
     seen = set()
     reference = None
     for chosen in variants:
@@ -48,7 +52,6 @@ def time_variants(
             start = time.perf_counter()
             output = jax.block_until_ready(call(*arrays))
             first = time.perf_counter() - start
-            samples = [_sample(call, arrays, calls) for _ in range(repeats)]
         except Exception as error:  # a variant that fails to compile or run is a row to report
             rows.append({"params": params, "error": " ".join(str(error).split())})
             continue
@@ -56,18 +59,27 @@ def time_variants(
         difference = None if not rows else output_difference(output, reference)
         if not rows:
             reference = output
-        rows.append(
-            {
-                "params": params,
-                "error": "",
-                "first_seconds": first,
-                "median_seconds": statistics.median(samples),
-                "min_seconds": min(samples),
-                "output_error": difference,
-                "output_differs": difference is not None and difference > _tolerance(reference),
-                "grid_gaps": pallas_calls.grid_gaps(pallas_calls.traced_calls(partial, arrays)),
-            }
-        )
+        row = {
+            "params": params,
+            "error": "",
+            "first_seconds": first,
+            "output_error": difference,
+            "output_differs": difference is not None and difference > _tolerance(reference),
+            "grid_gaps": pallas_calls.grid_gaps(pallas_calls.traced_calls(partial, arrays)),
+        }
+        rows.append(row)
+        timed.append((row, call, []))
+    for _ in range(repeats):
+        for row, call, samples in timed:
+            if not row["error"]:
+                try:
+                    samples.append(_sample(call, arrays, calls))
+                except Exception as error:  # a later run may still fail, such as out of memory
+                    row["error"] = " ".join(str(error).split())
+    for row, _, samples in timed:
+        if not row["error"]:
+            row["median_seconds"] = statistics.median(samples)
+            row["min_seconds"] = min(samples)
     return rows
 
 

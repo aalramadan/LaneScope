@@ -112,3 +112,20 @@ def test_a_machine_without_a_tpu_gets_a_load_error(monkeypatch):
     result = device_timing.time_on_device({})
 
     assert result == {"load_error": "this machine has no TPU, and JAX finds only cpu"}
+
+
+def test_the_samples_alternate_between_the_settings_in_rounds(monkeypatch):
+    order = []
+
+    def sample(call, arrays, calls):
+        order.append(call)
+        return 1e-4
+
+    monkeypatch.setattr(device_timing, "_sample", sample)
+    variants = [{}, {"scale": 3}, {"scale": 4}]
+
+    rows = device_timing.time_variants(scaled, INPUTS, variants, repeats=3, calls=1)
+
+    first = list(dict.fromkeys(order))
+    assert [first.index(call) for call in order] == [0, 1, 2] * 3
+    assert all(row["median_seconds"] == 1e-4 for row in rows)

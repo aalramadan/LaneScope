@@ -1583,6 +1583,18 @@ def test_suggest_prints_a_launch_line_under_the_code_of_each_fix(
     assert not any("A recording made with this version" in line for line in lines)
 
 
+def test_suggest_says_that_its_launch_lines_assume_the_recorded_registers(
+    tmp_path, capsys, crowded_transpose
+):
+    path = tmp_path / "crowded.npz"
+    crowded_transpose.save(path)
+    assert main(["suggest", str(path), "--limit", "2"]) == 0
+    assert (
+        "The launch lines assume the 32 registers per thread of the recorded kernel; a fix can "
+        "change that count, which a recording of the fixed kernel shows."
+    ) in capsys.readouterr().out.splitlines()
+
+
 def test_suggest_in_a_timed_recording_gives_the_launch_lines_without_bounds(
     tmp_path, capsys, crowded_transpose, timed
 ):

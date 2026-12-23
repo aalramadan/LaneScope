@@ -400,8 +400,9 @@ def recorded_launch(
     """Return the threads, the shared memory, and the blocks per SM of the recorded launch.
 
     `limited_by` names the limits that set the blocks per SM: shared, threads, device, or
-    registers. Without a register count, the blocks per SM are an upper bound. Without the
-    block size and the device facts of the trace, the answer is None.
+    registers. `registers` gives the registers per thread of the recorded kernel, or None.
+    Without a register count, the blocks per SM are an upper bound. Without the block size
+    and the device facts of the trace, the answer is None.
     """
     check = ranking.launch_check(trace, launch_resources)
     if check is None:
@@ -413,6 +414,7 @@ def recorded_launch(
     count = f"{blocks.blocks} block{'' if blocks.blocks == 1 else 's'}"
     return {
         "threads": check.threads,
+        "registers": check.registers,
         "shared_bytes": check.shared.bytes,
         "lower_bound": check.shared.lower_bound,
         "blocks": _blocks_record(blocks),

@@ -292,6 +292,11 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         )
     if data["changes"] and data["launch"] is None:
         notes.append(NO_LAUNCH_FACTS)
+    elif data["changes"] and (registers := data["launch"]["registers"]):
+        notes.append(
+            f"The launch lines assume the {registers} registers per thread of the recorded "
+            "kernel; a fix can change that count, which a recording of the fixed kernel shows."
+        )
     if timing_note:
         notes.append(timing_note)
     if notes:

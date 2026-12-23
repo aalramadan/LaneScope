@@ -1,0 +1,143 @@
+{
+ "target": {
+  "path": "examples/tpu_matmul.py",
+  "function": "kernel",
+  "inputs": "inputs"
+ },
+ "chip": {
+  "name": "v5e",
+  "topology": "v5e:1x1",
+  "vmem_limit": 16777216,
+  "physical_vmem": 134217728,
+  "tensor_cores": 1,
+  "megacore": false
+ },
+ "defaults": {
+  "bm": 256,
+  "bk": 512,
+  "bn": 256
+ },
+ "current": {
+  "params": {
+   "bm": 256,
+   "bk": 512,
+   "bn": 256
+  },
+  "seconds": 1.0,
+  "error": "",
+  "vmem_limit": 16777216,
+  "kernels": [
+   {
+    "name": "kernel.1",
+    "cycles": 100
+   }
+  ],
+  "grid_gaps": []
+ },
+ "others": [
+  {
+   "params": {
+    "bm": 512,
+    "bk": 512,
+    "bn": 256
+   },
+   "seconds": 1.0,
+   "error": "",
+   "vmem_limit": 16777216,
+   "kernels": [
+    {
+     "name": "kernel.1",
+     "cycles": 200
+    }
+   ],
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 256,
+    "bk": 1024,
+    "bn": 256
+   },
+   "seconds": 1.0,
+   "error": "",
+   "vmem_limit": 16777216,
+   "kernels": [
+    {
+     "name": "kernel.1",
+     "cycles": 300
+    }
+   ],
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 256,
+    "bk": 512,
+    "bn": 512
+   },
+   "seconds": 1.0,
+   "error": "",
+   "vmem_limit": 16777216,
+   "kernels": [
+    {
+     "name": "kernel.1",
+     "cycles": 400
+    }
+   ],
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 512,
+    "bk": 1024,
+    "bn": 256
+   },
+   "seconds": 1.0,
+   "error": "",
+   "vmem_limit": 16777216,
+   "kernels": [
+    {
+     "name": "kernel.1",
+     "cycles": 500
+    }
+   ],
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 1024,
+    "bk": 1024,
+    "bn": 1024
+   },
+   "seconds": 1.0,
+   "error": "JaxRuntimeError: RESOURCE_EXHAUSTED: Ran out of memory in memory space vmem",
+   "vmem_limit": 16777216,
+   "kernels": [],
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 1024,
+    "bk": 256,
+    "bn": 256
+   },
+   "seconds": 1.0,
+   "error": "",
+   "vmem_limit": 16777216,
+   "kernels": [
+    {
+     "name": "kernel.1",
+     "cycles": 600
+    }
+   ],
+   "grid_gaps": []
+  }
+ ],
+ "seconds": 6.0,
+ "jobs": 1,
+ "versions": {
+  "jax": "0.12.2",
+  "jaxlib": "0.12.2",
+  "libtpu": "0.0.55"
+ }
+}

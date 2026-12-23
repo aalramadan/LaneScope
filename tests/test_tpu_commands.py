@@ -1,18 +1,46 @@
+import importlib.metadata
 import importlib.util
 import json
 import pathlib
 import tempfile
+import tomllib
 
 import pytest
+from packaging.requirements import Requirement
 
 from lanescope import cli
-from lanescope.tpu import variant_runs
+from lanescope.tpu import chips, compiler_dumps, targets, variant_runs
 
 EXAMPLE = str(pathlib.Path(__file__).parents[1] / "examples" / "tpu_matmul.py")
+DEVICE_QUERY = """
+import jax
+import jax.numpy as jnp
+from jax._src import tpu_info
+
+
+def kernel(x):
+    seen = (jax.devices()[0].device_kind, tpu_info.get_tpu_info().chip_version.name)
+    if seen != ("TPU v6 lite", "TPU_V6E"):
+        raise ValueError(f"JAX sees {seen}")
+    return x + 1
+
+
+inputs = [jax.ShapeDtypeStruct((8, 128), jnp.float32)]
+"""
 needs_tpu_compiler = pytest.mark.skipif(
     any(importlib.util.find_spec(name) is None for name in ("jax", "libtpu")),
     reason="needs JAX and the TPU compiler, pip install 'lanescope[tpu]'",
 )
+
+
+def _installed(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+INSTALLED = {name: _installed(name) for name in ("jax", "jaxlib", "libtpu")}
 
 
 def _leftover_folders():
@@ -100,3 +128,95 @@ def test_a_keyword_that_the_function_lacks_is_an_error(capsys):
 def test_time_needs_a_tpu(capsys):
     assert cli.main(["tpu", "time", EXAMPLE]) == 2
     assert "this machine has no TPU" in capsys.readouterr().err
+
+
+@needs_tpu_compiler
+def test_check_shows_the_chip_to_the_device_queries_of_jax(capsys, tmp_path):
+    target = tmp_path / "device_query.py"
+    target.write_text(DEVICE_QUERY)
+
+    status = cli.main(["tpu", "check", str(target), "--chip", "v6e"])
+
+    text = capsys.readouterr().out
+    assert status == 0, text
+    assert "for TPU v6e, compiled without a TPU" in text
+
+
+@needs_tpu_compiler
+def test_suggest_warns_of_a_block_size_whose_grid_misses_rows(capsys):
+    status = cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm=256,384", "--jobs", "1"])
+
+    text = capsys.readouterr().out
+    assert status == 0
+    assert "1 setting leaves part of an array outside its grid" in text
+    assert "bm=384: the grid reaches 1,920 of 2,048 along dimension 0 of args[0]" in text
+
+
+@pytest.mark.parametrize("action", ["check", "suggest"])
+def test_the_json_of_a_compile_names_the_versions_of_jax_and_libtpu(
+    monkeypatch, tmp_path, capsys, action
+):
+    kernels = [compiler_dumps.KernelDump("kernel.1", 100)]
+    variant = variant_runs.CompiledVariant({"bm": 256}, 1.0, "", 16 * chips.MIB, kernels)
+    compiled = variant_runs.CompiledTarget(
+        targets.Target(pathlib.Path(EXAMPLE)), chips.CHIPS["v5e"], {}, variant, [], 1.0, 1
+    )
+    monkeypatch.setattr(variant_runs, "compile_target", lambda *args, **options: compiled)
+    path = tmp_path / "result.json"
+    extra = ["--try", "bm=256"] if action == "suggest" else []
+
+    assert cli.main(["tpu", action, EXAMPLE, "--json", str(path), *extra]) == 0
+
+    result = json.loads(path.read_text())
+    assert result["versions"] == INSTALLED
+    assert result["chip"]["physical_vmem"] == 128 * chips.MIB
+
+
+def test_the_json_of_time_names_the_versions_of_jax_and_libtpu(monkeypatch, tmp_path, capsys):
+    timed = [variant_runs.TimedVariant({"bm": 256}, "", 1.0, 2e-4, 1.9e-4)]
+    monkeypatch.setattr(variant_runs, "time_target", lambda *args: ("TPU v5 lite", timed))
+    path = tmp_path / "result.json"
+
+    assert cli.main(["tpu", "time", EXAMPLE, "--json", str(path)]) == 0
+
+    result = json.loads(path.read_text())
+    assert result["versions"] == INSTALLED
+    assert result["device"] == "TPU v5 lite"
+
+
+def test_the_tpu_extra_pins_a_range_of_jax_that_holds_the_tested_release():
+    project = tomllib.loads((pathlib.Path(__file__).parents[1] / "pyproject.toml").read_text())
+    (requirement,) = map(Requirement, project["project"]["optional-dependencies"]["tpu"])
+
+    assert requirement.name == "jax" and requirement.extras == {"tpu"}
+    assert requirement.specifier.contains("0.12.2")
+    assert not requirement.specifier.contains("0.12.1")
+    assert not requirement.specifier.contains("0.13.0")
+
+
+def test_the_workflow_runs_the_tpu_tests_with_the_tpu_extra_and_weekly_on_the_newest_jax():
+    workflow = (pathlib.Path(__file__).parents[1] / ".github/workflows/tests.yml").read_text()
+    tpu_job = workflow.split("\n  tpu:\n", 1)[1].split("\n  docker:\n", 1)[0]
+
+    assert 'pip install -e ".[tpu]" pytest' in tpu_job
+    assert tpu_job.count("pytest -q -rs tests/test_tpu_*.py") == 2
+    assert 'pip install --upgrade "jax[tpu]"' in tpu_job
+    assert "if: github.event_name == 'schedule'" in tpu_job
+    assert "schedule:\n    - cron:" in workflow
+
+
+def test_suggest_fails_when_no_setting_compiles(monkeypatch, capsys):
+    variant = variant_runs.CompiledVariant({"bm": 256}, 1.0, "ValueError: boom", 16 * chips.MIB, [])
+    compiled = variant_runs.CompiledTarget(
+        targets.Target(pathlib.Path(EXAMPLE)), chips.CHIPS["v5e"], {}, variant, [], 1.0, 1
+    )
+    monkeypatch.setattr(variant_runs, "compile_target", lambda *args, **options: compiled)
+
+    assert cli.main(["tpu", "suggest", EXAMPLE, "--try", "bm=256"]) == 1
+    assert "No setting compiles." in capsys.readouterr().out
+
+
+def test_v4_is_no_chip_since_libtpu_cannot_estimate_its_cycles(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["tpu", "check", EXAMPLE, "--chip", "v4"])
+    assert "invalid choice: 'v4'" in capsys.readouterr().err

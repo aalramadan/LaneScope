@@ -1,0 +1,109 @@
+{
+ "target": "examples/tpu_matmul.py:kernel",
+ "device": "TPU v5 lite",
+ "settings": [
+  {
+   "params": {
+    "bm": 256,
+    "bk": 512,
+    "bn": 256
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 0.0001,
+   "min_seconds": 0.0001,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 512,
+    "bk": 512,
+    "bn": 256
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 0.0003,
+   "min_seconds": 0.0003,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 256,
+    "bk": 1024,
+    "bn": 256
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 0.0002,
+   "min_seconds": 0.0002,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 256,
+    "bk": 512,
+    "bn": 512
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 0.0004,
+   "min_seconds": 0.0004,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 512,
+    "bk": 1024,
+    "bn": 256
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 0.00015,
+   "min_seconds": 0.00015,
+   "output_error": null,
+   "output_differs": true,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 1024,
+    "bk": 1024,
+    "bn": 1024
+   },
+   "error": "",
+   "first_seconds": 0.5,
+   "median_seconds": 9e-05,
+   "min_seconds": 9e-05,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  },
+  {
+   "params": {
+    "bm": 1024,
+    "bk": 256,
+    "bn": 256
+   },
+   "error": "RESOURCE_EXHAUSTED: out of memory",
+   "first_seconds": null,
+   "median_seconds": null,
+   "min_seconds": null,
+   "output_error": null,
+   "output_differs": false,
+   "grid_gaps": []
+  }
+ ],
+ "versions": {
+  "jax": "0.12.2",
+  "jaxlib": "0.12.2",
+  "libtpu": "0.0.55"
+ }
+}

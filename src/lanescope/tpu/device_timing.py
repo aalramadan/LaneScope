@@ -8,8 +8,9 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-from lanescope.tpu import targets
+from lanescope.tpu import pallas_calls, targets
 
 
 def time_on_device(spec: dict[str, Any]) -> dict[str, Any]:
@@ -29,36 +30,90 @@ def time_on_device(spec: dict[str, Any]) -> dict[str, Any]:
 def time_variants(
     function: Any, inputs: list[Any], variants: list[dict[str, Any]], repeats: int, calls: int
 ) -> list[dict[str, Any]]:
-    """Time each distinct set of keyword values of the function on the default device."""
+    """Time each distinct set of keyword values of the function on the default device.
+
+    The repeats go in rounds over the settings, which spreads a drift of the clock over all.
+    """
     arrays = [_array(item, seed) for seed, item in enumerate(inputs)]
     defaults = targets.keyword_defaults(function)
     rows = []
+    timed: list[tuple[dict[str, Any], Any, list[float]]] = []
     seen = set()
+    reference = None
     for chosen in variants:
         params = {**defaults, **chosen}
         key = json.dumps(params, sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
-        call = jax.jit(functools.partial(function, **chosen))
+        partial = functools.partial(function, **chosen)
+        call = jax.jit(partial)
         try:
             start = time.perf_counter()
-            jax.block_until_ready(call(*arrays))
+            output = jax.block_until_ready(call(*arrays))
             first = time.perf_counter() - start
-            samples = [_sample(call, arrays, calls) for _ in range(repeats)]
         except Exception as error:  # a variant that fails to compile or run is a row to report
             rows.append({"params": params, "error": " ".join(str(error).split())})
             continue
-        rows.append(
-            {
-                "params": params,
-                "error": "",
-                "first_seconds": first,
-                "median_seconds": statistics.median(samples),
-                "min_seconds": min(samples),
-            }
-        )
+        output = jax.device_get(output)
+        difference = None if not rows else output_difference(output, reference)
+        if not rows:
+            reference = output
+        row = {
+            "params": params,
+            "error": "",
+            "first_seconds": first,
+            "output_error": difference,
+            "output_differs": difference is not None and difference > _tolerance(reference),
+            "grid_gaps": pallas_calls.grid_gaps(pallas_calls.traced_calls(partial, arrays)),
+        }
+        rows.append(row)
+        timed.append((row, call, []))
+    for _ in range(repeats):
+        for row, call, samples in timed:
+            if not row["error"]:
+                try:
+                    samples.append(_sample(call, arrays, calls))
+                except Exception as error:  # a later run may still fail, such as out of memory
+                    row["error"] = " ".join(str(error).split())
+    for row, _, samples in timed:
+        if not row["error"]:
+            row["median_seconds"] = statistics.median(samples)
+            row["min_seconds"] = min(samples)
     return rows
+
+
+def output_difference(output: Any, reference: Any) -> float | None:
+    """Return the largest difference from the reference relative to its largest magnitude.
+
+    Returns None without a reference and infinity when the shapes or the NaNs differ.
+    """
+    if reference is None:
+        return None
+    leaves, expected = jax.tree.leaves(output), jax.tree.leaves(reference)
+    if [np.shape(a) for a in leaves] != [np.shape(b) for b in expected]:
+        return float("inf")
+    worst = 0.0
+    for got, want in zip(leaves, expected, strict=True):
+        got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
+        if not np.array_equal(np.isnan(got), np.isnan(want)):
+            return float("inf")
+        known = ~np.isnan(want)
+        if not known.any():
+            continue
+        scale = max(float(np.abs(want[known]).max()), np.finfo(np.float64).tiny)
+        worst = max(worst, float(np.abs(got[known] - want[known]).max()) / scale)
+    return worst
+
+
+def _tolerance(reference: Any) -> float:
+    # Another block size sums in another order, which moves a result by a few roundings.
+    floating = [
+        np.finfo(leaf.dtype).eps
+        for leaf in jax.tree.leaves(reference)
+        if jnp.issubdtype(leaf.dtype, jnp.floating)
+    ]
+    return float(max(floating)) ** 0.5 if floating else 0.0
 
 
 def _sample(call: Any, arrays: list[Any], calls: int) -> float:

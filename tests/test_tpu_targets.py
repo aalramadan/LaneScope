@@ -123,3 +123,10 @@ def test_variants_give_every_combination_with_the_fixed_values():
 def test_a_name_takes_one_list_of_choices():
     with pytest.raises(ValueError, match="one --try"):
         targets.variants([("bm", [1]), ("bm", [2])], {})
+
+
+def test_a_keyword_that_defaults_to_none_keeps_its_default():
+    def kernel(x, block=None, scale=0.5, options=()):
+        return x
+
+    assert targets.keyword_defaults(kernel) == {"block": None, "scale": 0.5}

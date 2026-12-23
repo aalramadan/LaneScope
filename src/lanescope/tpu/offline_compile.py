@@ -3,7 +3,6 @@ import json
 import pathlib
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import jax
@@ -12,7 +11,7 @@ from jax._src import cloud_tpu_init
 from jax.experimental import topologies
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from lanescope.tpu import chips, targets
+from lanescope.tpu import chips, pallas_calls, targets
 
 
 def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
@@ -33,14 +32,19 @@ def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
         num_slices=1,
         wrap=(False, False, False),
     )
+    # Kernels such as ragged paged attention ask JAX for the device, which is the CPU host here.
+    jax.devices = lambda backend=None: topology.devices
+    jax.config.update("jax_default_device", topology.devices[0])
     sharding = NamedSharding(Mesh(np.array(topology.devices[:1]), ("chip",)), PartitionSpec())
     shapes = [jax.ShapeDtypeStruct(item.shape, item.dtype) for item in inputs]
     arguments = [jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in shapes]
     call = functools.partial(function, **spec["params"])
+    calls = pallas_calls.traced_calls(call, shapes)
     result: dict[str, Any] = {
         "defaults": targets.keyword_defaults(function),
         "keywords": targets.keyword_names(function),
-        "vmem_limits": vmem_limits(call, shapes),
+        "vmem_limits": pallas_calls.vmem_limits(calls),
+        "grid_gaps": pallas_calls.grid_gaps(calls),
         "error": "",
     }
     start = time.perf_counter()
@@ -50,39 +54,6 @@ def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
         result["error"] = " ".join(f"{type(error).__name__}: {error}".split())
     result["seconds"] = time.perf_counter() - start
     return result
-
-
-def vmem_limits(call: Callable[..., Any], shapes: list[Any]) -> list[int | None]:
-    """Return the VMEM limit that each Pallas call of the traced function sets, None for none."""
-    try:
-        traced = jax.make_jaxpr(call)(*shapes)
-    except Exception:  # the compile that follows reports the same error in full
-        return []
-    limits = []
-    pending = [traced.jaxpr]
-    while pending:
-        for equation in pending.pop().eqns:
-            if equation.primitive.name == "pallas_call":
-                limits.append(_limit(equation.params.get("compiler_params")))
-            else:
-                pending.extend(_inner_jaxprs(equation.params.values()))
-    return limits
-
-
-def _limit(params: object) -> int | None:
-    if isinstance(params, dict):
-        if params.get("vmem_limit_bytes"):
-            return params["vmem_limit_bytes"]
-        return next(filter(None, map(_limit, params.values())), None)
-    return getattr(params, "vmem_limit_bytes", None)
-
-
-def _inner_jaxprs(values: Iterable[object]) -> Iterator[Any]:
-    for value in values:
-        if isinstance(value, list | tuple):
-            yield from _inner_jaxprs(value)
-        elif hasattr(getattr(value, "jaxpr", value), "eqns"):
-            yield getattr(value, "jaxpr", value)
 
 
 if __name__ == "__main__":

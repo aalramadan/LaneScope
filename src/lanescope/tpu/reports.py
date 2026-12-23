@@ -13,9 +13,12 @@ ESTIMATE_NOTE = (
     "The cycles are estimates of the compiler's model, not timed runs. spills counts the stores"
     " and loads of the vector registers that the compiler moves to memory, and a setting with"
     " many of them may run slower than its estimate. vs current divides the cycles of the"
-    " current setting by those of the row."
+    " current setting by those of the row. VMEM MiB is the VMEM of the kernel that needs the"
+    " most, and of limit its share of the VMEM limit."
 )
 ROLE_ORDER = ("input", "output", "scratch", "internal")
+SHOWN_ERROR = 200
+WHOLE_ERRORS = "--json keeps the whole errors."
 
 
 def check_report(compiled: CompiledTarget, lines: int) -> str:
@@ -25,7 +28,9 @@ def check_report(compiled: CompiledTarget, lines: int) -> str:
     if not variant.error:
         text[0] += f", compiled without a TPU in {variant.seconds:.1f} s"
     if variant.error:
-        return "\n".join([*text, failure(variant)]) + "\n"
+        return "\n".join([*text, failure(variant, compiled.chip, cut=False)]) + "\n"
+    text += _core_note(compiled.chip)
+    text += [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
     if not variant.kernels:
         return "\n".join([*text, "The compiled function holds no Pallas kernel."]) + "\n"
     for kernel in variant.kernels:
@@ -43,10 +48,14 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
         f"{plural(len(settings), 'setting')} of {printable(compiled.target)} for TPU"
         f" {compiled.chip.name}, compiled without a TPU in {compiled.seconds:.0f} s,"
         f" {compiled.jobs} at a time",
+        *_core_note(compiled.chip),
         "",
     ]
+    if not ranked:
+        text += ["No setting compiles.", *_failures(failed, names, compiled.chip)]
+        return "\n".join(text) + "\n"
     shown = ranked[:top] + [v for v in ranked[top:] if v is current]
-    rows = [["rank", *names, "cycles", "vs current", "spills", "VMEM MiB"]]
+    rows = [["rank", *names, "cycles", "vs current", "spills", "VMEM MiB", "of limit"]]
     for variant in shown:
         rows.append(
             [
@@ -55,15 +64,18 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
                 f"{variant.cycles:,}",
                 "current" if variant is current else _speedup(current.cycles, variant.cycles),
                 f"{variant.spills:,}",
-                f"{variant.vmem_bytes / chips.MIB:.2f}",
+                f"{variant.peak_vmem_bytes / chips.MIB:.2f}",
+                percent(variant.peak_vmem_bytes, variant.vmem_limit),
             ]
         )
     text += _table(rows)
     if len(ranked) > len(shown):
         text.append(f"  and {plural(len(ranked) - len(shown), 'more setting')}")
-    text += _failures(failed, names)
-    if ranked:
-        text += ["", *_best_lines(ranked, current, names)]
+    above = [v for v in ranked if v.above_vmem_limit]
+    text += _vmem_groups(above, names, "compiles above", "compile above", compiled.chip)
+    text += _gap_lines(ranked, names)
+    text += _failures(failed, names, compiled.chip)
+    text += ["", *_best_lines(ranked, current, names)]
     text += ["", ESTIMATE_NOTE, "Time the best settings on a TPU with lanescope tpu time."]
     return "\n".join(text) + "\n"
 
@@ -75,7 +87,7 @@ def time_report(
     ran = sorted((t for t in timed if t.median_seconds is not None), key=_time_order)
     current = next(iter(timed), None)
     text = [f"{plural(len(timed), 'setting')} of {printable(target)} on {device}, {samples}", ""]
-    rows = [["rank", *names, "median us", "min us", "vs current", "first call s"]]
+    rows = [["rank", *names, "median us", "min us", "vs current", "first call s", "output"]]
     for index, variant in enumerate(ran, 1):
         reference = current.median_seconds if current else None
         rows.append(
@@ -86,20 +98,90 @@ def time_report(
                 f"{_seconds(variant.min_seconds) * 1e6:,.1f}",
                 "current" if variant is current else _speedup(reference, variant.median_seconds),
                 f"{_seconds(variant.first_seconds):.2f}",
+                _output_state(variant, current),
             ]
         )
     text += _table(rows)
     for variant in timed:
         if variant.error:
-            text.append(f"  {_setting(variant.params, names)} fails: {variant.error[:160]}")
+            text.append(f"  {_setting(variant.params, names)} fails: {_cut(variant.error)}")
+        elif variant.output_differs:
+            text.append(
+                f"  {_setting(variant.params, names)} differs from the current setting by up to"
+                f" {_share(variant.output_error)} of its largest value"
+            )
+    text += _whole_errors([variant.error for variant in timed])
+    text += _gap_lines(ran, names)
     return "\n".join(text) + "\n"
 
 
-def failure(variant: CompiledVariant) -> str:
+def _output_state(variant: TimedVariant, current: TimedVariant | None) -> str:
+    if variant is current:
+        return "reference"
+    if variant.output_error is None:
+        return "-"
+    return "differs" if variant.output_differs else "same"
+
+
+def _share(value: float | None) -> str:
+    return "an unbounded share" if value is None or value == float("inf") else f"{value:.1%}"
+
+
+def _gap_lines(variants: list[CompiledVariant] | list[TimedVariant], names: list[str]) -> list[str]:
+    gapped = [v for v in variants if v.grid_gaps]
+    if not gapped:
+        return []
+    text = [
+        f"{plural(len(gapped), 'setting')} {'leaves' if len(gapped) == 1 else 'leave'} part of an"
+        f" array outside {'its grid' if len(gapped) == 1 else 'their grids'}, and"
+        f" {'its result' if len(gapped) == 1 else 'their results'} may be wrong:"
+    ]
+    for variant in gapped[:4]:
+        more = f"; and {len(variant.grid_gaps) - 2} more" if len(variant.grid_gaps) > 2 else ""
+        text.append(
+            f"  {_setting(variant.params, names)}: {'; '.join(variant.grid_gaps[:2])}{more}"
+        )
+    if len(gapped) > 4:
+        text.append(f"  and {plural(len(gapped) - 4, 'more setting')}")
+    return text
+
+
+def failure(variant: CompiledVariant, chip: chips.Chip, cut: bool = True) -> str:
     """Say why a setting does not compile, in one line."""
-    if variant.overflows_vmem:
-        return f"does not fit in the VMEM limit of {variant.vmem_limit / chips.MIB:.2f} MiB"
-    return f"does not compile: {printable(variant.error[:200])}"
+    if not variant.overflows_vmem:
+        return f"does not compile: {_cut(variant.error) if cut else printable(variant.error)}"
+    need = f": it asks for {_mib(variant.vmem_needed)}" if variant.vmem_needed else ""
+    if variant.vmem_limit >= chip.physical_vmem:
+        return f"does not fit in the {_mib(chip.physical_vmem)} of VMEM of a TPU {chip.name}{need}"
+    return (
+        f"does not fit in the VMEM limit of {_mib(variant.vmem_limit)}"
+        f"{need + ' at this limit' if need else ''}, and a vmem_limit_bytes up to the"
+        f" {_mib(chip.physical_vmem)} of a TPU {chip.name} may fit it"
+    )
+
+
+def _cut(error: str) -> str:
+    text = printable(error)
+    return text if len(text) <= SHOWN_ERROR else text[:SHOWN_ERROR] + "…"
+
+
+def _whole_errors(errors: list[str]) -> list[str]:
+    return [WHOLE_ERRORS] if any(len(printable(e)) > SHOWN_ERROR for e in errors) else []
+
+
+def _core_note(chip: chips.Chip) -> list[str]:
+    if chip.tensor_cores == 1:
+        return []
+    if chip.megacore:
+        return [
+            f"The {chip.tensor_cores} TensorCores of a TPU {chip.name} split the grid axes marked"
+            " parallel."
+        ]
+    return [f"The estimates cover one of the {chip.tensor_cores} TensorCores of a TPU {chip.name}."]
+
+
+def _mib(size: int | None) -> str:
+    return f"{(size or 0) / chips.MIB:.2f} MiB"
 
 
 def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
@@ -127,6 +209,8 @@ def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
         f"  VMEM       {kernel.vmem_bytes / chips.MIB:.2f} of {vmem_limit / chips.MIB:.2f} MiB"
         f" ({percent(kernel.vmem_bytes, vmem_limit)})"
     )
+    if kernel.vmem_bytes > vmem_limit:
+        text.append("  The buffers exceed the VMEM limit, yet the compiler accepted them.")
     for buffer in sorted(kernel.vmem, key=_role_rank):
         copies = f", {buffer.copies} blocks" if buffer.copies and buffer.copies > 1 else ""
         text.append(
@@ -164,6 +248,13 @@ def _best_lines(
         f"Fewest cycles: {_setting(best.params, names)}, {_speedup(current.cycles, best.cycles)}"
         " the current setting by the estimate"
     ]
+    if best.grid_gaps:
+        whole = next((v for v in ranked if not v.grid_gaps), None)
+        if whole:
+            text.append(
+                f"Fewest cycles over the whole arrays: {_setting(whole.params, names)},"
+                f" {_speedup(current.cycles, whole.cycles)} the current setting"
+            )
     if best.spills:
         clean = next((v for v in ranked if not v.spills), None)
         if clean:
@@ -174,21 +265,39 @@ def _best_lines(
     return text
 
 
-def _failures(failed: list[CompiledVariant], names: list[str]) -> list[str]:
-    text = []
+def _failures(failed: list[CompiledVariant], names: list[str], chip: chips.Chip) -> list[str]:
     overflow = [v for v in failed if v.overflows_vmem]
-    if overflow:
-        listed = "; ".join(_setting(v.params, names) for v in overflow[:4])
-        more = f"; and {len(overflow) - 4} more" if len(overflow) > 4 else ""
-        limit = overflow[0].vmem_limit / chips.MIB
+    text = _vmem_groups(overflow, names, "exceeds", "exceed", chip)
+    if any(v.vmem_limit < chip.physical_vmem for v in overflow):
         text.append(
-            f"{plural(len(overflow), 'setting')} {'exceeds' if len(overflow) == 1 else 'exceed'}"
-            f" the VMEM limit of {limit:.2f} MiB:"
-            f" {listed}{more}"
+            f"A vmem_limit_bytes up to the {_mib(chip.physical_vmem)} of a TPU {chip.name} may fit"
+            " the settings that exceed a smaller limit."
         )
     for variant in [v for v in failed if not v.overflows_vmem]:
-        text.append(f"{_setting(variant.params, names)} {failure(variant)}")
+        text.append(f"{_setting(variant.params, names)} {failure(variant, chip)}")
+    return text + _whole_errors([v.error for v in failed if not v.overflows_vmem])
+
+
+def _vmem_groups(
+    variants: list[CompiledVariant], names: list[str], one: str, many: str, chip: chips.Chip
+) -> list[str]:
+    text = []
+    for limit in sorted({v.vmem_limit for v in variants}):
+        group = [v for v in variants if v.vmem_limit == limit]
+        listed = "; ".join(f"{_setting(v.params, names)}{_need(v)}" for v in group[:4])
+        more = f"; and {len(group) - 4} more" if len(group) > 4 else ""
+        if limit >= chip.physical_vmem:
+            place = f"the {_mib(limit)} of VMEM of a TPU {chip.name}"
+        else:
+            place = f"the VMEM limit of {_mib(limit)}"
+        verb = one if len(group) == 1 else many
+        text.append(f"{plural(len(group), 'setting')} {verb} {place}: {listed}{more}")
     return text
+
+
+def _need(variant: CompiledVariant) -> str:
+    need = variant.vmem_needed if variant.error else variant.peak_vmem_bytes
+    return f" ({_mib(need)})" if need else ""
 
 
 def _estimate_order(variant: CompiledVariant) -> tuple[int, int]:

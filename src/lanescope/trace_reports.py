@@ -20,6 +20,7 @@ from lanescope.fixes.layouts import (
     needed_split,
     split_accesses,
     split_pcs,
+    splittable,
     untouched_tail,
 )
 from lanescope.model import global_memory, launch_limits, shared_memory
@@ -253,8 +254,10 @@ def suggest(
     search that follow the input values, or for every such instruction of a given buffer.
     Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
     that most accesses of the buffer use, or of the narrower pieces that the change splits
-    accesses into, with that size, and its `launch`. `untouched_tail` gives the bytes under
-    SHORT_TAIL_BYTES between an inferred buffer and the next shared access, or None.
+    accesses into, with that size, and its `launch`. `wide_accesses` names the plain accesses
+    wider than the elements of the code, which a compiler can split. `untouched_tail` gives
+    the bytes under SHORT_TAIL_BYTES between an inferred buffer and the next shared access,
+    or None.
     `same_launch` lists only the changes that keep the blocks per SM and stay inside the
     shared memory limit, and
     `launch_left_out` counts the others. `searches` keeps the search of each buffer of the
@@ -332,6 +335,7 @@ def suggest(
         ],
         "dependent_fewest": _fewest_record(chosen, pcs, searched) if searched else None,
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
+        "wide_accesses": _wide_accesses(trace, chosen.buffer, listed[:limit], element),
         "untouched_tail": _short_tail(searches.shared_rows(trace), chosen.buffer)
         if inferred
         else None,
@@ -375,6 +379,24 @@ def _short_tail(trace: Trace, buffer: Buffer) -> int | None:
     """Return the bytes between a buffer and the next shared access when fewer than a row."""
     tail = untouched_tail(trace, buffer)
     return tail if tail and tail < SHORT_TAIL_BYTES else None
+
+
+def _wide_accesses(
+    trace: Trace, buffer: Buffer, listed: Sequence[ranking.Suggestion], element: int
+) -> dict | None:
+    """Return the widest plain accesses of the buffer that the listed code can split, or None.
+
+    A compiler joins neighboring elements into one wide access where it sees that they stay
+    neighbors, which the index of a swizzle or of a column layout hides from it.
+    """
+    if all(isinstance(item.change, Padding) or item.split for item in listed):
+        return None
+    rows = lanes_inside(trace, buffer).any(axis=1) & (trace.width > element)
+    pcs = [pc for pc in np.unique(trace.pc[rows]).tolist() if splittable(trace, pc)]
+    if not pcs:
+        return None
+    width = int(trace.width[rows & np.isin(trace.pc, pcs)].max())
+    return {"pcs": [f"{pc:#x}" for pc in pcs], "bytes": width}
 
 
 def _split_record(split: AccessSplit | None) -> dict | None:

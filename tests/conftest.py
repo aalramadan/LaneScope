@@ -49,6 +49,24 @@ def vector_filled_transpose():
 
 
 @pytest.fixture
+def vector_row_sums():
+    """Return rows of 64 floats that 4-byte stores fill and that 16-byte loads read in turn.
+
+    Each lane reads one row, which a swizzle of 16-byte chunks and a padding both free of
+    conflicts.
+    """
+    accesses = []
+    for warp in range(64):
+        lanes = tuple(4 * (32 * warp + lane) for lane in range(32))
+        accesses.append(Access(0x10, Space.SHARED, Kind.STORE, 4, lanes, 0, warp))
+    for chunk in range(16):
+        lanes = tuple(256 * lane + 16 * chunk for lane in range(32))
+        accesses.append(Access(0x20, Space.SHARED, Kind.LOAD, 16, lanes, 0, chunk))
+    opcodes = {"0x10": "STS", "0x20": "LDS.128"}
+    return Trace.from_accesses(accesses, {"arch": "sm_120", "opcodes": opcodes})
+
+
+@pytest.fixture
 def byte_transpose():
     """Return a tile of 32 rows of 33 bytes at 0x400 that byte stores fill and byte loads read.
 

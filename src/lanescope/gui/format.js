@@ -300,6 +300,12 @@ export function searchFacts(answer) {
       ),
     );
   }
+  if (answer.wide_accesses) {
+    const { pcs, bytes: size } = answer.wide_accesses;
+    lines.push(
+      `The compiler can split the ${size}-byte accesses of ${instructionNames(pcs)} under the code of a swizzle or a column layout for narrower elements, which then removes less than predicted. Code that moves whole ${size}-byte elements keeps them.`,
+    );
+  }
   if (!answer.ranks_dependent) {
     for (const item of answer.dependent_instructions) {
       lines.push(...leftOut(item, answer.found));

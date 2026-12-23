@@ -226,11 +226,13 @@ def suggest(
     the best estimates that were counted in full and alone are listed; null otherwise.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
     whatif does, and in split_accesses the plain loads and stores whose alignment it
-    breaks, as whatif does. Among changes of equal counts, one that keeps every access
-    aligned ranks first, then one that keeps the launch. The
-    top-level launch gives the recorded launch as explain does, with limited_by naming the
-    limits of shared memory, threads, the device, registers, or the driver that set its
-    blocks per SM.
+    breaks, as whatif does. wide_accesses names the plain accesses of bytes bytes that the
+    compiler can split under the code of a swizzle or a column layout for narrower elements,
+    which then removes less than predicted; element_bytes of that size keeps them whole.
+    Among changes of equal counts, one that keeps every access aligned ranks first, then one
+    that keeps the launch. The top-level launch gives the recorded launch as explain does,
+    with limited_by naming the limits of shared memory, threads, the device, registers, or
+    the driver that set its blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that
     keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
     A recording folder in trace_path, without pc and buffer, stands for the trace of its

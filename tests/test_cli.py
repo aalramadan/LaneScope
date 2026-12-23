@@ -1357,6 +1357,22 @@ def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_
     ]
 
 
+def test_suggest_says_that_the_compiler_can_split_the_wide_accesses_of_narrow_elements(
+    vector_row_sums, tmp_path, capsys
+):
+    path = tmp_path / "rows.npz"
+    vector_row_sums.save(path)
+    note = (
+        "The compiler can split the 16-byte accesses of pc 0x20 under the code of a swizzle or "
+        "a column layout for narrower elements, which then removes less than predicted. "
+        "--element 16 prints code that keeps them whole."
+    )
+    assert main(["suggest", str(path)]) == 0
+    assert note in capsys.readouterr().out.splitlines()
+    assert main(["suggest", str(path), "--element", "16"]) == 0
+    assert "The compiler can split" not in capsys.readouterr().out
+
+
 def test_suggest_of_a_buffer_that_no_change_fits_says_so(trace_path, capsys):
     assert main(["suggest", str(trace_path), "--buffer", "0x400:4097"]) == 0
     out = capsys.readouterr().out

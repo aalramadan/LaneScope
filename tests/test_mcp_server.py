@@ -311,6 +311,7 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "passed_over",
         "split_pcs",
         "split_accesses",
+        "wide_accesses",
         "dependent_instructions",
         "ranks_dependent",
         "forms",

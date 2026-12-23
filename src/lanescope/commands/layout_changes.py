@@ -282,6 +282,8 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         )
     if data["split_pcs"]:
         notes.append(_split_note(data["split_pcs"]))
+    if wide := data["wide_accesses"]:
+        notes.append(text_view.wide_accesses_note(wide["pcs"], wide["bytes"]))
     notes += _dependence_lines(data)
     if screened := data["screened"]:
         notes.append(

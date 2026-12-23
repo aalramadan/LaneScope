@@ -203,6 +203,7 @@ const SEARCH = {
   inferred: { pc: "0x120" },
   passed_over: [],
   split_pcs: [],
+  wide_accesses: null,
   dependent_instructions: [],
   ranks_dependent: false,
   data_dependent: false,
@@ -212,6 +213,13 @@ test("a search names the buffer it passed over in one line", () => {
   const answer = { ...SEARCH, passed_over: [{ start: 1040, size: 996, grown: false, removed: 432 }] };
   assert.deepEqual(format.searchFacts(answer), [
     "The smaller buffer at 0x410 of 996 B, which the instruction at 0x120 alone reaches, removes 432 excess wavefronts, against 3,968 in this one.",
+  ]);
+});
+
+test("a search names the wide accesses that its code can split", () => {
+  const answer = { ...SEARCH, wide_accesses: { pcs: ["0x20"], bytes: 16 } };
+  assert.deepEqual(format.searchFacts(answer), [
+    "The compiler can split the 16-byte accesses of the instruction at 0x20 under the code of a swizzle or a column layout for narrower elements, which then removes less than predicted. Code that moves whole 16-byte elements keeps them.",
   ]);
 });
 

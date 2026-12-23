@@ -1146,6 +1146,24 @@ def test_suggest_json_of_a_recording_names_the_picked_trace(recording, capsys):
     assert data["picked"]["pc"] == "0x120"
 
 
+def test_whatif_takes_the_buffer_of_a_pc_when_no_buffer_is_given(trace_path, capsys):
+    assert main(["whatif", str(trace_path), "--pc", "0x120", "--pad", "128:4"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "pad each 128-byte row by 4 bytes, buffer 0x0+4096 grows by 128 bytes"
+
+
+def test_whatif_of_a_recording_takes_the_worst_line_that_a_layout_can_fix(recording, capsys):
+    assert main(["whatif", str(recording), "--swizzle", "5,2,5"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"picked pc 0x120 of {recording / 'trace-0.npz'} in transpose, ")
+    assert lines[1].endswith("buffer 0x0+4096 grows by 0 bytes")
+
+
+def test_whatif_of_a_recording_takes_no_pc_or_buffer(recording, capsys):
+    assert main(["whatif", str(recording), "--pc", "0x120", "--pad", "128:4"]) == 2
+    assert "a recording folder takes no --pc or --buffer" in capsys.readouterr().err
+
+
 def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):
     path = tmp_path / "copy.npz"
     rows = tuple(4 * lane for lane in range(WARP_SIZE))

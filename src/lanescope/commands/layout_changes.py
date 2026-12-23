@@ -18,12 +18,20 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     change = commands.add_parser(
         "whatif", help="counters after a layout change of one shared buffer"
     )
-    change.add_argument("trace", type=pathlib.Path)
+    change.add_argument(
+        "trace",
+        type=pathlib.Path,
+        help="a trace file, or a recording folder for the worst line that a layout fixes",
+    )
+    change.add_argument(
+        "--pc",
+        type=argument_types.prefixed_integer,
+        help="instruction whose buffer to change when no --buffer is given, the worst by default",
+    )
     change.add_argument(
         "--buffer",
         type=argument_types.buffer,
-        required=True,
-        help="START:SIZE or START+SIZE in bytes, such as 0x0+4096",
+        help="START:SIZE or START+SIZE in bytes, such as 0x0+4096, inferred by default",
     )
     kinds = change.add_mutually_exclusive_group(required=True)
     kinds.add_argument("--pad", type=argument_types.padding, help="ROW_BYTES:PAD_BYTES")
@@ -112,32 +120,52 @@ def _split_note(pcs: list[str]) -> str:
 
 
 def _whatif(args: argparse.Namespace) -> int:
-    change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(args.buffer, *args.columns)
-    trace = Trace.load(args.trace)
-    data = trace_reports.whatif(trace, args.buffer, change, _launch_resources(args.trace, trace))
+    path, trace, pc, picked = _trace_and_pc(args)
+    buffer = args.buffer
+    if buffer is None:
+        buffer = layouts.infer_buffer(
+            trace, trace_reports.worst_shared_pc(trace) if pc is None else pc
+        )
+    change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(buffer, *args.columns)
+    data = trace_reports.whatif(trace, buffer, change, _launch_resources(path, trace))
+    if picked is not None:
+        data = {"picked": picked} | data
     if args.json:
         print(json.dumps(data, indent=2))
-    else:
-        print_layout_comparison(args.buffer, data)
+        return 0
+    if picked is not None:
+        print(_picked_line(picked))
+    print_layout_comparison(buffer, data)
     return 0
 
 
-def _suggest(args: argparse.Namespace) -> int:
-    picked = None
-    pc = args.pc
-    path = args.trace
-    if args.trace.is_dir():
-        if args.pc is not None or args.buffer is not None:
-            raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
-        picked = _worst_fixable_line(args.trace)
-        path = pathlib.Path(picked["trace"])
-        trace = Trace.load(path)
-        pc = int(picked["pc"], 16)
-    else:
+def _trace_and_pc(args: argparse.Namespace) -> tuple[pathlib.Path, Trace, int | None, dict | None]:
+    """Return the trace file, the trace, the PC, and the line that a recording folder picked."""
+    if not args.trace.is_dir():
         trace = Trace.load(args.trace)
-        if pc is not None:
-            trace_views.require_pc(trace, pc, Space.SHARED)
-        elif args.buffer is None and not args.json and (line := _no_conflicts_line(trace)):
+        if args.pc is not None:
+            trace_views.require_pc(trace, args.pc, Space.SHARED)
+        return args.trace, trace, args.pc, None
+    if args.pc is not None or args.buffer is not None:
+        raise ValueError("a recording folder takes no --pc or --buffer; give one of its traces")
+    picked = _worst_fixable_line(args.trace)
+    path = pathlib.Path(picked["trace"])
+    return path, Trace.load(path), int(picked["pc"], 16), picked
+
+
+def _picked_line(picked: dict) -> str:
+    """Return the line that names the trace and PC that a recording folder picked."""
+    return (
+        f"picked pc {picked['pc']} of {text_view.printable(picked['trace'])} in "
+        f"{text_view.printable(picked['kernel'])}, the line with the most excess wavefronts "
+        "that a layout can remove"
+    )
+
+
+def _suggest(args: argparse.Namespace) -> int:
+    path, trace, pc, picked = _trace_and_pc(args)
+    if picked is None and pc is None and args.buffer is None and not args.json:
+        if line := _no_conflicts_line(trace):
             print(line)
             return 0
     data = trace_reports.suggest(
@@ -155,11 +183,7 @@ def _suggest(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
         return 0
     if picked is not None:
-        print(
-            f"picked pc {picked['pc']} of {text_view.printable(picked['trace'])} in "
-            f"{text_view.printable(picked['kernel'])}, the line with the most excess wavefronts "
-            "that a layout can remove"
-        )
+        print(_picked_line(picked))
     _print_suggestions(data, _timing_note(data, path, trace))
     return 0
 

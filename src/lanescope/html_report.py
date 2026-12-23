@@ -111,9 +111,9 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
     head = "".join(
         f'<th class="num">{name}</th>' if numeric else f"<th>{name}</th>"
         for name, numeric in (
-            ("PC", False), ("Line", False), ("Source", False), ("Space", False),
-            ("Kind", False), ("Width", True), ("Requests", True), ("Unit", False),
-            ("Achieved", True), ("Ideal", True), ("Excessive", True), ("Bank conflicts", True),
+            ("PC", False), ("Excessive", True), ("Bank conflicts", True), ("Line", False),
+            ("Source", False), ("Space", False), ("Kind", False), ("Width", True),
+            ("Requests", True), ("Unit", False), ("Achieved", True), ("Ideal", True),
         )
     )  # fmt: skip
     guessed = guessed_source_instructions(trace)
@@ -138,6 +138,8 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
         origin = text_view.describe_origin(trace, counter.pc)
         cells = [
             f"<td>{pc}</td>",
+            f'<td class="num">{counter.excessive}</td>',
+            f'<td class="num">{conflicts}</td>',
             f"<td>{line[0] if line else ''}</td>",
             f"<td><code>{html.escape(line[1]) if line else ''}</code>"
             + (f'<br><span class="sub">{html.escape(origin)}</span>' if origin else "")
@@ -149,8 +151,6 @@ def _instruction_table(trace: Trace, counters: list[InstructionCounters], drawn:
             f"<td>{counter.unit}</td>",
             f'<td class="num">{counter.achieved}</td>',
             f'<td class="num">{counter.ideal}</td>',
-            f'<td class="num">{counter.excessive}</td>',
-            f'<td class="num">{conflicts}</td>',
         ]
         rows.append(f"<tr>{''.join(cells)}</tr>")
     notes = {

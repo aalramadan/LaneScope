@@ -1,0 +1,3 @@
+Register pressure for vregs is 70
+len=534 lr=[353, 887) wt=774 users=2               :: %v2342 = vor.u32 %v2873, %v2341 /* loc("examples/tpu_matmul.py":14:30 to :40) */
+                                        use: lr=[367, 367) %1151 = vmatmul.bf16.vlgmr.msra.gmra.mxu0 %v2342 /* loc("examples/tpu_matmul.py":14:22 to :89) */

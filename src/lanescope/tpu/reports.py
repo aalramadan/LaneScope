@@ -1,0 +1,243 @@
+import functools
+import os
+import pathlib
+
+from lanescope.summary_text import percent
+from lanescope.text_view import plural, printable
+from lanescope.tpu import chips
+from lanescope.tpu.compiler_dumps import KernelDump, VmemBuffer
+from lanescope.tpu.targets import Target, Value
+from lanescope.tpu.variant_runs import CompiledTarget, CompiledVariant, TimedVariant
+
+ESTIMATE_NOTE = (
+    "The cycles are estimates of the compiler's model, not timed runs. spills counts the stores"
+    " and loads of the vector registers that the compiler moves to memory, and a setting with"
+    " many of them may run slower than its estimate. vs current divides the cycles of the"
+    " current setting by those of the row."
+)
+ROLE_ORDER = ("input", "output", "scratch", "internal")
+
+
+def check_report(compiled: CompiledTarget, lines: int) -> str:
+    """Describe the cycles, registers, units, VMEM, and busiest source lines of each kernel."""
+    variant = compiled.current
+    text = [f"{printable(compiled.target)} for TPU {compiled.chip.name}"]
+    if not variant.error:
+        text[0] += f", compiled without a TPU in {variant.seconds:.1f} s"
+    if variant.error:
+        return "\n".join([*text, failure(variant)]) + "\n"
+    if not variant.kernels:
+        return "\n".join([*text, "The compiled function holds no Pallas kernel."]) + "\n"
+    for kernel in variant.kernels:
+        text += ["", *_kernel_lines(kernel, variant.vmem_limit, lines)]
+    return "\n".join(text) + "\n"
+
+
+def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
+    """Rank the settings that compiled by their estimated cycles against the current setting."""
+    current = compiled.current
+    settings = [current, *compiled.others]
+    ranked = sorted((v for v in settings if v.cycles is not None), key=_estimate_order)
+    failed = [v for v in settings if v.cycles is None]
+    text = [
+        f"{plural(len(settings), 'setting')} of {printable(compiled.target)} for TPU"
+        f" {compiled.chip.name}, compiled without a TPU in {compiled.seconds:.0f} s,"
+        f" {compiled.jobs} at a time",
+        "",
+    ]
+    shown = ranked[:top] + [v for v in ranked[top:] if v is current]
+    rows = [["rank", *names, "cycles", "vs current", "spills", "VMEM MiB"]]
+    for variant in shown:
+        rows.append(
+            [
+                str(ranked.index(variant) + 1),
+                *(str(variant.params.get(name, "")) for name in names),
+                f"{variant.cycles:,}",
+                "current" if variant is current else _speedup(current.cycles, variant.cycles),
+                f"{variant.spills:,}",
+                f"{variant.vmem_bytes / chips.MIB:.2f}",
+            ]
+        )
+    text += _table(rows)
+    if len(ranked) > len(shown):
+        text.append(f"  and {plural(len(ranked) - len(shown), 'more setting')}")
+    text += _failures(failed, names)
+    if ranked:
+        text += ["", *_best_lines(ranked, current, names)]
+    text += ["", ESTIMATE_NOTE, "Time the best settings on a TPU with lanescope tpu time."]
+    return "\n".join(text) + "\n"
+
+
+def time_report(
+    target: Target, device: str, timed: list[TimedVariant], names: list[str], samples: str
+) -> str:
+    """Rank the settings that ran by their median time against the current setting."""
+    ran = sorted((t for t in timed if t.median_seconds is not None), key=_time_order)
+    current = next(iter(timed), None)
+    text = [f"{plural(len(timed), 'setting')} of {printable(target)} on {device}, {samples}", ""]
+    rows = [["rank", *names, "median us", "min us", "vs current", "first call s"]]
+    for index, variant in enumerate(ran, 1):
+        reference = current.median_seconds if current else None
+        rows.append(
+            [
+                str(index),
+                *(str(variant.params.get(name, "")) for name in names),
+                f"{_seconds(variant.median_seconds) * 1e6:,.1f}",
+                f"{_seconds(variant.min_seconds) * 1e6:,.1f}",
+                "current" if variant is current else _speedup(reference, variant.median_seconds),
+                f"{_seconds(variant.first_seconds):.2f}",
+            ]
+        )
+    text += _table(rows)
+    for variant in timed:
+        if variant.error:
+            text.append(f"  {_setting(variant.params, names)} fails: {variant.error[:160]}")
+    return "\n".join(text) + "\n"
+
+
+def failure(variant: CompiledVariant) -> str:
+    """Say why a setting does not compile, in one line."""
+    if variant.overflows_vmem:
+        return f"does not fit in the VMEM limit of {variant.vmem_limit / chips.MIB:.2f} MiB"
+    return f"does not compile: {printable(variant.error[:200])}"
+
+
+def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
+    text = [kernel.name]
+    if kernel.cycles is not None:
+        text.append(
+            f"  cycles     {kernel.cycles:,} in {plural(kernel.bundles, 'bundle')},"
+            " as the compiler estimates"
+        )
+    peak = ""
+    if kernel.vector_registers is not None:
+        peak = f"{plural(kernel.vector_registers, 'vector register')} at the peak, "
+    text.append(
+        f"  registers  {peak}{plural(kernel.spill_stores, 'spill store')},"
+        f" {plural(kernel.fills, 'fill')}"
+    )
+    busy = sorted(
+        ((used / slots, name) for name, (used, slots) in kernel.units.items() if used and slots),
+        reverse=True,
+    )
+    if busy:
+        units = ", ".join(f"{name} {share:.1%}" for share, name in busy[:5])
+        text.append(f"  units      {units} of their slots")
+    text.append(
+        f"  VMEM       {kernel.vmem_bytes / chips.MIB:.2f} of {vmem_limit / chips.MIB:.2f} MiB"
+        f" ({percent(kernel.vmem_bytes, vmem_limit)})"
+    )
+    for buffer in sorted(kernel.vmem, key=_role_rank):
+        copies = f", {buffer.copies} blocks" if buffer.copies and buffer.copies > 1 else ""
+        text.append(
+            f"    {buffer.role:<18} {buffer.shape:<16} {buffer.size / chips.MIB:.2f} MiB{copies}"
+        )
+    if kernel.lines:
+        text.append("  lines      share of the bundles, instructions, and source line")
+        for line in kernel.lines[:count]:
+            share = line.bundles / max(kernel.bundles, 1)
+            common = sorted(line.opcodes.items(), key=lambda item: (-item[1], item[0]))
+            opcodes = ", ".join(f"{name} {n}" for name, n in common[:3])
+            place = f"{_display_path(line.path)}:{line.line}"
+            source = _source(line.path, line.line)
+            text.append(f"    {share:6.1%} {line.instructions:>6,}  {place}  {source}  {opcodes}")
+        if kernel.unplaced_instructions:
+            unplaced = plural(kernel.unplaced_instructions, "instruction")
+            text.append(f"    {unplaced} come from no source line")
+        text.append(
+            "  A line counts once in the compiled code, also in a branch that runs on some grid"
+            " steps only."
+        )
+    return text
+
+
+def _role_rank(buffer: VmemBuffer) -> tuple[int, str]:
+    kind = buffer.role.split()[0]
+    return (ROLE_ORDER.index(kind) if kind in ROLE_ORDER else len(ROLE_ORDER)), buffer.role
+
+
+def _best_lines(
+    ranked: list[CompiledVariant], current: CompiledVariant, names: list[str]
+) -> list[str]:
+    best = ranked[0]
+    text = [
+        f"Fewest cycles: {_setting(best.params, names)}, {_speedup(current.cycles, best.cycles)}"
+        " the current setting by the estimate"
+    ]
+    if best.spills:
+        clean = next((v for v in ranked if not v.spills), None)
+        if clean:
+            text.append(
+                f"Fewest cycles without spills: {_setting(clean.params, names)},"
+                f" {_speedup(current.cycles, clean.cycles)} the current setting"
+            )
+    return text
+
+
+def _failures(failed: list[CompiledVariant], names: list[str]) -> list[str]:
+    text = []
+    overflow = [v for v in failed if v.overflows_vmem]
+    if overflow:
+        listed = "; ".join(_setting(v.params, names) for v in overflow[:4])
+        more = f"; and {len(overflow) - 4} more" if len(overflow) > 4 else ""
+        limit = overflow[0].vmem_limit / chips.MIB
+        text.append(
+            f"{plural(len(overflow), 'setting')} {'exceeds' if len(overflow) == 1 else 'exceed'}"
+            f" the VMEM limit of {limit:.2f} MiB:"
+            f" {listed}{more}"
+        )
+    for variant in [v for v in failed if not v.overflows_vmem]:
+        text.append(f"{_setting(variant.params, names)} {failure(variant)}")
+    return text
+
+
+def _estimate_order(variant: CompiledVariant) -> tuple[int, int]:
+    return variant.cycles or 0, variant.spills
+
+
+def _time_order(variant: TimedVariant) -> float:
+    return variant.median_seconds or 0.0
+
+
+def _speedup(reference: float | None, value: float | None) -> str:
+    if not reference or not value:
+        return "-"
+    return f"{reference / value:.2f}x"
+
+
+def _seconds(value: float | None) -> float:
+    return value or 0.0
+
+
+def _setting(params: dict[str, Value], names: list[str]) -> str:
+    return " ".join(f"{name}={params.get(name)}" for name in names) or "the current setting"
+
+
+def _table(rows: list[list[str]]) -> list[str]:
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+    return [
+        "  ".join(cell.rjust(width) for cell, width in zip(row, widths, strict=True))
+        for row in rows
+    ]
+
+
+def _display_path(path: str) -> str:
+    marker = "site-packages/"
+    if marker in path:
+        return path.split(marker, 1)[1]
+    relative = os.path.relpath(path)
+    return path if relative.startswith("..") else relative
+
+
+@functools.cache
+def _source_lines(path: str) -> list[str]:
+    try:
+        return pathlib.Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _source(path: str, line: int) -> str:
+    lines = _source_lines(path)
+    text = printable(lines[line - 1].strip()) if 0 < line <= len(lines) else ""
+    return text if len(text) <= 48 else text[:47] + "…"

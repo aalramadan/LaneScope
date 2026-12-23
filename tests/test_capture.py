@@ -1799,6 +1799,29 @@ def test_a_forked_child_that_exits_while_another_thread_records_never_waits_in_t
     assert set(record_counts(traces)) == {count_records(200)}
 
 
+MANY_LAUNCHES = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+for _ in range(10_050):
+    launch(driver, kernel, out, 1)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.parametrize(("launches", "warnings"), [(0, 1), (10_040, 0)])
+def test_recorder_warns_once_about_many_launches_without_a_limit(tmp_path, launches, warnings):
+    _, _, done = record_within(tmp_path, MANY_LAUNCHES, 300, capacity=8, launches=launches)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.count("has recorded 10,000 launches") == warnings
+    assert ("--launches" in done.stderr) == bool(warnings)
+
+
 CPP_KERNEL_LAUNCH = (
     COUNT_PRELUDE.replace('extern "C" ', "")
     + r"""

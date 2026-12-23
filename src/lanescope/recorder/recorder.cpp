@@ -43,6 +43,8 @@ constexpr auto kLongestWait = std::chrono::seconds(30);
 constexpr auto kRoomWait = std::chrono::seconds(10);
 // The manifest names at most this many of the kernels that the program launched.
 constexpr size_t kListedKernels = 100;
+// Without a launch limit, a process that has saved this many launches gets a warning.
+constexpr u64 kManyLaunches = 10000;
 
 void Warn(const std::string& message) {
     std::fprintf(stderr, "lanescope recorder: %s\n", message.c_str());
@@ -1043,14 +1045,20 @@ private:
         }
         lock.lock();
         FreedSlots freed;
+        bool many = false;
         for (PendingLaunch* launch : saving) {
-            ++counts_.saved;
+            many |= ++counts_.saved == kManyLaunches && settings_.launch_limit == 0;
             GiveBack(*launch, freed);
             launches_.erase(launch->index);
         }
-        if (!freed.empty()) {
+        if (!freed.empty() || many) {
             lock.unlock();
             FreeSlots(freed);
+            if (many) {
+                Warn("process " + std::to_string(getpid()) +
+                     " has recorded 10,000 launches and goes on, with two files for each. "
+                     "--launches N records only the first N of each kernel");
+            }
             lock.lock();
         }
     }

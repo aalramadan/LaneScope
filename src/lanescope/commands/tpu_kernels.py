@@ -137,7 +137,9 @@ def _check_overlap(fixed: dict[str, Any], choices: list[tuple[str, list[Any]]]) 
 
 def _write_json(path: pathlib.Path | None, result: object) -> None:
     if path is not None:
-        path.write_text(json.dumps(result, indent=1, default=_plain) + "\n")
+        fields = _plain(result) if dataclasses.is_dataclass(result) else result
+        payload = {**fields, "versions": variant_runs.installed_versions()}
+        path.write_text(json.dumps(payload, indent=1, default=_plain) + "\n")
 
 
 def _plain(value: object) -> object:

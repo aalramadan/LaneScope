@@ -1,5 +1,6 @@
 import concurrent.futures
 import dataclasses
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -112,6 +113,17 @@ def require_tpu_compiler() -> None:
         raise ImportError(
             f"lanescope tpu needs {' and '.join(missing)}, which pip install 'lanescope[tpu]' adds"
         )
+
+
+def installed_versions() -> dict[str, str | None]:
+    """Return the versions of JAX and the TPU compiler, None for a package not installed."""
+    versions: dict[str, str | None] = {}
+    for name in ("jax", "jaxlib", "libtpu"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
 
 
 def compile_target(

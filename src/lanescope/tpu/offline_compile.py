@@ -33,6 +33,9 @@ def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
         num_slices=1,
         wrap=(False, False, False),
     )
+    # Kernels such as ragged paged attention ask JAX for the device, which is the CPU host here.
+    jax.devices = lambda backend=None: topology.devices
+    jax.config.update("jax_default_device", topology.devices[0])
     sharding = NamedSharding(Mesh(np.array(topology.devices[:1]), ("chip",)), PartitionSpec())
     shapes = [jax.ShapeDtypeStruct(item.shape, item.dtype) for item in inputs]
     arguments = [jax.ShapeDtypeStruct(s.shape, s.dtype, sharding=sharding) for s in shapes]

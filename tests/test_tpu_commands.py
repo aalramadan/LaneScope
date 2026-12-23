@@ -9,6 +9,21 @@ from lanescope import cli
 from lanescope.tpu import variant_runs
 
 EXAMPLE = str(pathlib.Path(__file__).parents[1] / "examples" / "tpu_matmul.py")
+DEVICE_QUERY = """
+import jax
+import jax.numpy as jnp
+from jax._src import tpu_info
+
+
+def kernel(x):
+    seen = (jax.devices()[0].device_kind, tpu_info.get_tpu_info().chip_version.name)
+    if seen != ("TPU v6 lite", "TPU_V6E"):
+        raise ValueError(f"JAX sees {seen}")
+    return x + 1
+
+
+inputs = [jax.ShapeDtypeStruct((8, 128), jnp.float32)]
+"""
 needs_tpu_compiler = pytest.mark.skipif(
     any(importlib.util.find_spec(name) is None for name in ("jax", "libtpu")),
     reason="needs JAX and the TPU compiler, pip install 'lanescope[tpu]'",
@@ -100,3 +115,15 @@ def test_a_keyword_that_the_function_lacks_is_an_error(capsys):
 def test_time_needs_a_tpu(capsys):
     assert cli.main(["tpu", "time", EXAMPLE]) == 2
     assert "this machine has no TPU" in capsys.readouterr().err
+
+
+@needs_tpu_compiler
+def test_check_shows_the_chip_to_the_device_queries_of_jax(capsys, tmp_path):
+    target = tmp_path / "device_query.py"
+    target.write_text(DEVICE_QUERY)
+
+    status = cli.main(["tpu", "check", str(target), "--chip", "v6e"])
+
+    text = capsys.readouterr().out
+    assert status == 0, text
+    assert "for TPU v6e, compiled without a TPU" in text

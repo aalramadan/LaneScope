@@ -1,12 +1,21 @@
+import pathlib
 import re
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 import pytest
 
+from lanescope import trace_reports
+from lanescope.cuda.driver import Driver, DriverError
+from lanescope.cuda.toolchain import find_toolchain
 from lanescope.fixes import codegen
 from lanescope.fixes.layouts import Buffer, ColumnMajor, Padding, XorSwizzle
+from lanescope.model.counters import count_instructions
+from lanescope.recorder import capture
+from lanescope.recorder.build import build_recorder
+from lanescope.trace import Space, Trace
 
 TILE = Buffer(0, 4096)
 
@@ -174,3 +183,70 @@ int main() {{
     placed = [tuple(map(int, line.split())) for line in lines[1:] if line]
     assert placed == [(offset, offset) for offset in moved]
     assert int(lines[0]) >= max(moved) + 4
+
+
+def _has_gpu() -> bool:
+    try:
+        Driver().close()
+    except DriverError:
+        return False
+    return True
+
+
+TOOLS = find_toolchain()
+EXAMPLE = pathlib.Path(__file__).parent.parent / "examples" / "conflict_kinds.py"
+
+
+def record_transpose(folder, source):
+    """Record the first transpose of the conflict kinds example, built from the given source."""
+    folder.mkdir()
+    script = folder / EXAMPLE.name
+    shutil.copy(EXAMPLE, script)
+    script.with_suffix(".cu").write_text(source)
+    driver = Driver()
+    arch = driver.arch()
+    driver.close()
+    build = build_recorder(folder.parent / "build", arch, TOOLS)
+    status = capture.record_command(
+        [sys.executable, str(script)],
+        build,
+        folder / "record",
+        ctas=(0, 1 << 30),
+        kernel="transpose",
+        launches=1,
+    )
+    assert status == 0
+    (path,) = capture.import_recording(folder / "record", TOOLS.disassemblers)
+    return Trace.load(path)
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or shutil.which("g++") is None or not _has_gpu(),
+    reason="NVRTC, g++, and a GPU are needed",
+)
+def test_the_first_printed_fix_of_the_example_lowers_its_recorded_counts_as_predicted(tmp_path):
+    source = EXAMPLE.with_suffix(".cu").read_text()
+    found = trace_reports.suggest(record_transpose(tmp_path / "before", source), limit=1)
+    (change,) = found["changes"]
+    assert change["split_accesses"] is None
+    _, declaration, access = _codes(change["forms"])["Rows of 32 elements"].splitlines()
+
+    def index(row, column):
+        return re.sub(r"\b[rc]\b", lambda name: {"r": row, "c": column}[name[0]], access)
+
+    fixed = source
+    for old, new in (
+        ("__shared__ float tile[32][32 + TILE_PAD];", f"using T = float;\n    {declaration}"),
+        ("tile[threadIdx.y][threadIdx.x]", index("threadIdx.y", "threadIdx.x")),
+        ("tile[threadIdx.x][threadIdx.y]", index("threadIdx.x", "threadIdx.y")),
+    ):
+        assert fixed.count(old) == 1
+        fixed = fixed.replace(old, new)
+    after = [
+        counter
+        for counter in count_instructions(record_transpose(tmp_path / "after", fixed))
+        if counter.space == Space.SHARED
+    ]
+    assert sum(counter.excessive for counter in after) == change["excessive_after"]
+    assert sum(counter.achieved for counter in after) == change["wavefronts_after"]
+    assert change["excessive_after"] < change["excessive_before"]

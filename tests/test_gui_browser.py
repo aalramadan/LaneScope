@@ -721,6 +721,18 @@ def test_the_summary_shows_its_progress_while_the_server_reads_the_launches(
         context.close()
 
 
+def test_a_launch_opens_on_the_worst_line_that_a_layout_can_fix(browser, tmp_path, serve):
+    # The tree walk of nvForest at 0xbe0 has more excess, which follows the input values.
+    demos.recorded_traces()["8_nvforest_infer.npz"].save(tmp_path / "nvforest.npz")
+    with serve([tmp_path]) as server:
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        selected = page.locator('#instruction-rows tr[aria-selected="true"]')
+        expect(selected).to_have_attribute("data-key", "0x17b0/shared")
+        context.close()
+
+
 def test_a_summary_of_wasted_sectors_alone_opens_on_global_memory(browser, tmp_path, serve):
     demos.column_sums_trace().save(tmp_path / "trace-0.npz")
     demos.column_sums_trace(blocks=1).save(tmp_path / "trace-1.npz")

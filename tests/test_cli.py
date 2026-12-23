@@ -119,8 +119,8 @@ def test_suggest_and_whatif_name_the_accesses_that_a_change_needs_split(
     path = tmp_path / "filled.npz"
     vector_filled_transpose.save(path)
     note = (
-        "the change needs the accesses of pc 0x10 split into 4-byte accesses, since it moves "
-        "their 4-byte parts apart"
+        "the change breaks the alignment of the wide accesses of pc 0x10, which the compiler "
+        "then issues as narrower ones, therefore its counts assume 4-byte accesses"
     )
     assert main(["suggest", str(path), "--limit", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()
@@ -1869,3 +1869,11 @@ def test_summary_says_that_distributed_shared_memory_and_tma_go_unrecorded_where
         if "distributed shared memory" in line and "TMA" in line
     ]
     assert len(notes) == int(noted)
+
+
+def test_validate_verdict_leaves_out_the_timing_dependent_counts(tmp_path):
+    rows = [{"matches": True}, {"matches": False}, {"matches": False, "timing_dependent": True}]
+    (tmp_path / "validation.json").write_text(json.dumps({"rows": rows}))
+    assert nsight_check._verdict(tmp_path / "validation.json") == (
+        "LaneScope matches Nsight Compute in 1 of 2 instruction counts."
+    )

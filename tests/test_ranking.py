@@ -189,6 +189,20 @@ def test_search_lists_a_layout_that_needs_the_wide_accesses_split_when_it_remove
     assert (whole.change, whole.excessive_after) == (layouts.XorSwizzle(3, 4, 3), 96)
 
 
+def test_search_counts_every_change_that_breaks_the_wide_alignment_with_4_byte_accesses(
+    vector_filled_transpose,
+):
+    found = ranking.search(vector_filled_transpose, TILE_BUFFER).suggestions
+    split = [item for item in found if item.split is not None]
+    assert layouts.XorSwizzle(4, 3, 4) in {item.change for item in split}
+    assert {item.split for item in split} == {ranking.AccessSplit(4, (0x10,))}
+    for item in split[:5]:
+        after = layouts.compare_layout_counters(
+            vector_filled_transpose, TILE_BUFFER, item.change, item.split
+        )
+        assert item.excessive_after == sum(found.after.excessive for found in after)
+
+
 def test_search_tries_no_split_when_a_whole_layout_removes_every_excess():
     # 16-byte stores fill a float tile by rows, 16-byte loads read four columns at once, and a
     # 4-byte load reads the first row, which makes layouts of 4-byte pieces candidates.

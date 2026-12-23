@@ -220,7 +220,7 @@ def validate_against_nsight(
         "",
         *_prediction_lines(predictions),
     ]
-    lines += ["", *_mismatch_lines(rows, names)]
+    lines += ["", *_mismatch_lines(rows, names), *_timing_lines(rows, names)]
     return _write_validation_files(out_dir, lines, rows, predictions)
 
 
@@ -323,6 +323,7 @@ def validate_program(
         lines += [capture.NO_DISASSEMBLER, ""]
     lines += [*problems, "", *_metric_lines(kernels), ""]
     lines += [*_summary_lines(rows, []), "", *_mismatch_lines(rows, labels)]
+    lines += _timing_lines(rows, labels)
     return _write_validation_files(out_dir, lines, rows, [])
 
 
@@ -602,8 +603,17 @@ def _summary_lines(
     rows: list[counter_comparison.CounterComparison],
     groups: list[tuple[str, list[calibration.Case]]],
 ) -> list[str]:
+    timing = sum(row.timing_dependent for row in rows)
+    rows = [row for row in rows if not row.timing_dependent]
     matched = sum(row.matches for row in rows)
     lines = [f"LaneScope matches Nsight Compute in {matched} of {len(rows)} instruction counts."]
+    if timing:
+        lines.append(
+            f"It leaves out {timing} count{'' if timing == 1 else 's'} of compare-and-swap loops "
+            "as timing-dependent: warps of one CTA update the same shared words there, and the "
+            "passes of such a loop depend on how the warps interleave, which differs from run "
+            "to run."
+        )
     unseen = {(row.launch, row.offset): row.opcode for row in rows if not row.seen}
     if unseen:
         opcodes = collections.Counter(unseen.values()).most_common()
@@ -642,19 +652,38 @@ def _prediction_lines(predictions: list[Prediction]) -> list[str]:
 def _mismatch_lines(
     rows: list[counter_comparison.CounterComparison], names: list[str]
 ) -> list[str]:
+    return _count_table(
+        [row for row in rows if not row.matches and not row.timing_dependent], names
+    )
+
+
+def _timing_lines(rows: list[counter_comparison.CounterComparison], names: list[str]) -> list[str]:
+    """Return the table of the timing-dependent counts, or no lines without any."""
+    timing = [row for row in rows if row.timing_dependent]
+    if not timing:
+        return []
+    return ["", "Timing-dependent counts, left out above:", "", *_count_table(timing, names)]
+
+
+def _count_table(rows: list[counter_comparison.CounterComparison], names: list[str]) -> list[str]:
     lines = [
         "| Launch | Offset | SASS | Quantity | LaneScope | Nsight Compute |",
         "|---|---|---|---|---|---|",
     ]
     for row in rows:
-        if not row.matches:
-            name = names[row.launch] if row.launch < len(names) else str(row.launch)
-            nsight = "n/a" if row.nsight is None else f"{row.nsight:g}"
-            lines.append(
-                f"| {name} | {row.offset:#x} | {row.sass} | {row.quantity} "
-                f"| {row.lanescope} | {nsight} |"
-            )
+        name = names[row.launch] if row.launch < len(names) else str(row.launch)
+        nsight = "n/a" if row.nsight is None else f"{row.nsight:g}"
+        lines.append(
+            f"| {name} | {row.offset:#x} | {row.sass} | {row.quantity} "
+            f"| {row.lanescope} | {nsight} |"
+        )
     return lines
+
+
+def matched_counts(rows: list[dict]) -> tuple[int, int]:
+    """Return the matched and total counts of summary rows, leaving out timing-dependent ones."""
+    counted = [row for row in rows if not row.get("timing_dependent")]
+    return sum(bool(row["matches"]) for row in counted), len(counted)
 
 
 def _write_validation_files(

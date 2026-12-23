@@ -76,11 +76,20 @@ def test_a_change_needs_the_wide_plain_accesses_that_it_would_split_issued_as_na
     assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(5, 2, 5)) == layouts.AccessSplit(
         4, (0x10,)
     )
-    assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(4, 3, 4)) == layouts.AccessSplit(
-        8, (0x10,)
-    )
     assert layouts.needed_split(trace, buffer, layouts.XorSwizzle(3, 4, 3)) is None
     assert layouts.needed_split(trace, buffer, layouts.Padding(128, 2)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [layouts.XorSwizzle(4, 3, 4), layouts.Padding(128, 8), layouts.Padding(128, 4)],
+    ids=["swizzle-of-8-byte-parts", "pad-of-8-bytes", "pad-of-4-bytes"],
+)
+def test_a_change_that_breaks_the_alignment_of_wide_accesses_counts_them_as_4_byte_ones(
+    vector_filled_transpose, change
+):
+    split = layouts.needed_split(vector_filled_transpose, TILE_BUFFER, change)
+    assert split == layouts.AccessSplit(4, (0x10,))
 
 
 def test_comparison_counts_the_split_accesses_after_the_change_and_the_wide_ones_before(

@@ -771,6 +771,8 @@ private:
         launch.cluster[1] = data.clusterDim_y;
         launch.cluster[2] = data.clusterDim_z;
         launch.facts = ", \"cluster\": " + JsonTriple(launch.cluster) + lanescope::FunctionFactsJson(data.function) +
+                       lanescope::ActiveBlocksJson(data.function,
+                                                   data.blockDim_x * data.blockDim_y * data.blockDim_z) +
                        device_facts;
         launch.context = data.context;
         launch.device = data.device;

@@ -535,6 +535,7 @@ def test_the_trace_keeps_the_facts_of_its_launch_under_their_names(tmp_path):
         "static_shared_bytes": 16384,
         "max_dynamic_shared_bytes": 32768,
         "compiled_registers": 18,
+        "max_active_blocks": 6,
         "exited": 256,
         "threads": 256,
         "device": {"shared_bytes_per_sm": 102400, "sm_count": 36},

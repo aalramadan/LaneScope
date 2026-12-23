@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 
 from lanescope.cuda.toolchain import Toolchain
-from lanescope.nsight.validate import SUMMARY, ValidationError, validate_program
+from lanescope.nsight.validate import SUMMARY, ValidationError, matched_counts, validate_program
 
 EXAMPLES_SUMMARY = "examples.md"
 
@@ -62,9 +62,8 @@ def validate_examples(
         except ValidationError as error:
             lines.append(f"- {check.name}: stopped, {error}")
             continue
-        rows = json.loads((summary.parent / SUMMARY).read_text())["rows"]
-        matched = sum(bool(row["matches"]) for row in rows)
-        lines.append(f"- {check.name}: {matched:,} of {len(rows):,} counts match, in {summary}.")
+        matched, total = matched_counts(json.loads((summary.parent / SUMMARY).read_text())["rows"])
+        lines.append(f"- {check.name}: {matched:,} of {total:,} counts match, in {summary}.")
     path = out_dir / EXAMPLES_SUMMARY
     path.write_text("\n".join(lines) + "\n")
     return path

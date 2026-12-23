@@ -628,7 +628,13 @@ def _whatif(loaded: LoadedTrace, buffer: Buffer, body: dict) -> dict:
     data = trace_reports.whatif(trace, buffer, change, loaded.launch_resources)
     element = _element_bytes(_widths(trace, buffer))
     data["element_bytes"] = element
-    data["forms"] = codegen.layout_change_code(buffer, change, element)
+    launch = data["launch"]
+    data["forms"] = codegen.layout_change_code(
+        buffer,
+        change,
+        element,
+        dynamic=launch is not None and launch["static_buffer"] is False,
+    )
     data["totals"] = _totals(loaded.overview, data["instructions"])
     row = body.get("row")
     if row is not None:

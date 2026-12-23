@@ -104,4 +104,17 @@ inline std::string FunctionFactsJson(CUfunction function) {
     return json;
 }
 
+// Return the JSON member of the blocks of a launch that the driver lets share an SM, or nothing
+// where it gives none. The launch data leaves out dynamic shared memory, which counts as zero.
+inline std::string ActiveBlocksJson(CUfunction function, int threads) {
+    using ActiveBlocks = CUresult (*)(int*, CUfunction, int, size_t);
+    static const auto get =
+        reinterpret_cast<ActiveBlocks>(DriverSymbol("cuOccupancyMaxActiveBlocksPerMultiprocessor"));
+    int blocks = 0;
+    if (get == nullptr || get(&blocks, function, threads, 0) != CUDA_SUCCESS) {
+        return "";
+    }
+    return ", \"max_active_blocks\": " + std::to_string(blocks);
+}
+
 }  // namespace lanescope

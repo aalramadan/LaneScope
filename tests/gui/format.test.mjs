@@ -163,7 +163,7 @@ test("a change that needs wide accesses split names them and the width of their 
   const split = { pcs: ["0x10", "0x20"], into_bytes: 4 };
   assert.equal(
     format.splitNote(split),
-    "The change needs the accesses of the instructions at 0x10 and 0x20 split into 4-byte accesses, since it moves their 4-byte parts apart.",
+    "The change breaks the alignment of the wide accesses of the instructions at 0x10 and 0x20, which the compiler then issues as narrower ones, therefore its counts assume 4-byte accesses.",
   );
   const item = {
     excessive_before: 992,

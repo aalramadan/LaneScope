@@ -380,6 +380,27 @@ def test_the_allocated_registers_that_lanescope_time_measured_set_the_register_l
     )
 
 
+def test_the_recorded_launch_takes_the_fewer_blocks_that_the_driver_allows(rtx_5070_launch):
+    # The driver also counts the block barriers of a kernel, which the model leaves out.
+    trace = rtx_5070_launch(demos.transpose_trace(), 4096, block=(256, 1, 1))
+    for allowed, blocks, limited_by in ((2, 2, ["driver"]), (6, 6, ["threads"])):
+        found = dataclasses.replace(trace, metadata=trace.metadata | {"max_active_blocks": allowed})
+        launch = trace_reports.recorded_launch(found)
+        assert launch is not None
+        assert (launch["blocks"]["blocks"], launch["limited_by"]) == (blocks, limited_by)
+    assert launch["blocks"]["by_driver"] is None
+    found = dataclasses.replace(trace, metadata=trace.metadata | {"max_active_blocks": 2})
+    launch = trace_reports.recorded_launch(found)
+    assert launch is not None
+    assert launch["sentence"].endswith(
+        "the SM holds at most 2 blocks, set by the occupancy that the driver gives, which also "
+        "counts block barriers."
+    )
+    padded = trace_reports.suggest(found, layouts.Buffer(0, 4096), limit=20)["changes"]
+    padding = next(change for change in padded if change["params"]["kind"] == "padding")
+    assert padding["launch"]["blocks_before"]["blocks"] == 2
+
+
 def test_explain_gives_the_recorded_launch_and_the_limits_that_set_it(crowded_transpose):
     launch = trace_reports.explain(crowded_transpose)["launch"]
     assert (launch["threads"], launch["shared_bytes"], launch["lower_bound"]) == (256, 16_000, True)
@@ -389,6 +410,7 @@ def test_explain_gives_the_recorded_launch_and_the_limits_that_set_it(crowded_tr
         "by_threads": 6,
         "by_device": 24,
         "by_registers": 8,
+        "by_driver": None,
     }
     assert launch["limited_by"] == ["shared", "threads"]
     assert launch["sentence"] == (
@@ -415,6 +437,7 @@ def test_suggest_gives_each_change_what_it_does_to_the_launch(crowded_transpose)
         "by_threads": 6,
         "by_device": 24,
         "by_registers": 8,
+        "by_driver": None,
     }
     assert (padding["limit_before"], padding["limit_after"]) == ("default", "default")
     assert padding["sentence"].endswith("the SM holds at most 5 blocks in place of 6.")

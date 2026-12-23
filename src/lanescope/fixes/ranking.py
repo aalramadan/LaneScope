@@ -136,12 +136,13 @@ class LaunchCheck:
     registers: int | None = None
     static_bytes: int | None = None
     dynamic_limit: int | None = None
+    driver_blocks: int | None = None
 
     @property
     def blocks(self) -> launch_limits.ResidentBlocks:
         """Return the blocks per SM of the recorded launch."""
         return launch_limits.resident_blocks(
-            self.threads, self.shared.bytes, self.limits, self.registers
+            self.threads, self.shared.bytes, self.limits, self.registers, self.driver_blocks
         )
 
     def verdict(
@@ -165,6 +166,7 @@ class LaunchCheck:
             static_bytes=self.static_bytes,
             dynamic_limit=self.dynamic_limit,
             static_buffer=static_buffer,
+            driver_blocks=self.driver_blocks,
         )
 
 
@@ -408,6 +410,7 @@ def launch_check(
         launch_limits.block_registers(trace, launch_resources),
         launch_limits.block_static_bytes(trace, launch_resources),
         launch_limits.dynamic_shared_limit(trace.metadata),
+        launch_limits.driver_blocks(trace.metadata),
     )
 
 
@@ -558,14 +561,16 @@ def _with_split_layouts(
     on_buffer: np.ndarray,
     follows: np.ndarray,
 ) -> LayoutSearch:
-    """Add the changes that need the wide plain accesses of the buffer issued as narrower ones.
+    """Add the changes that break the alignment of the wide plain accesses of the buffer.
 
-    Each change that keeps only narrower accesses whole is tried on the trace with every wider
-    plain load and store of the buffer issued as accesses of that width in turn. It joins the
-    search when it leaves less excess than the buffer has on the same instructions. A search
-    ranked on the recorded values judges each change by warps against the trace as it lies,
-    which a split changes, and gets no such changes. A search whose best change leaves no
-    excess wavefronts and no excess sectors gets none either, since no split ranks above it.
+    The compiler issues such accesses as narrower ones, therefore each change that keeps
+    only the narrowest piece aligned is tried on the trace with every wider plain load and
+    store of the buffer issued as accesses of that piece, 4 bytes for a float, in turn. It
+    joins the search when it leaves less excess than the buffer has on the same
+    instructions. A search ranked on the recorded values judges each change by warps
+    against the trace as it lies, which a split changes, and gets no such changes. A search
+    whose best change leaves no excess wavefronts and no excess sectors gets none either,
+    since no split ranks above it.
     """
     best = search.suggestions[0] if search.suggestions else None
     if search.ranks_dependent or (
@@ -577,51 +582,46 @@ def _with_split_layouts(
     shared = (trace.space == Space.SHARED)[:, None] & trace.active()
     moving = on_buffer | (shared & (trace.addr >= buffer.end)).any(axis=1)
     rows = trace if moving.all() else trace.select(moving)
-    found, tried = list(search.suggestions), search.tried
-    dependent = {item.pc: item for item in search.dependent}
-    after_split: dict[AccessSplit, LayoutSearch] = {}
     piece = smallest_piece(trace, on_buffer)
-    while piece < widest:
-        pcs = tuple(np.unique(trace.pc[on_buffer & (trace.width > piece)]).tolist())
-        wider = set(layout_candidates(buffer, 2 * piece))
-        fresh = [change for change in layout_candidates(buffer, piece) if change not in wider]
-        if fresh and all(splittable(trace, pc) for pc in pcs):
-            split = AccessSplit(piece, pcs)
-            narrow, origin = split_accesses(rows, split)
-            # Each part of a split access lies inside the buffer and follows the input as the
-            # whole access does.
-            other = _search(
-                narrow,
-                buffer,
-                launch,
-                values,
-                on_buffer[moving][origin],
-                follows[moving][origin],
-                fresh,
+    pcs = tuple(np.unique(trace.pc[on_buffer & (trace.width > piece)]).tolist())
+    whole = set(layout_candidates(buffer, widest))
+    fresh = [change for change in layout_candidates(buffer, piece) if change not in whole]
+    if not fresh or not all(splittable(trace, pc) for pc in pcs):
+        return search
+    split = AccessSplit(piece, pcs)
+    narrow, origin = split_accesses(rows, split)
+    # Each part of a split access lies inside the buffer and follows the input as the whole
+    # access does.
+    other = _search(
+        narrow, buffer, launch, values, on_buffer[moving][origin], follows[moving][origin], fresh
+    )
+    found = [
+        *search.suggestions,
+        *(
+            dataclasses.replace(
+                item,
+                wavefronts_before=search.wavefronts_before,
+                excessive_before=search.excessive_before,
+                excessive_sectors_before=search.excessive_sectors_before,
+                split=split,
             )
-            tried += other.tried
-            after_split[split] = other
-            found += [
-                dataclasses.replace(
-                    item,
-                    wavefronts_before=search.wavefronts_before,
-                    excessive_before=search.excessive_before,
-                    excessive_sectors_before=search.excessive_sectors_before,
-                    split=split,
-                )
-                for item in other.suggestions
-                if item.excessive_after < search.excessive_before
-            ]
-        piece *= 2
+            for item in other.suggestions
+            if item.excessive_after < search.excessive_before
+        ),
+    ]
     better = tuple(sorted(found, key=suggestion_sort_key))
+    dependent = {item.pc: item for item in search.dependent}
     # The instructions that follow the input give their excess under the first change.
     if better and better[0].split is not None:
         dependent |= {
             item.pc: dataclasses.replace(dependent[item.pc], excessive_after=item.excessive_after)
-            for item in after_split[better[0].split].dependent
+            for item in other.dependent
         }
     return dataclasses.replace(
-        search, suggestions=better, tried=tried, dependent=tuple(dependent.values())
+        search,
+        suggestions=better,
+        tried=search.tried + other.tried,
+        dependent=tuple(dependent.values()),
     )
 
 

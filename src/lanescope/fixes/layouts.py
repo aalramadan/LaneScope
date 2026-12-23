@@ -340,22 +340,27 @@ def splittable(trace: Trace, pc: int) -> bool:
     return opcode.split(".")[0] not in RULE_OPCODES if opcode else bool(trace.listing)
 
 
-def needed_split(trace: Trace, buffer: Buffer, change: Change) -> AccessSplit | None:
-    """Return the accesses inside the buffer that the change needs issued as narrower ones.
+def keeps_aligned(change: Change, width: int) -> bool:
+    """Return whether every aligned access of this width stays whole and aligned."""
+    pad = change.pad_bytes if isinstance(change, Padding) else 0
+    return change.keeps_whole(width) and pad % width == 0
 
-    None stands for a change that keeps every access whole, or for one that splits an access
-    that keeps its width or into pieces narrower than the narrowest access of the buffer.
+
+def needed_split(trace: Trace, buffer: Buffer, change: Change) -> AccessSplit | None:
+    """Return the accesses inside the buffer that the change has issued as narrowest ones.
+
+    A change that breaks the alignment of the widest access lets the compiler issue only
+    narrower ones, which the counts take as accesses of the narrowest piece. None stands for
+    a change that keeps every access aligned, or for one that breaks an access that keeps
+    its width or the alignment of the narrowest piece.
     """
     inside = lanes_inside(trace, buffer).any(axis=1)
     if not inside.any():
         return None
-    piece, smallest = int(trace.width[inside].max()), smallest_piece(trace, inside)
-    while piece > smallest and not change.keeps_whole(piece):
-        piece //= 2
-    wide = inside & (trace.width > piece)
-    if not wide.any() or not change.keeps_whole(piece):
+    piece = smallest_piece(trace, inside)
+    if keeps_aligned(change, int(trace.width[inside].max())) or not keeps_aligned(change, piece):
         return None
-    pcs = tuple(np.unique(trace.pc[wide]).tolist())
+    pcs = tuple(np.unique(trace.pc[inside & (trace.width > piece)]).tolist())
     return AccessSplit(piece, pcs) if all(splittable(trace, pc) for pc in pcs) else None
 
 

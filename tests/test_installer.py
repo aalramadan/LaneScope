@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import platform
 import tarfile
 
 import pytest
@@ -15,27 +16,27 @@ INDEX = """<a href="redistrib_12.8.1.json">x</a> <a href="redistrib_12.9.1.json"
 VERSION = "2025.2.1.3"
 
 
-def make_redist(folder, digest=None, release="12.9.1", version=VERSION):
-    """Write a small copy of the NVIDIA redist folder with one Nsight Compute archive."""
-    payload = io.BytesIO()
-    with tarfile.open(fileobj=payload, mode="w:xz") as archive:
-        script = b"#!/bin/sh\necho ncu\n"
-        info = tarfile.TarInfo(f"nsight_compute-linux-x86_64-{version}-archive/ncu")
-        info.size = len(script)
-        info.mode = 0o755
-        archive.addfile(info, io.BytesIO(script))
-    relative = f"nsight_compute/linux-x86_64/nsight_compute-{version}-archive.tar.xz"
-    (folder / relative).parent.mkdir(parents=True, exist_ok=True)
-    (folder / relative).write_bytes(payload.getvalue())
-    manifest = {
-        "nsight_compute": {
-            "version": version,
-            "linux-x86_64": {
-                "relative_path": relative,
-                "sha256": digest or hashlib.sha256(payload.getvalue()).hexdigest(),
-            },
+def make_redist(
+    folder, digest=None, release="12.9.1", version=VERSION, platforms=("linux-x86_64",)
+):
+    """Write a small copy of the NVIDIA redist folder with one Nsight Compute archive per
+    platform, whose ncu names its platform."""
+    manifest = {"nsight_compute": {"version": version}}
+    for key in platforms:
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w:xz") as archive:
+            script = f"#!/bin/sh\necho ncu {key}\n".encode()
+            info = tarfile.TarInfo(f"nsight_compute-{key}-{version}-archive/ncu")
+            info.size = len(script)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(script))
+        relative = f"nsight_compute/{key}/nsight_compute-{key}-{version}-archive.tar.xz"
+        (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+        (folder / relative).write_bytes(payload.getvalue())
+        manifest["nsight_compute"][key] = {
+            "relative_path": relative,
+            "sha256": digest or hashlib.sha256(payload.getvalue()).hexdigest(),
         }
-    }
     (folder / f"redistrib_{release}.json").write_text(json.dumps(manifest))
     (folder / "index.html").write_text(INDEX + f' <a href="redistrib_{release}.json">x</a>')
 
@@ -154,12 +155,103 @@ def test_install_replaces_a_damaged_copy_on_request(tmp_path, monkeypatch):
     assert repaired.read_text().startswith("#!/bin/sh")
 
 
-def test_get_ncu_reports_an_ncu_that_is_found_without_downloading(monkeypatch, capsys, tmp_path):
-    ncu = tmp_path / "ncu"
-    monkeypatch.setattr(nsight_check, "find_toolchain", lambda: _tools(ncu))
-    monkeypatch.setattr(installer, "install", lambda *args: pytest.fail("no download expected"))
+class DriverOfCuda129:
+    def version(self):
+        return 12090
+
+    def close(self):
+        pass
+
+
+def fake_ncu(folder, version):
+    """Write an ncu that reports a version as Nsight Compute does."""
+    ncu = folder / f"ncu-{version}"
+    ncu.write_text(
+        "#!/bin/sh\necho 'NVIDIA (R) Nsight Compute Command Line Profiler'\n"
+        f"echo 'Version {version} (build 35000000) (public-release)'\n"
+    )
+    ncu.chmod(0o755)
+    return ncu
+
+
+@pytest.fixture
+def found_ncu(tmp_path, monkeypatch):
+    """Let get-ncu find an ncu of a given version beside the redist of CUDA 12.9.1."""
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist)
+    # get-ncu reads the redist of NVIDIA, whose pages this copy answers by their names.
+    monkeypatch.setattr(
+        installer,
+        "_text",
+        lambda url: (redist / (url.rsplit("/", 1)[1] or "index.html")).read_text(),
+    )
+    monkeypatch.setattr(nsight_check, "Driver", DriverOfCuda129)
+    monkeypatch.setattr(nsight_check, "cache_folder", lambda: tmp_path / "cache")
+
+    def find(version):
+        ncu = fake_ncu(tmp_path, version)
+        monkeypatch.setattr(nsight_check, "find_toolchain", lambda: _tools(ncu))
+        return ncu
+
+    return find
+
+
+def test_get_ncu_keeps_a_found_ncu_as_new_as_the_release_of_the_driver(
+    found_ncu, monkeypatch, capsys
+):
+    ncu = found_ncu("2025.3.0.0")
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
     assert main(["get-ncu"]) == 0
-    assert str(ncu) in capsys.readouterr().out
+    assert capsys.readouterr().out.splitlines() == [
+        f"Nsight Compute 2025.3.0.0 at {ncu} is as new as {VERSION}, the release of CUDA 12.9.",
+        f"Nsight Compute is at {ncu}",
+    ]
+
+
+def test_get_ncu_keeps_the_archive_of_the_release_whose_ncu_names_another_build(
+    found_ncu, monkeypatch, capsys
+):
+    # The ncu of the archive 2025.2.1.3 reports its version as 2025.2.1.0.
+    found_ncu("2025.2.1.0")
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
+    assert main(["get-ncu"]) == 0
+    assert f"is as new as {VERSION}" in capsys.readouterr().out
+
+
+def test_get_ncu_replaces_a_found_ncu_older_than_the_release_of_the_driver(
+    found_ncu, tmp_path, monkeypatch, capsys
+):
+    ncu = found_ncu("2024.1.0.0")
+    calls = []
+
+    def install(cuda, folder, replace=False):
+        calls.append((cuda, folder, replace))
+        return tmp_path / "cache" / "ncu"
+
+    monkeypatch.setattr(installer, "install", install)
+    assert main(["get-ncu"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        f"Nsight Compute 2024.1.0.0 at {ncu} is older than {VERSION}, the release of CUDA 12.9."
+    )
+    assert calls == [((12, 9), tmp_path / "cache", False)]
+    assert lines[-1] == f"Nsight Compute is at {tmp_path / 'cache' / 'ncu'}"
+
+
+def test_get_ncu_keeps_a_found_ncu_when_nvidia_cannot_be_reached(found_ncu, monkeypatch, capsys):
+    ncu = found_ncu("2024.1.0.0")
+
+    def offline(url):
+        raise OSError("Name or service not known")
+
+    monkeypatch.setattr(installer, "_text", offline)
+    monkeypatch.setattr(installer, "install", lambda *args, **kw: pytest.fail("no download"))
+    assert main(["get-ncu"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"Nsight Compute 2024.1.0.0 at {ncu} stays, since the release of CUDA 12.9 could not be "
+        "looked up (Name or service not known)."
+    )
 
 
 def test_get_ncu_downloads_for_a_given_cuda_version_even_beside_another_ncu(monkeypatch, tmp_path):
@@ -242,3 +334,50 @@ def test_toolchain_takes_the_copy_of_the_last_install_over_a_newer_one(tmp_path,
     older = installer.install((12, 4), cache, base_url(redist))
     assert newer != older
     assert toolchain.find_toolchain({"LANESCOPE_CACHE": str(cache), "PATH": ""}).ncu == older
+
+
+@pytest.mark.parametrize(
+    ("machine", "jetson", "chosen"),
+    [
+        ("x86_64", False, "linux-x86_64"),
+        ("aarch64", False, "linux-sbsa"),
+        ("aarch64", True, "linux-aarch64"),
+    ],
+)
+def test_install_takes_the_archive_of_the_machine(tmp_path, monkeypatch, machine, jetson, chosen):
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist, platforms=("linux-x86_64", "linux-sbsa", "linux-aarch64"))
+    monkeypatch.setattr(installer, "_text", _local_text(redist))
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    tegra = tmp_path / "nv_tegra_release"
+    if jetson:
+        tegra.write_text("# R36")
+    monkeypatch.setattr(installer, "JETSON_RELEASE", tegra)
+    found = installer.install((12, 9), tmp_path / "cache", base_url(redist))
+    assert found.read_text() == f"#!/bin/sh\necho ncu {chosen}\n"
+
+
+def test_install_refuses_a_machine_without_an_archive_before_downloading(tmp_path, monkeypatch):
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist)
+    monkeypatch.setattr(installer, "_text", _local_text(redist))
+    monkeypatch.setattr(platform, "machine", lambda: "ppc64le")
+    with pytest.raises(ValueError, match="x86_64 and aarch64 Linux, not for ppc64le"):
+        installer.install((12, 9), tmp_path / "cache", base_url(redist))
+    assert not (tmp_path / "cache").exists()
+
+
+def test_install_removes_the_partial_download_of_a_run_that_was_killed(tmp_path, monkeypatch):
+    redist = tmp_path / "redist"
+    redist.mkdir()
+    make_redist(redist)
+    monkeypatch.setattr(installer, "_text", _local_text(redist))
+    cache = tmp_path / "cache"
+    stale = cache / ".download-k1ll3d"
+    stale.mkdir(parents=True)
+    (stale / "archive.tar.xz").write_bytes(b"\xfd7zXZ" + b"\0" * 64)
+    installer.install((12, 9), cache, base_url(redist))
+    assert not stale.exists()
+    assert not list(cache.glob(".download-*"))

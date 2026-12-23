@@ -199,3 +199,41 @@ def test_the_logs_of_libtpu_go_into_the_folder_of_the_compile(monkeypatch):
 
     assert pathlib.Path(seen["logs"]).parent == seen["folder"]
     assert not seen["folder"].exists()
+
+
+def test_a_compile_that_libtpu_aborts_runs_again_with_the_static_profile_apart(monkeypatch):
+    options = []
+
+    def run_child(module, target, folder, request, environment, timeout):
+        options.append(environment["LIBTPU_INIT_ARGS"])
+        if len(options) == 1:
+            raise variant_runs.CompileStopped(target, "libtpu stopped with Check failed: it")
+        return {
+            "defaults": {},
+            "keywords": [[], False],
+            "vmem_limits": [],
+            "error": "",
+            "seconds": 1,
+        }
+
+    monkeypatch.setattr(variant_runs, "_run_child", run_child)
+
+    variant, _ = variant_runs._compile(TARGET, chips.CHIPS["v5e"], {}, timeout=None)
+
+    assert variant.error == ""
+    assert ["static_llo_profile" in o for o in options] == [True, True, False]
+    assert ["dump_llo_text" in o for o in options] == [True, False, True]
+
+
+def test_a_compile_that_stops_for_another_reason_runs_once(monkeypatch):
+    calls = []
+
+    def run_child(module, target, folder, request, environment, timeout):
+        calls.append(environment)
+        raise variant_runs.CompileStopped(target, "the process ran past the timeout of 5 s")
+
+    monkeypatch.setattr(variant_runs, "_run_child", run_child)
+
+    with pytest.raises(variant_runs.CompileStopped):
+        variant_runs._compile(TARGET, chips.CHIPS["v5e"], {}, timeout=5)
+    assert len(calls) == 1

@@ -19,9 +19,10 @@ from lanescope.tpu.targets import Target, Value
 
 DUMP_OPTIONS = (
     "--xla_jf_dump_to={folder}/jf --xla_jf_dump_llo_text=true"
-    " --xla_jf_dump_static_llo_profile_to={folder}/static"
     " --xla_mosaic_enable_llo_source_annotations=true"
 )
+STATIC_PROFILE_OPTION = "--xla_jf_dump_static_llo_profile_to={folder}/static"
+LIBTPU_ABORT = "libtpu stopped with "
 PACKAGE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MEMINFO = pathlib.Path("/proc/meminfo")
 # One compile with the static profile of libtpu took up to 5.79 GB (flash attention backward).
@@ -212,21 +213,20 @@ def _compile(
 ) -> tuple[CompiledVariant, dict[str, Any]]:
     folder = pathlib.Path(tempfile.mkdtemp(prefix="lanescope-tpu-"))
     try:
-        options = " ".join(
-            filter(None, (os.environ.get("LIBTPU_INIT_ARGS"), DUMP_OPTIONS.format(folder=folder)))
-        )
-        # libtpu locks the machine for one process, which compiles without a TPU do not need.
-        environment = {
-            "LIBTPU_INIT_ARGS": options,
-            "JAX_PLATFORMS": "cpu",
-            "ALLOW_MULTIPLE_LIBTPU_LOAD": "1",
-            # libtpu keeps the logs of each process in /tmp/tpu_logs unless told otherwise.
-            "TPU_LOG_DIR": str(folder / "logs"),
-        }
         request = {"chip": chip.name, "params": params}
-        result = _run_child(
-            "lanescope.tpu.offline_compile", target, folder, request, environment, timeout
-        )
+        try:
+            result = _compile_child(
+                target, folder, request, (DUMP_OPTIONS, STATIC_PROFILE_OPTION), timeout
+            )
+        except CompileStopped as stopped:
+            if not stopped.reason.startswith(LIBTPU_ABORT):
+                raise
+            # libtpu 0.0.55 aborts on some kernels, such as gmm, with both dumps in one compile.
+            for partial in ("jf", "static"):
+                shutil.rmtree(folder / partial, ignore_errors=True)
+            static = _compile_child(target, folder, request, (STATIC_PROFILE_OPTION,), timeout)
+            result = _compile_child(target, folder, request, (DUMP_OPTIONS,), timeout)
+            result["seconds"] += static["seconds"]
         kernels = [] if result["error"] else compiler_dumps.read_dump(folder)
     finally:
         # Each compile leaves tens of megabytes of compiler files.
@@ -251,6 +251,27 @@ def _compile(
         result.get("grid_gaps", []),
     )
     return variant, result
+
+
+def _compile_child(
+    target: Target,
+    folder: pathlib.Path,
+    request: dict[str, Any],
+    dumps: tuple[str, ...],
+    timeout: float | None,
+) -> dict[str, Any]:
+    wanted = " ".join(option.format(folder=folder) for option in dumps)
+    # libtpu locks the machine for one process, which compiles without a TPU do not need.
+    environment = {
+        "LIBTPU_INIT_ARGS": " ".join(filter(None, (os.environ.get("LIBTPU_INIT_ARGS"), wanted))),
+        "JAX_PLATFORMS": "cpu",
+        "ALLOW_MULTIPLE_LIBTPU_LOAD": "1",
+        # libtpu keeps the logs of each process in /tmp/tpu_logs unless told otherwise.
+        "TPU_LOG_DIR": str(folder / "logs"),
+    }
+    return _run_child(
+        "lanescope.tpu.offline_compile", target, folder, request, environment, timeout
+    )
 
 
 def _run_child(
@@ -296,7 +317,7 @@ def _stop_reason(run: subprocess.CompletedProcess[str]) -> str:
     # libtpu prints its start banner and a stack trace around the one line that names the fault.
     fatal = FATAL_LOG.search(run.stderr)
     if fatal:
-        return f"libtpu stopped with {fatal.group(1).strip()}"
+        return f"{LIBTPU_ABORT}{fatal.group(1).strip()}"
     errors = PYTHON_ERROR.findall(run.stderr)
     if errors:
         return errors[-1].strip()

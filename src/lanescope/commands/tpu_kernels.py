@@ -1,7 +1,6 @@
 import argparse
 import dataclasses
 import json
-import os
 import pathlib
 from typing import Any
 
@@ -54,6 +53,13 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         parser.add_argument(
             "--chip", choices=sorted(chips.CHIPS), default=chips.DEFAULT_CHIP, help="TPU generation"
         )
+        parser.add_argument(
+            "--timeout",
+            type=argument_types.positive_count,
+            default=600,
+            metavar="SECONDS",
+            help="stop the compile of a setting after this time",
+        )
     for parser in (suggest, timing):
         parser.add_argument(
             "--try",
@@ -73,9 +79,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     suggest.add_argument(
         "--jobs",
         type=argument_types.positive_count,
-        default=min(4, os.cpu_count() or 1),
+        default=variant_runs.default_jobs(),
         metavar="N",
-        help="compiles at a time",
+        help="compiles at a time, by default as many as the processors and the free memory allow",
     )
     timing.add_argument(
         "--repeats", type=argument_types.positive_count, default=10, metavar="N", help="samples"
@@ -96,7 +102,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 def _check(args: argparse.Namespace) -> int:
     target = targets.parse_target(args.target, args.inputs)
     chip = chips.CHIPS[args.chip]
-    compiled = variant_runs.compile_target(target, chip, dict(args.fixed), [], jobs=1)
+    compiled = variant_runs.compile_target(
+        target, chip, dict(args.fixed), [], jobs=1, timeout=args.timeout
+    )
     print(reports.check_report(compiled, args.lines), end="")
     _write_json(args.json, compiled)
     return 0 if not compiled.current.error else 1
@@ -109,7 +117,9 @@ def _suggest(args: argparse.Namespace) -> int:
     fixed = dict(args.fixed)
     _check_overlap(fixed, args.choices)
     chip = chips.CHIPS[args.chip]
-    compiled = variant_runs.compile_target(target, chip, fixed, args.choices, args.jobs)
+    compiled = variant_runs.compile_target(
+        target, chip, fixed, args.choices, args.jobs, args.timeout
+    )
     names = [name for name, _ in args.choices]
     print(reports.suggest_report(compiled, names, args.top), end="")
     _write_json(args.json, compiled)

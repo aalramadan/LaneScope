@@ -27,6 +27,10 @@ MIN_PYTHON = (3, 11)
 # The driver API numbers GPUs from 0. The check stops at the first number it cannot open.
 MAX_GPUS = 16
 STEPS = ("record", "time", "validate", "gui")
+# The CUDA tools whose versions doctor compares with the driver and with each other.
+VERSIONED_TOOLS = ("NVRTC", "nvcc", "Compute Sanitizer", "CUDA headers")
+NVCC_RELEASE = re.compile(r"release (\d+)\.(\d+)")
+RUNTIME_VERSION = re.compile(r"#define\s+CUDART_VERSION\s+(\d+)")
 # The demo program launches the transpose of the demo trace once, on a 64 by 64 matrix.
 DEMO_SIZE = 64
 DEMO_PROGRAM = f"""
@@ -124,8 +128,27 @@ def capability(arch: str) -> str:
     return f"{number[:-1]}.{number[-1:]}"
 
 
-def cuda_tools_version(tools: Toolchain) -> tuple[int, int] | None:
-    """Return the CUDA version of the tools, read from NVRTC, or None without NVRTC."""
+def cuda_tool_versions(tools: Toolchain) -> dict[str, tuple[int, int]]:
+    """Return the CUDA version of NVRTC, nvcc, the Compute Sanitizer, and the CUDA headers.
+
+    A tool that is missing or gives no version is left out.
+    """
+    versions = dict(
+        zip(
+            VERSIONED_TOOLS,
+            (
+                _nvrtc_version(tools),
+                _nvcc_version(tools),
+                _sanitizer_version(tools),
+                _headers_version(tools),
+            ),
+            strict=True,
+        )
+    )
+    return {name: version for name, version in versions.items() if version is not None}
+
+
+def _nvrtc_version(tools: Toolchain) -> tuple[int, int] | None:
     if tools.nvrtc is None:
         return None
     try:
@@ -134,8 +157,47 @@ def cuda_tools_version(tools: Toolchain) -> tuple[int, int] | None:
         return None
 
 
+def _nvcc_version(tools: Toolchain) -> tuple[int, int] | None:
+    if tools.nvcc is None:
+        return None
+    try:
+        result = subprocess.run(
+            [str(tools.nvcc), "--version"], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = NVCC_RELEASE.search(result.stdout)
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def _sanitizer_version(tools: Toolchain) -> tuple[int, int] | None:
+    # The tool itself names its own release, such as 2026.4.0; its folder names the CUDA one.
+    if tools.sanitizer_lib is None:
+        return None
+    try:
+        text = (tools.sanitizer_lib / "docs" / "VERSION").read_text().strip()
+    except OSError:
+        return None
+    found = re.fullmatch(r"(\d+)\.(\d+)(\.\d+)*", text)
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def _headers_version(tools: Toolchain) -> tuple[int, int] | None:
+    if tools.cuda_include is None:
+        return None
+    try:
+        text = (tools.cuda_include / "cuda_runtime_api.h").read_text(errors="replace")
+    except OSError:
+        return None
+    found = RUNTIME_VERSION.search(text)
+    if found is None:
+        return None
+    number = int(found[1])
+    return number // 1000, number % 1000 // 10
+
+
 def environment_checks(
-    tools: Toolchain, driver: DriverFacts, tools_version: tuple[int, int] | None
+    tools: Toolchain, driver: DriverFacts, tool_versions: dict[str, tuple[int, int]]
 ) -> list[Check]:
     """Return one check per item that recording, timing, validating, and the GUI need."""
     cuda_fix = install_command(gpu_extra(driver.version))
@@ -182,7 +244,11 @@ def environment_checks(
         _path_check("CUPTI", tools.cupti_lib if tools.cupti_include else None, MISSING, cuda_fix),
         _path_check("nvdisasm", tools.nvdisasm, WARNING, cuda_fix),
         _path_check("CRT headers", tools.crt_include, MISSING, cuda_fix),
-        _versions_check(driver.version, tools_version),
+        _versions_check(driver.version, tool_versions),
+    ]
+    if len(set(tool_versions.values())) > 1:
+        checks.append(_mixed_versions_check(tool_versions))
+    checks += [
         _path_check("Nsight Compute", tools.ncu, MISSING, "lanescope get-ncu"),
         _module_check("MCP SDK", "mcp", WARNING, install_command("mcp")),
     ]
@@ -299,7 +365,7 @@ def record_demo(tools: Toolchain, folder: pathlib.Path) -> Check:
 
 def _doctor(args: argparse.Namespace) -> int:
     tools = find_toolchain()
-    checks = environment_checks(tools, read_driver(), cuda_tools_version(tools))
+    checks = environment_checks(tools, read_driver(), cuda_tool_versions(tools))
     ready = ready_steps(checks)
     if args.record:
         if ready["record"]:
@@ -362,20 +428,47 @@ def _module_check(item: str, module: str, gap: str, fix: str) -> Check:
     return Check(item, OK, "installed")
 
 
-def _versions_check(driver_version: int | None, tools_version: tuple[int, int] | None) -> Check:
+def _versions_check(driver_version: int | None, versions: dict[str, tuple[int, int]]) -> Check:
     """Return whether the CUDA tools suit the driver: not newer, and of CUDA 13 for its driver."""
     item = "CUDA tools for the driver"
-    if driver_version is None or tools_version is None:
-        return Check(item, WARNING, "not checked without the driver and NVRTC")
-    major, minor = tools_version
-    found = f"tools of CUDA {major}.{minor}, driver of CUDA {version_text(driver_version)}"
-    if major * 1000 + minor * 10 > driver_version:
+    if driver_version is None or not versions:
+        return Check(item, WARNING, "not checked without the driver and the CUDA tools")
+    driver = f"driver of CUDA {version_text(driver_version)}"
+    newest, oldest = max(versions.values()), min(versions.values())
+    if _version_number(newest) > driver_version:
+        newer = [name for name, version in versions.items() if version == newest]
         return Check(
             item,
             MISSING,
-            f"{found}, newer than the driver",
+            f"{_listed(newer)} of CUDA {_version(newest)}, newer than the {driver}",
             "update the NVIDIA driver, or set LANESCOPE_USE_WHEELS=1 to use the CUDA wheels",
         )
-    if driver_version >= CUDA_13 and major < 13:
+    span = _version(oldest) if oldest == newest else f"{_version(oldest)} to {_version(newest)}"
+    found = f"tools of CUDA {span}, {driver}"
+    if driver_version >= CUDA_13 and oldest[0] < 13:
         return Check(item, WARNING, found, install_command("gpu-cuda13"))
     return Check(item, OK, found)
+
+
+def _mixed_versions_check(versions: dict[str, tuple[int, int]]) -> Check:
+    """Return the warning that the CUDA tools come from several versions of CUDA."""
+    groups = [
+        f"{_listed([name for name, found in versions.items() if found == version])} of CUDA "
+        f"{_version(version)}"
+        for version in sorted(set(versions.values()))
+    ]
+    return Check(
+        "CUDA tool versions",
+        WARNING,
+        f"{', '.join(groups)}; nvcc may refuse the headers of another version",
+        "install the CUDA tools of one version",
+    )
+
+
+def _version(version: tuple[int, int]) -> str:
+    return f"{version[0]}.{version[1]}"
+
+
+def _version_number(version: tuple[int, int]) -> int:
+    """Return a version in the numbering of the driver, such as 13050 for CUDA 13.5."""
+    return version[0] * 1000 + version[1] * 10

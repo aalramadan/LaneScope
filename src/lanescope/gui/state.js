@@ -17,7 +17,10 @@ export const state = {
   bufferFromUser: false,
   change: { kind: "none" },
   fixToken: null,
-  touched: false,
+  // The kinds of fix whose controls the user set, which a ranked fix no longer overwrites.
+  edited: new Set(),
+  // The kind opened before its ranked fixes arrived, which takes the best one on arrival.
+  unseeded: null,
   result: null,
   suggestions: null,
   suggestionKey: null,

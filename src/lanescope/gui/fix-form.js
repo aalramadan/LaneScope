@@ -186,7 +186,12 @@ function syncControlLabels() {
 }
 
 export function onControlsChanged() {
-  state.touched = true;
+  state.edited.add(readControls().kind);
+  state.unseeded = null;
+  followControls();
+}
+
+function followControls() {
   syncControlLabels();
   state.change = readControls();
   if (state.change.kind === "none") {
@@ -206,17 +211,39 @@ export function onControlsChanged() {
 
 export function onKindChanged() {
   const kind = document.querySelector('input[name="kind"]:checked').value;
-  // A first switch to a kind starts from the best ranked fix of that kind.
-  const best = state.suggestions?.changes.find((item) => item.params.kind === kind);
-  if (best && !state.touched) {
-    writeControls(best.params);
+  state.unseeded = null;
+  // A kind starts from its best ranked fix until the user sets its controls.
+  if (kind !== "none" && !state.edited.has(kind)) {
+    const best = bestOfKind(kind);
+    if (best) {
+      writeControls(best.params);
+    } else {
+      state.unseeded = kind;
+    }
   }
-  onControlsChanged();
+  followControls();
+}
+
+// A kind opened while its search ran takes the best fix of the search once it arrives.
+export function seedOpenKind() {
+  const kind = state.unseeded;
+  const best = kind && bestOfKind(kind);
+  if (!best || state.change.kind !== kind || state.edited.has(kind)) {
+    return;
+  }
+  state.unseeded = null;
+  writeControls(best.params);
+  followControls();
+}
+
+function bestOfKind(kind) {
+  return state.suggestions?.changes.find((item) => item.params.kind === kind);
 }
 
 export function hideFix() {
   writeControls({ kind: "none" });
-  onControlsChanged();
+  state.unseeded = null;
+  followControls();
 }
 
 export function writeBufferFields(buffer) {

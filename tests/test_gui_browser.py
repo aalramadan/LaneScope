@@ -901,3 +901,33 @@ def test_the_summary_notes_say_what_a_partial_recording_left_out(browser, tmp_pa
             "Partial recording: the first 8 thread blocks of each launch."
         )
         context.close()
+
+
+def swizzle_controls(page):
+    return [page.locator(f"#swizzle-{name}").input_value() for name in ("bits", "base", "shift")]
+
+
+def test_each_fix_tab_opens_on_the_best_ranked_fix_of_its_kind_after_another_tab(page):
+    expect(page.locator("#suggestion-list li").first).to_be_visible()
+    page.locator('input[name="kind"][value="padding"]').check(force=True)
+    expect(page.locator("#result .hero .figure")).to_have_text("0")
+    page.locator('input[name="kind"][value="swizzle"]').check(force=True)
+    expect(page.locator("#result .hero .figure")).to_have_text("0")
+    assert swizzle_controls(page) == ["5", "2", "5"]
+
+
+def test_a_fix_tab_opened_before_the_ranking_arrives_takes_its_best_fix(
+    browser, tmp_path, serve, monkeypatch, slow
+):
+    demos.transpose_trace().save(tmp_path / "transpose.npz")
+    monkeypatch.setattr(gui.LoadedTrace, "suggest", slow(gui.LoadedTrace.suggest, 1.5))
+    with serve([tmp_path]) as server:
+        page = browser.new_page()
+        page.goto(f"http://localhost:{server.server_address[1]}/#trace=0/transpose.npz")
+        expect(page.locator("#fix-form")).to_be_visible()
+        expect(page.locator("#suggestions-note")).to_contain_text("Searching")
+        page.locator('input[name="kind"][value="swizzle"]').check(force=True)
+        expect(page.locator("#suggestion-list li").first).to_be_visible(timeout=20000)
+        expect(page.locator("#result .hero .figure")).to_have_text("0")
+        assert swizzle_controls(page) == ["5", "2", "5"]
+        page.close()

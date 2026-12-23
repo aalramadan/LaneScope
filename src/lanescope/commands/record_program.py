@@ -152,7 +152,7 @@ def _record(args: argparse.Namespace) -> int:
         # A failing program may exit before the recorder saves its last launches, so its
         # launch files wait for an import by hand.
         found = (
-            f"lanescope import {args.out} turns the launch files it left into traces."
+            f"lanescope import {quoted(args.out)} turns the launch files it left into traces."
             if launches
             else f"{_no_launch_reason(manifest, args.kernel)}.{_left_folder(args.out, made)}"
         )
@@ -299,6 +299,8 @@ def _import_messages(found: list[str]) -> list[str]:
 
 
 def _import_launch_files(args: argparse.Namespace) -> int:
+    if not args.folder.is_dir():
+        raise ValueError(f"no such folder: {args.folder}. import takes the folder of a recording")
     paths, disassembled, unread = _import_traces(args.folder)
     if not paths:
         raise ValueError(f"{args.folder} holds no launch files")
@@ -369,20 +371,21 @@ def _report_traces(
             f"{plural(sum(lost), 'access')}, therefore their counts are low. {advice}",
             file=sys.stderr,
         )
+    shown = quoted(folder)
     timing = (
-        f"lanescope time {folder} times its kernels without the recorder, "
+        f"lanescope time {shown} times its kernels without the recorder, "
         if (folder / kernel_times.RUN_FILE).is_file()
         else ""
     )
     if len(paths) > 1:
         print(
-            f"Next, lanescope summary {folder} ranks the conflicts of all {len(paths)} launches, "
-            f"{timing}and lanescope gui {folder} opens them in the browser."
+            f"Next, lanescope summary {shown} ranks the conflicts of all {len(paths)} launches, "
+            f"{timing}and lanescope gui {shown} opens them in the browser."
         )
     elif paths:
         print(
-            f"Next, lanescope explain {paths[0]} lists its memory instructions, worst first, "
-            f"{timing}and lanescope gui {folder} opens it in the browser."
+            f"Next, lanescope explain {quoted(paths[0])} lists its memory instructions, worst "
+            f"first, {timing}and lanescope gui {shown} opens it in the browser."
         )
 
 

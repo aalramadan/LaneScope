@@ -68,10 +68,10 @@ def capacity(text: str) -> int:
 
 def buffer(text: str) -> layouts.Buffer:
     """Parse START:SIZE, or START+SIZE as suggest prints it, into a shared buffer."""
-    if "+" in text and ":" not in text:
-        start, length = _integer_pair(text, "+")
-    else:
-        start, length = _integer_pair(text, ":")
+    separator = ":" if ":" in text else "+"
+    if text.count(separator) != 1:
+        raise argparse.ArgumentTypeError("expected START:SIZE or START+SIZE, such as 0x0+4096")
+    start, length = _integer_pair(text, separator)
     try:
         return layouts.Buffer(start, length)
     except ValueError as error:

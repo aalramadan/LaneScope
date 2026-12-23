@@ -317,6 +317,39 @@ def test_record_imports_each_launch_of_a_program_that_succeeds(tmp_path, monkeyp
     ]
 
 
+def test_record_quotes_a_folder_with_a_space_in_the_next_commands(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "my run"
+    fake_recorder(monkeypatch, status=0, launches=2)
+    assert run_record(out) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    for command in ("summary", "time", "gui"):
+        assert f"lanescope {command} '{out}' " in last
+    fake_recorder(monkeypatch, status=0, launches=1)
+    assert run_record(tmp_path / "one run") == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert f"lanescope explain '{tmp_path / 'one run' / 'trace-0.npz'}' " in last
+    fake_recorder(monkeypatch, status=1, launches=1)
+    assert run_record(out) == 2
+    assert f"lanescope import '{out}' turns" in capsys.readouterr().err
+
+
+def test_import_of_a_missing_folder_says_so(tmp_path, capsys):
+    assert main(["import", str(tmp_path / "missing")]) == 2
+    assert f"no such folder: {tmp_path / 'missing'}" in capsys.readouterr().err
+
+
+def test_demo_makes_the_folder_of_its_trace(tmp_path, capsys):
+    path = tmp_path / "new" / "t.npz"
+    assert main(["demo", "--out", str(path)]) == 0
+    assert path.is_file()
+
+
+def test_report_names_a_folder_given_as_its_file(trace_path, tmp_path, capsys):
+    assert main(["report", str(trace_path), "-o", str(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    assert f"{tmp_path} is a folder. -o takes the HTML file to write" in err
+
+
 def test_record_stores_its_command_and_settings_for_the_timing_and_drops_earlier_times(
     tmp_path, monkeypatch
 ):
@@ -835,6 +868,17 @@ def test_validate_checks_the_examples_of_the_folder_given(tmp_path, monkeypatch,
     ]
 
 
+def test_validate_names_the_example_scripts_that_a_folder_lacks(tmp_path, capsys):
+    command = ["validate", "--out", str(tmp_path / "out"), "--examples", str(tmp_path)]
+    assert main(command) == 2
+    assert (
+        f"{tmp_path} lacks conflict_kinds.py, triton_matmul.py, triton_softmax.py, "
+        "triton_attention.py, and pytorch_ops.py. --examples takes the examples folder of a "
+        "LaneScope checkout."
+    ) in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
 def test_validate_takes_the_examples_without_a_program(tmp_path, capsys):
     command = ["validate", "--out", str(tmp_path), "--examples", "examples", "--", "./app"]
     assert main(command) == 2
@@ -1311,6 +1355,18 @@ def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_
         "copy_rows has no bank conflicts: its 2 shared-memory passes are the fewest its accesses "
         "need, and no layout change lowers them"
     ]
+
+
+def test_suggest_of_a_buffer_that_no_change_fits_says_so(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--buffer", "0x400:4097"]) == 0
+    out = capsys.readouterr().out
+    assert "no padding, swizzle, or column layout fits a buffer of 4,097 bytes" in out
+
+
+def test_a_buffer_of_one_number_names_both_forms_that_it_takes(trace_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["suggest", str(trace_path), "--buffer", "12"])
+    assert "expected START:SIZE or START+SIZE, such as 0x0+4096" in capsys.readouterr().err
 
 
 def test_suggest_of_a_folder_without_traces_says_so(tmp_path, capsys):

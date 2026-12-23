@@ -16,6 +16,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
 def _demo(args: argparse.Namespace) -> int:
     trace = demos.transpose_trace()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     trace.save(args.out)
     print(f"wrote {args.out}")
     print()

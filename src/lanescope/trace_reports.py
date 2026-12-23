@@ -478,6 +478,9 @@ def _instruction_name(trace: Trace, pc: int) -> str:
 
 def _nothing_lowers(search: ranking.LayoutSearch) -> str:
     """Return the sentence for a search in which no candidate change lowers the excess."""
+    if not search.tried:
+        size = f"{search.buffer.size:,} bytes"
+        return f"no padding, swizzle, or column layout fits a buffer of {size}"
     found = (
         f"none of the {search.tried} paddings, swizzles, and column layouts tried lowers the "
         "excess wavefronts of this buffer"

@@ -245,6 +245,37 @@ def test_import_of_a_folder_without_launches_fails_with_a_message(tmp_path, caps
     assert "no launch files" in capsys.readouterr().err
 
 
+def write_launch_files(folder, launches):
+    """Write the launch files of a recording without process folders."""
+    records = np.zeros(1, dtype=capture.RECORD_DTYPE)
+    records[0]["pc"], records[0]["mask"], records[0]["width"] = 0x1010, 1, 4
+    info = {"format": 1, "kernel": "k", "function_pc": 0x1000, "record_bytes": 280}
+    for launch in range(launches):
+        (folder / f"launch-{launch}.bin").write_bytes(records.tobytes())
+        (folder / f"launch-{launch}.json").write_text(json.dumps(info))
+
+
+def test_import_reports_its_traces_without_reading_them_back(tmp_path, monkeypatch, capsys):
+    write_launch_files(tmp_path, 12)
+
+    def refuse(*_, **__):
+        raise AssertionError("the import read a trace")
+
+    monkeypatch.setattr(np, "load", refuse)
+    assert main(["import", str(tmp_path)]) == 0
+    assert f"wrote 12 traces to {tmp_path}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [[], ["--prune"]])
+def test_import_removes_the_launch_files_only_with_prune(tmp_path, capsys, options):
+    write_launch_files(tmp_path, 2)
+    assert main(["import", str(tmp_path), *options]) == 0
+    left = {path.name for path in tmp_path.iterdir()}
+    assert {"trace-0.npz", "trace-1.npz"} <= left
+    assert ("launch-0.bin" in left) == ("launch-1.json" in left) == (not options)
+    assert ("removed the 4 launch files" in capsys.readouterr().out) == bool(options)
+
+
 def test_record_needs_a_program(tmp_path, capsys):
     assert main(["record", "--out", str(tmp_path), "--arch", "sm_89"]) == 2
     assert "after --" in capsys.readouterr().err
@@ -517,7 +548,7 @@ def test_record_says_once_through_its_messages_which_modules_nvdisasm_cannot_rea
     fake_recorder(monkeypatch, status=0, launches=2)
     tools = toolchain.Toolchain(*[None] * 9, disassemblers=(pathlib.Path("nvdisasm"),))
     monkeypatch.setattr(record_program, "find_toolchain", lambda: tools)
-    imported = capture.import_recording
+    imported = capture.import_traces
 
     def unreadable(folder, disassemblers=()):
         for name in ("a", "b", "c"):
@@ -527,7 +558,7 @@ def test_record_says_once_through_its_messages_which_modules_nvdisasm_cannot_rea
             )
         return imported(folder)
 
-    monkeypatch.setattr(capture, "import_recording", unreadable)
+    monkeypatch.setattr(capture, "import_traces", unreadable)
     assert run_record(tmp_path) == 0
     err = capsys.readouterr().err
     assert (

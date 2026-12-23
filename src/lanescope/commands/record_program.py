@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import math
 import pathlib
 import re
 import shlex
@@ -17,7 +18,6 @@ from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
 from lanescope.text_view import plural
-from lanescope.trace import read_metadata
 
 # A recording with more traces than this prints their count in place of their paths.
 LISTED_TRACES = 10
@@ -80,6 +80,11 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
     imports = commands.add_parser("import", help="turn the launch files of a recording into traces")
     imports.add_argument("folder", type=pathlib.Path)
+    imports.add_argument(
+        "--prune",
+        action="store_true",
+        help="remove the launch files that became traces, after which import cannot run again",
+    )
     imports.set_defaults(run=_import_launch_files)
 
 
@@ -151,11 +156,11 @@ def _record(args: argparse.Namespace) -> int:
             f"the recording holds no launch. {_no_launch_reason(manifest, args.kernel)}."
             f"{_left_folder(args.out, made)}"
         )
-    paths, disassembled, unread = _import_traces(args.out)
+    imported, disassembled, unread = _import_traces(args.out)
     left_out = int(manifest.get("beyond_limit", 0)) if manifest else 0
     _report_traces(
         args.out,
-        paths,
+        imported,
         disassembled,
         unread,
         (args.capacity, tuple(args.ctas)),
@@ -265,7 +270,7 @@ def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
     return "The recorder gave no launch a buffer, for the reasons in its messages above"
 
 
-def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool, bool]:
+def _import_traces(folder: pathlib.Path) -> tuple[list[capture.ImportedTrace], bool, bool]:
     """Import a recording and return its traces, whether nvdisasm was found, and whether it
     failed on a module."""
     disassemblers = find_toolchain().disassemblers
@@ -273,11 +278,11 @@ def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool, bool
         print(f"lanescope: {capture.missing_disassembler_note()}", file=sys.stderr)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        paths = capture.import_recording(folder, disassemblers)
+        imported = capture.import_traces(folder, disassemblers)
     found = [str(item.message) for item in caught]
     for message in _import_messages(found):
         print(f"lanescope: {message}", file=sys.stderr)
-    return paths, bool(disassemblers), any(item.startswith(UNREADABLE_MODULE) for item in found)
+    return imported, bool(disassemblers), any(item.startswith(UNREADABLE_MODULE) for item in found)
 
 
 def _import_messages(found: list[str]) -> list[str]:
@@ -291,20 +296,23 @@ def _import_messages(found: list[str]) -> list[str]:
 
 
 def _import_launch_files(args: argparse.Namespace) -> int:
-    paths, disassembled, unread = _import_traces(args.folder)
-    if not paths:
+    imported, disassembled, unread = _import_traces(args.folder)
+    if not imported:
         raise ValueError(f"{args.folder} holds no launch files")
     manifest = capture.recording_manifest(args.folder) or {}
     ctas = manifest.get("ctas") or (0, 64)
     _report_traces(
-        args.folder, paths, disassembled, unread, (int(manifest.get("capacity", 0)), tuple(ctas))
+        args.folder, imported, disassembled, unread, (int(manifest.get("capacity", 0)), tuple(ctas))
     )
+    if args.prune:
+        removed = capture.prune_launch_files(imported)
+        print(f"removed the {removed:,} launch files that these traces came from")
     return 0
 
 
 def _report_traces(
     folder: pathlib.Path,
-    paths: list[pathlib.Path],
+    imported: list[capture.ImportedTrace],
     disassembled: bool,
     unread_modules: bool = False,
     settings: tuple[int, tuple[int, int]] = (0, (0, 64)),
@@ -317,6 +325,8 @@ def _report_traces(
     that nvdisasm could not read some modules, whose traces then lack their instruction
     listing.
     """
+    paths = [trace.trace for trace in imported]
+    facts = [trace.facts for trace in imported]
     if len(paths) <= LISTED_TRACES:
         for path in paths:
             print(f"wrote {path}")
@@ -329,13 +339,9 @@ def _report_traces(
             "records "
             f"{first} of each kernel"
         )
-    metadata = [read_metadata(path) for path in paths]
     launches = plural(len(paths), "launch")
-    unlisted = sum(
-        unread_modules and item.get("listing") is False and not item.get("lines")
-        for item in metadata
-    )
-    without = sum(not item.get("lines") for item in metadata) - unlisted
+    unlisted = sum(unread_modules and not item.listing and not item.lines for item in facts)
+    without = sum(not item.lines for item in facts) - unlisted
     if disassembled and unlisted:
         print(
             f"lanescope: no source lines in {unlisted} of {launches}, since nvdisasm could not "
@@ -350,12 +356,12 @@ def _report_traces(
             "nvcc -lineinfo, gives the line of each instruction.",
             file=sys.stderr,
         )
-    lost = [int(item.get("dropped", 0)) for item in metadata if item.get("dropped")]
+    lost = [item.dropped for item in facts if item.dropped]
     if lost:
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
             f"{plural(sum(lost), 'access')}, therefore their counts are low. "
-            f"{_overflow_advice(metadata, *settings)}",
+            f"{_overflow_advice(facts, *settings)}",
             file=sys.stderr,
         )
     timing = (
@@ -375,19 +381,14 @@ def _report_traces(
         )
 
 
-def _overflow_advice(metadata: list[dict], capacity: int, ctas: tuple[int, int]) -> str:
+def _overflow_advice(facts: list[capture.TraceFacts], capacity: int, ctas: tuple[int, int]) -> str:
     """Return the capacity that the largest launch needs, or the CTAs that fit, to record anew."""
-
     # A launch needs one record for every access it made, kept or left out.
-    def need(item: dict) -> int:
-        return int(item.get("records", 0)) + int(item.get("dropped", 0))
-
-    worst = max(metadata, key=need)
-    needed = need(worst)
+    worst = max(facts, key=lambda item: item.records + item.dropped)
+    needed = worst.records + worst.dropped
     first, count = ctas
-    grid = worst.get("grid") or []
-    if len(grid) == 3:
-        count = min(count, max(1, grid[0] * grid[1] * grid[2] - first))
+    if worst.grid:
+        count = min(count, max(1, math.prod(worst.grid) - first))
     largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
     fits = min(needed, largest)
     fewer = max(1, count * (capacity if capacity and needed <= largest else fits) // needed)

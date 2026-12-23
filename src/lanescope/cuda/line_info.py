@@ -318,13 +318,17 @@ def _raw_listings(nvdisasm: pathlib.Path, sm: int, paths: dict[str, pathlib.Path
     return "".join(parts)
 
 
-def metadata(lines: FunctionLines, inlined: FunctionLines | None = None) -> dict:
+def metadata(
+    lines: FunctionLines, inlined: FunctionLines | None = None, recorded: float | None = None
+) -> dict:
     """Return the trace metadata of one function: its main source file, its text, and its lines.
 
     The main file is the one with the most instructions. An instruction inlined from
     another file carries the line of its call, so only an instruction that the line
     table places in another file keeps no line. The innermost locations of inlined
-    instructions, from `origins`, come with their files and the text of their lines.
+    instructions, from `origins`, come with their files and the text of their lines. The
+    files that changed after `recorded`, the time of the recording, are listed, since their
+    text may differ from the one that the compiler read.
     """
     if not lines:
         return {}
@@ -338,7 +342,22 @@ def metadata(lines: FunctionLines, inlined: FunctionLines | None = None) -> dict
         data["source"] = source
     if inlined:
         data |= _origin_metadata(inlined)
+    read = {main} | {file for file, _ in (inlined or {}).values()}
+    if recorded is not None and (changed := sorted(f for f in read if _newer(f, recorded))):
+        data["changed_sources"] = changed
     return data
+
+
+def _newer(file: str, recorded: float) -> bool:
+    path = pathlib.Path(file)
+    try:
+        return _source_path(path) and path.stat().st_mtime > recorded
+    except OSError:
+        return False
+
+
+def _source_path(path: pathlib.Path) -> bool:
+    return path.is_absolute() and path.suffix in SOURCE_SUFFIXES
 
 
 def _origin_metadata(inlined: FunctionLines) -> dict:
@@ -360,7 +379,7 @@ def _origin_metadata(inlined: FunctionLines) -> dict:
 
 def _read_source(file: str) -> list[str] | None:
     path = pathlib.Path(file)
-    if not path.is_absolute() or path.suffix not in SOURCE_SUFFIXES:
+    if not _source_path(path):
         return None
     try:
         if path.is_file() and path.stat().st_size <= MAX_SOURCE_BYTES:

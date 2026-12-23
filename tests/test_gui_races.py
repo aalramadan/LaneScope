@@ -149,6 +149,24 @@ def test_a_slow_search_never_fills_the_panel_of_another_instruction(page, monkey
     expect(page.locator("#suggestions")).to_be_hidden()
 
 
+@pytest.mark.parametrize("left", ["0xa0/global", "0xb0/shared"])
+def test_the_fix_panel_says_that_it_searches_the_buffer_of_a_new_instruction(
+    page, monkeypatch, slow, left
+):
+    page.locator(f'#instruction-rows tr[data-key="{left}"]').click()
+    expect(page.locator("#lanes-title")).to_have_text(
+        "0xa0, line 5" if "a0" in left else "0xb0, line 5"
+    )
+    page.wait_for_load_state("networkidle")
+    monkeypatch.setattr(gui, "_buffer_facts", slow(gui._buffer_facts, 1.5))
+    page.locator('#instruction-rows tr[data-key="0x120/shared"]').click()
+    expect(page.locator("#lanes-title")).to_have_text("0x120, line 10")
+    expect(page.locator("#fix-note")).to_have_text("Searching the buffer of this instruction...")
+    expect(page.locator("#fix-form")).to_be_hidden()
+    expect(page.locator("#fix-form")).to_be_visible()
+    expect(page.locator("#fix-note")).to_be_hidden()
+
+
 def test_none_drops_a_prediction_that_is_still_running(page, monkeypatch, slow):
     monkeypatch.setattr(trace_reports, "whatif", slow(trace_reports.whatif, 0.8))
     page.locator('input[name="kind"][value="padding"]').check(force=True)

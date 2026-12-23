@@ -265,7 +265,9 @@ def suggest(
     passed_over = []
     searches = searches or ranking.SearchCache()
     if buffer is None:
-        pc = worst_shared_pc(searches.shared_rows(trace)) if pc is None else pc
+        passed = None
+        if pc is None:
+            pc, passed = _worst_fixable_pc(searches.shared_rows(trace))
         found = ranking.search_instruction(trace, pc, launch_resources, searches)
         chosen = found.best
         line = trace.source_line(pc)
@@ -275,7 +277,15 @@ def suggest(
             "grown": chosen is found.grown,
             "line": line[0] if line else None,
             "source": line[1] if line else None,
+            "passed_dependent": None,
         }
+        if passed is not None:
+            passed_line = trace.source_line(passed.pc)
+            inferred["passed_dependent"] = {
+                "pc": f"{passed.pc:#x}",
+                "line": passed_line[0] if passed_line else None,
+                "excessive": passed.excessive,
+            }
         passed_over = [
             {
                 "start": item.buffer.start,
@@ -482,10 +492,38 @@ def worst_shared_pc(trace: Trace) -> int:
     return shared[0].pc
 
 
+def _worst_fixable_pc(trace: Trace) -> tuple[int, InstructionCounters | None]:
+    """Return the worst shared instruction whose conflicts a layout can fix, by default.
+
+    An instruction whose conflicts follow the input values comes second, as in the search of
+    a recording folder, and the answer also gives the worse such instruction it passes over.
+    """
+    counters = count_instructions(trace)
+    shared = [counter for counter in worst_first(counters) if counter.unit == "wavefronts"]
+    if not shared:
+        raise ValueError("the trace has no shared access")
+    dependent = data_dependent(trace, counters)
+    fixable = next(
+        (
+            counter
+            for counter in shared
+            if counter.excessive and _instruction_key(counter) not in dependent
+        ),
+        shared[0],
+    )
+    return fixable.pc, None if fixable is shared[0] else shared[0]
+
+
 def _spread(counter: InstructionCounters, dependent: set[InstructionKey]) -> dict:
     """Return whether the conflicts of an instruction follow the input values, with its range."""
-    key = (counter.pc, int(counter.space), int(counter.kind), counter.width)
-    return {"data_dependent": key in dependent, "excess_range": [counter.fewest, counter.most]}
+    return {
+        "data_dependent": _instruction_key(counter) in dependent,
+        "excess_range": [counter.fewest, counter.most],
+    }
+
+
+def _instruction_key(counter: InstructionCounters) -> InstructionKey:
+    return (counter.pc, int(counter.space), int(counter.kind), counter.width)
 
 
 def estimate_flags(

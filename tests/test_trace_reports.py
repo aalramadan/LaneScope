@@ -350,6 +350,7 @@ def test_suggest_names_the_instruction_and_the_line_of_an_inferred_buffer():
         "grown": False,
         "line": 10,
         "source": line[1],
+        "passed_dependent": None,
     }
     assert trace_reports.suggest(TRANSPOSE, layouts.Buffer(0, 4096))["inferred"] is None
 
@@ -486,3 +487,12 @@ def test_suggest_declares_a_padding_of_dynamic_shared_memory_through_a_pointer()
     forms = {form["label"]: form["code"] for form in change["forms"]}
     assert "reinterpret_cast<T (*)[32 + 1]>(base);" in forms["Declaration"]
     assert "__shared__" not in forms["Declaration"]
+
+
+def test_suggest_of_a_trace_takes_the_worst_line_that_a_layout_can_fix():
+    # The tree walk of nvForest at 0xbe0 has more excess, which follows the input values.
+    trace = demos.recorded_traces()["8_nvforest_infer.npz"]
+    data = trace_reports.suggest(trace, limit=1)
+    assert (data["inferred"]["pc"], data["inferred"]["line"]) == ("0x17b0", 163)
+    assert data["inferred"]["passed_dependent"] == {"pc": "0xbe0", "line": 145, "excessive": 11196}
+    assert data["changes"][0]["excessive_after"] < data["changes"][0]["excessive_before"]

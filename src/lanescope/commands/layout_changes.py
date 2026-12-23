@@ -264,7 +264,7 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         print()
         for line in _fix_lines(number, item, data["element_bytes"]):
             print(line)
-    notes = [*_passed_over_lines(data)]
+    notes = [*_passed_dependent_lines(data), *_passed_over_lines(data)]
     if tail := data["untouched_tail"]:
         start, size = data["buffer"]["start"], data["buffer"]["size"] + tail
         notes.append(
@@ -408,6 +408,19 @@ def _fix_lines(number: int, item: dict, element: int) -> list[str]:
     if item["launch"] is not None:
         lines.append(f"{indent}launch: {item['launch']['sentence']}")
     return lines
+
+
+def _passed_dependent_lines(data: dict) -> list[str]:
+    """Return a line on the worse instruction whose conflicts follow the input, if passed over."""
+    passed = data["inferred"]["passed_dependent"] if data["inferred"] else None
+    if passed is None:
+        return []
+    where = f" at line {passed['line']}" if passed["line"] is not None else ""
+    return [
+        f"pc {passed['pc']}{where} has more excess wavefronts, {passed['excessive']:,}, which "
+        f"follow the input values; suggest --pc {passed['pc']} ranks the changes on its "
+        "recorded values."
+    ]
 
 
 def _passed_over_lines(data: dict) -> list[str]:

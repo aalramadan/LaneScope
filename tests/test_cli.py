@@ -1214,6 +1214,17 @@ def test_suggest_names_the_buffer_up_to_the_next_access_when_a_short_tail_is_unt
     ) in lines
 
 
+def test_suggest_of_a_trace_names_the_worse_line_whose_conflicts_follow_the_input(capsys):
+    folder = SOURCE / "lanescope" / "recordings"
+    assert main(["suggest", str(folder / "nvforest_infer.npz"), "--limit", "1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("fixes for the shared load at pc 0x17b0 of infer_kernel<")
+    assert (
+        "pc 0xbe0 at line 145 has more excess wavefronts, 11,196, which follow the input values; "
+        "suggest --pc 0xbe0 ranks the changes on its recorded values."
+    ) in lines
+
+
 def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_path, capsys):
     path = tmp_path / "copy.npz"
     rows = tuple(4 * lane for lane in range(WARP_SIZE))

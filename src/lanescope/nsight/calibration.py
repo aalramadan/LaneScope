@@ -25,7 +25,15 @@ MATMUL_THREADS = 128
 MATMUL_SIZE = 128
 CP_ASYNC_WIDTHS = (4, 8, 16)
 ZERO_COPY_KERNEL = "cp_async_16_zeros"
+# Each group of four lanes of this copy reads 64 bytes of a line of its own, as the copies of
+# a tile 32 halves wide do, from a byte offset in the line that each case chooses.
+HALF_LINE_COPY_KERNEL = "cp_async_16_half_lines"
+HALF_LINE_OFFSETS = (0, 32, 64, 96)
 ATOMIC_KERNELS = ("shared_atomic_add", "shared_atomic_cas", "global_atomic_add")
+# atomicAdd(&word, 1) on shared memory, which compiles to ATOMS.POPC.INC.
+ATOMIC_INCREMENT_KERNEL = "shared_atomic_increment"
+# atomicAdd on shared floats and doubles, which loops on a load and ATOMS.CAST.SPIN, by width.
+SPIN_ATOMIC_KERNELS = {"shared_atomic_add_float": 4, "shared_atomic_add_double": 8}
 # The global buffer starts at zero, the store cases write lane numbers below 64, and the
 # atomic cases add lane numbers to it a few hundred times at most. No loaded word, nor the
 # XOR of the words of one load, can therefore equal the sink.
@@ -47,6 +55,8 @@ class Case:
     instruction: str = ""
     # The lanes of a cp.async that fill zeros in place of reading global memory.
     zeros: int = 0
+    # The byte offset in its 128-byte line at which each lane group of a half-line copy reads.
+    line_offset: int = 0
 
     @property
     def kernel(self) -> str:
@@ -238,17 +248,7 @@ def instruction_cases() -> list[Case]:
 
 def atomic_cases() -> list[Case]:
     """Return every shared and global atomic case in launch order."""
-    patterns = {
-        "contiguous": (_lanes(lambda lane: 4 * lane), ALL),
-        "stride-8": (_lanes(lambda lane: 8 * lane), ALL),
-        "stride-128": (_lanes(lambda lane: 128 * lane), ALL),
-        "same-word": ((0,) * WARP_SIZE, ALL),
-        "pairs": (_lanes(lambda lane: 4 * (lane // 2)), ALL),
-        "fours": (_lanes(lambda lane: 4 * (lane // 4)), ALL),
-        "halves-same-word": (_lanes(lambda lane: 0 if lane < 16 else 16), ALL),
-        "half-warp-stride-128": (_lanes(lambda lane: 128 * lane), 0x0000FFFF),
-        "even-lanes-same-word": ((0,) * WARP_SIZE, 0x55555555),
-    }
+    patterns = _atomic_patterns()
     return [
         Case(
             f"{kernel.replace('_', '-')}-{name}",
@@ -260,6 +260,88 @@ def atomic_cases() -> list[Case]:
             kernel,
         )
         for kernel in ATOMIC_KERNELS
+        for name, (offsets, mask) in patterns.items()
+    ]
+
+
+def _atomic_patterns() -> dict[str, tuple[tuple[int, ...], int]]:
+    return {
+        "contiguous": (_lanes(lambda lane: 4 * lane), ALL),
+        "stride-8": (_lanes(lambda lane: 8 * lane), ALL),
+        "stride-128": (_lanes(lambda lane: 128 * lane), ALL),
+        "same-word": ((0,) * WARP_SIZE, ALL),
+        "pairs": (_lanes(lambda lane: 4 * (lane // 2)), ALL),
+        "fours": (_lanes(lambda lane: 4 * (lane // 4)), ALL),
+        "halves-same-word": (_lanes(lambda lane: 0 if lane < 16 else 16), ALL),
+        "half-warp-stride-128": (_lanes(lambda lane: 128 * lane), 0x0000FFFF),
+        "even-lanes-same-word": ((0,) * WARP_SIZE, 0x55555555),
+    }
+
+
+def half_line_copy_cases() -> list[Case]:
+    """Return the 16-byte cp.async cases whose groups of four lanes read half lines."""
+    rows = {
+        "contiguous": _lanes(lambda lane: 16 * lane),
+        # The rows of the copies of examples/triton_matmul.py.
+        "swizzled": _lanes(lambda lane: 16 * (lane // 8 * 8 + (lane % 8 ^ lane // 8))),
+    }
+    return [
+        Case(
+            f"cp-async-16-half-lines-{layout}-offset-{offset}",
+            Space.SHARED,
+            Kind.STORE,
+            16,
+            offsets,
+            instruction=HALF_LINE_COPY_KERNEL,
+            line_offset=offset,
+        )
+        for layout, offsets in rows.items()
+        for offset in HALF_LINE_OFFSETS
+    ]
+
+
+def atomic_increment_cases() -> list[Case]:
+    """Return the shared atomic increment cases: the atomic patterns and histogram bins."""
+    patterns = _atomic_patterns() | {
+        "bins-8-words": (_lanes(lambda lane: 4 * (lane % 8)), ALL),
+        "bins-4-same-bank": (_lanes(lambda lane: 128 * (lane % 4)), ALL),
+        "bins-16-same-bank-pairs": (_lanes(lambda lane: 128 * (lane // 2)), ALL),
+    }
+    rng = random.Random("increment-bins")
+    for bins in (4, 16, 64, 256):
+        for index in range(2):
+            units = [rng.randrange(bins) for _ in range(WARP_SIZE)]
+            patterns[f"bins-{bins}-random-{index}"] = (tuple(4 * unit for unit in units), ALL)
+    return [
+        Case(
+            f"shared-atomic-increment-{name}",
+            Space.SHARED,
+            Kind.ATOMIC,
+            4,
+            offsets,
+            mask,
+            ATOMIC_INCREMENT_KERNEL,
+        )
+        for name, (offsets, mask) in patterns.items()
+    ]
+
+
+def spin_atomic_cases() -> list[Case]:
+    """Return the cases of atomicAdd on shared floats and doubles, on the atomic patterns."""
+    patterns = _atomic_patterns() | {
+        "bins-4-same-bank": (_lanes(lambda lane: 128 * (lane % 4)), ALL),
+    }
+    return [
+        Case(
+            f"{kernel.replace('_', '-')}-{name}",
+            Space.SHARED,
+            Kind.ATOMIC,
+            width,
+            tuple(offset * width // 4 for offset in offsets),
+            mask,
+            kernel,
+        )
+        for kernel, width in SPIN_ATOMIC_KERNELS.items()
         for name, (offsets, mask) in patterns.items()
     ]
 
@@ -291,6 +373,9 @@ def launch_groups(random_count: int = 0, seed: int = 0) -> list[tuple[str, list[
         ("calibration launches", fixed_calibration_cases()),
         ("ldmatrix and cp.async launches", instruction_cases()),
         ("atomic launches", atomic_cases()),
+        ("cp.async launches that read half lines", half_line_copy_cases()),
+        ("atomic increment launches", atomic_increment_cases()),
+        ("float and double atomic launches", spin_atomic_cases()),
     ]
     if random_count:
         groups += [
@@ -406,7 +491,9 @@ def kernel_source() -> str:
     kernels = [_access_kernel(space, kind, width) for space, kind, width in shapes]
     kernels += [_ldmatrix_kernel(name) for name in LDMATRIX_KERNELS]
     kernels += [_cp_async_kernel(width) for width in CP_ASYNC_WIDTHS]
-    return "\n".join([_PRELUDE, *kernels, _ZERO_COPY, _ATOMICS, _TRANSPOSES, _MATMULS])
+    return "\n".join(
+        [_PRELUDE, *kernels, _ZERO_COPY, _HALF_LINE_COPY, _ATOMICS, _TRANSPOSES, _MATMULS]
+    )
 
 
 def compile_kernels(
@@ -570,8 +657,11 @@ def run_calibration(cubin_path: pathlib.Path, random_count: int = 0, seed: int =
     for case in launch_order_cases(random_count, seed):
         # The offsets travel by value in the parameter space, which keeps the kernel free of
         # memory instructions other than the one of the case.
-        # The kernel of copies that fill zeros takes its zero lanes where others take the sink.
-        third = case.zeros if case.kernel == ZERO_COPY_KERNEL else SINK
+        # The kernel of copies that fill zeros takes its zero lanes where others take the sink,
+        # and the kernel of half-line copies its offset in the line.
+        third = {ZERO_COPY_KERNEL: case.zeros, HALF_LINE_COPY_KERNEL: case.line_offset}.get(
+            case.kernel, SINK
+        )
         arguments = [
             (ctypes.c_int32 * WARP_SIZE)(*case.offsets),
             ctypes.c_uint32(case.mask),
@@ -713,6 +803,21 @@ extern "C" __global__ void {ZERO_COPY_KERNEL}(
 }}
 """
 
+_HALF_LINE_COPY = f"""
+extern "C" __global__ void {HALF_LINE_COPY_KERNEL}(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned line_offset,
+    unsigned char* buffer) {{
+    __shared__ __align__(128) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    const unsigned address =
+        static_cast<unsigned>(__cvta_generic_to_shared(smem + offsets.value[lane]));
+    const unsigned char* source = buffer + 512 * (lane / 4) + line_offset + 16 * (lane % 4);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(address), "l"(source) : "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
+}}
+"""
+
 _ATOMICS = """
 extern "C" __global__ void shared_atomic_add(
     const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
@@ -732,6 +837,36 @@ extern "C" __global__ void shared_atomic_cas(
     if ((mask >> lane) & 1u) {
         unsigned* word = reinterpret_cast<unsigned*>(smem + offsets.value[lane]);
         if (atomicCAS(word, lane, lane + 1) == sink) asm volatile("trap;");
+    }
+}
+
+extern "C" __global__ void shared_atomic_increment(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<unsigned*>(smem + offsets.value[lane]), 1u);
+    }
+}
+
+extern "C" __global__ void shared_atomic_add_float(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<float*>(smem + offsets.value[lane]), 1.0f);
+    }
+}
+
+extern "C" __global__ void shared_atomic_add_double(
+    const __grid_constant__ LaneOffsets offsets, unsigned mask, unsigned sink,
+    unsigned char* buffer) {
+    __shared__ __align__(16) unsigned char smem[SHARED_BYTES];
+    const unsigned lane = threadIdx.x;
+    if ((mask >> lane) & 1u) {
+        atomicAdd(reinterpret_cast<double*>(smem + offsets.value[lane]), 1.0);
     }
 }
 

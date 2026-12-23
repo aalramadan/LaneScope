@@ -65,8 +65,8 @@ def test_compare_prints_the_passes_and_the_times_of_each_kernel_before_and_after
     assert out[:4] == [
         f"before: {before}, kernel times of 3 rounds",
         f"after: {after}, kernel times of 3 rounds",
-        "Shared memory: 6,894 passes before and 622 after. Bank conflicts add 5,934 before and "
-        "174 after.",
+        "Shared memory: 6,885 passes before and 613 after. Bank conflicts add 5,925 before and "
+        "165 after.",
         "Kernel time: 2.17 ms before and 915 us after, a speedup of 2.37x.",
     ]
     counts = out[out.index("Extra passes by kernel") + 1 :]
@@ -74,7 +74,7 @@ def test_compare_prints_the_passes_and_the_times_of_each_kernel_before_and_after
         "launches passes before passes after extra before extra after kernel".split()
     )
     assert counts[1].split() == ["1", "4,224", "256", "3,968", "0", "transpose"]
-    assert counts[3].split() == ["3/2", "6,894", "622", "5,934", "174", "all", "kernels"]
+    assert counts[3].split() == ["3/2", "6,885", "613", "5,925", "165", "all", "kernels"]
     times = out[out.index("Kernel time by kernel") + 1 :]
     assert times[1].split() == [
         "1.65", "ms", "1.60-1.70", "ms", "410", "us", "400-420", "us", "4.02x", "transpose"
@@ -169,7 +169,7 @@ def test_compare_keeps_the_counts_of_a_side_whose_file_of_kernel_times_is_broken
     (after / "kernel-times.json").write_text('{"format": 1, "rounds": 2, "kern')
     assert main(["compare", str(before), str(after)]) == 0
     captured = capsys.readouterr()
-    assert "Shared memory: 6,894 passes before and 622 after." in captured.out
+    assert "Shared memory: 6,885 passes before and 613 after." in captured.out
     assert (
         f"lanescope: after: {after / 'kernel-times.json'} holds no kernel times (" in captured.err
     )

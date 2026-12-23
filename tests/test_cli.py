@@ -773,6 +773,32 @@ def test_validate_passes_the_record_options_of_a_program(tmp_path, monkeypatch, 
     assert given == {"capacity": 4096, "ctas": (0, 8), "launches": 1}
 
 
+def test_validate_checks_the_examples_of_the_folder_given(tmp_path, monkeypatch, capsys):
+    given = []
+
+    def check(folder, out, arch, progress):
+        given.append(folder)
+        summary = out / "examples.md"
+        summary.write_text("- conflict_kinds: 2 of 2 counts match")
+        return summary
+
+    monkeypatch.setattr(nsight_check, "validate_examples", check)
+    assert main(["validate", "--out", str(tmp_path), "--examples", "examples"]) == 0
+    assert given == [pathlib.Path("examples")]
+    assert capsys.readouterr().out.splitlines() == [
+        "- conflict_kinds: 2 of 2 counts match",
+        f"wrote {tmp_path / 'examples.md'}",
+    ]
+
+
+def test_validate_takes_the_examples_without_a_program(tmp_path, capsys):
+    command = ["validate", "--out", str(tmp_path), "--examples", "examples", "--", "./app"]
+    assert main(command) == 2
+    assert "--examples runs the example programs, without a program after --" in (
+        capsys.readouterr().err
+    )
+
+
 def test_bench_time_rejects_a_matmul_size_that_is_not_a_multiple_of_64(tmp_path, capsys):
     command = ["bench", "time", "--cubin", str(tmp_path / "bench.cubin"), "--matmul-size", "96"]
     with pytest.raises(SystemExit) as stop:

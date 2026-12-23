@@ -47,6 +47,12 @@ _ASYNC_COPY_OPCODE = "LDGSTS"
 # A shared atomic writes each lane on its own, and a compare-and-swap moves two words.
 _ATOMIC_OPCODE = "ATOMS"
 _SWAP_SUFFIX = ".CAS"
+# An increment by the count of the lanes on each word, as atomicAdd(&word, 1) compiles, serves
+# the lanes of one word together, as measured on an RTX 5070.
+_INCREMENT_SUFFIX = ".POPC.INC"
+# The compare-and-swap of the loop of an atomic that the GPU lacks, such as atomicAdd on floats,
+# serves one 128-byte line of its words per wavefront, as measured on an RTX 5070.
+_SPIN_SUFFIX = ".CAST.SPIN"
 # A 64-bit shared atomic serves each half-warp in passes of its own, as measured on an
 # RTX 5070. A 32-bit one serves the whole warp together.
 _HALF_WARPS = (tuple(range(16)), tuple(range(16, 32)))
@@ -121,8 +127,10 @@ def analyze(
     if base in _MATRIX_OPCODES:
         matrices = 4 if opcode.endswith(".4") else 2 if opcode.endswith(".2") else 1
         return _matrix(tuple(addresses), width, matrices)
+    if _SPIN_SUFFIX in opcode:
+        return _spin_swap(tuple(addresses), width)
     if atomic or base == _ATOMIC_OPCODE:
-        return _atomic(tuple(addresses), width, _SWAP_SUFFIX in opcode)
+        return _atomic(tuple(addresses), width, _SWAP_SUFFIX in opcode, _INCREMENT_SUFFIX in opcode)
     if base == _ASYNC_COPY_OPCODE and store:
         lanes = sources if sources is not None else [width * lane for lane in range(len(addresses))]
         return _async_copy(
@@ -343,14 +351,41 @@ def _rows(addresses: tuple[int | None, ...]) -> int:
 
 
 @functools.lru_cache(maxsize=1 << 16)
-def _atomic(addresses: tuple[int | None, ...], width: int, swap: bool) -> SharedAccess:
-    # Lanes that hit one word still take a turn each. A compare-and-swap takes two passes.
+def _atomic(
+    addresses: tuple[int | None, ...], width: int, swap: bool, increment: bool
+) -> SharedAccess:
+    # Lanes that hit one word still take a turn each, except in an increment.
+    # A compare-and-swap takes two passes.
     lanes = _active(addresses, _ALL_LANES)
     groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
-    phases = tuple(_lane_phase(addresses, group, width) for group in groups if group)
+    phase = _phase if increment else _lane_phase
+    phases = tuple(phase(addresses, group, width) for group in groups if group)
     passes = 2 if swap else 1
     ideal = passes * math.ceil(len(lanes) * width / WAVEFRONT_BYTES)
     return SharedAccess(width, len(lanes), False, ideal, phases * passes)
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _spin_swap(addresses: tuple[int | None, ...], width: int) -> SharedAccess:
+    # Each line of the words of a group of lanes takes a wavefront in each of two passes.
+    lanes = _active(addresses, _ALL_LANES)
+    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
+    phases = tuple(
+        _phase(addresses, line, width) for group in groups for line in _line_lanes(addresses, group)
+    )
+    ideal = 2 * math.ceil(len(lanes) * width / WAVEFRONT_BYTES)
+    return SharedAccess(width, len(lanes), False, ideal, phases * 2)
+
+
+def _line_lanes(
+    addresses: tuple[int | None, ...], lanes: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...]:
+    lines: dict[int, list[int]] = {}
+    for lane in lanes:
+        address = addresses[lane]
+        assert address is not None
+        lines.setdefault(address // WAVEFRONT_BYTES, []).append(lane)
+    return tuple(tuple(found) for _, found in sorted(lines.items()))
 
 
 def _with_ideal(

@@ -8,6 +8,7 @@ from lanescope.cuda import nvrtc
 from lanescope.cuda.driver import Driver, version_text
 from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.nsight import installer
+from lanescope.nsight.example_checks import validate_examples
 from lanescope.nsight.validate import (
     DEFAULT_CAPACITY,
     EVERY_CTA,
@@ -46,13 +47,20 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--ctas",
         type=argument_types.ctas,
         help="with a program, FIRST:COUNT of the CTAs to record, every CTA by default, as "
-        "Nsight Compute counts them",
+        "Nsight Compute counts them. Only the launches whose CTAs it keeps whole are compared",
     )
     check.add_argument(
         "--launches",
         type=argument_types.positive_count,
         metavar="N",
         help="with a program, record and profile only the first N launches of each kernel",
+    )
+    check.add_argument(
+        "--examples",
+        type=pathlib.Path,
+        metavar="FOLDER",
+        help="check the example programs of a LaneScope checkout in FOLDER, such as examples, "
+        "each in a folder of its own",
     )
     check.add_argument(
         "command",
@@ -87,11 +95,18 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
 def _validate(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.examples and (command or args.random):
+        raise ValueError("--examples runs the example programs, without a program after --")
     if command and args.random:
         raise ValueError("random lane patterns apply only to the bench, not to a program")
     given = [name for name in ("capacity", "ctas", "launches") if getattr(args, name) is not None]
     if given and not command:
         raise ValueError(f"--{given[0]} applies only to a program, given after --")
+    if args.examples:
+        summary = validate_examples(args.examples, args.out, args.arch, progress=_say_stage)
+        print(summary.read_text().rstrip())
+        print(f"wrote {summary}")
+        return 0
     if command:
         summary = validate_program(
             args.out,

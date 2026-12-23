@@ -187,11 +187,15 @@ def test_summary_gives_the_matched_counts_of_each_group_of_launches():
     starts = [sum(len(cases) for _, cases in groups[:index]) for index in range(len(groups) + 1)]
     rows = [summary_row(start, 1.0) for start in starts] + [summary_row(starts[1], 2.0)]
     lines = validate._summary_lines(rows, groups)
-    assert lines[0] == "LaneScope matches Nsight Compute in 7 of 8 instruction counts."
-    assert lines[1:7] == [
+    assert lines[0] == (
+        f"LaneScope matches Nsight Compute in {len(groups) + 1} of {len(groups) + 2} "
+        "instruction counts."
+    )
+    assert lines[1 : len(groups) + 1] == [
         f"The {len(groups[0][1])} calibration launches give 1 of 1.",
         f"The {len(groups[1][1])} ldmatrix and cp.async launches give 1 of 2.",
         f"The {len(groups[2][1])} atomic launches give 1 of 1.",
+        *(f"The {len(cases)} {name} give 1 of 1." for name, cases in groups[3:-3]),
         "The 2 random lane patterns of seed 3 give 1 of 1.",
         "The 2 random ldmatrix and cp.async patterns of seed 3 give 1 of 1.",
         "The 2 random atomic patterns of seed 3 give 1 of 1.",
@@ -468,22 +472,53 @@ def test_validating_a_program_whose_record_buffer_filled_up_stops_with_the_capac
     assert profiled == []
 
 
-def test_validating_a_program_on_part_of_its_ctas_says_that_the_counts_fall_short(
+def test_validating_a_program_on_part_of_the_ctas_of_every_launch_stops_before_the_profile(
     tmp_path, offline_check, monkeypatch
 ):
     counters = counter_comparison.KernelCounters(kernel="k", metrics={}, sass={})
-    program_check(monkeypatch, tmp_path, [counters])
+    profiled = program_check(monkeypatch, tmp_path, [counters])
     trace = Trace.load(tmp_path / "trace-0.npz")
     trace.metadata["grid"] = [16, 1, 1]
     trace.save(tmp_path / "trace-0.npz")
     tools = dataclasses.replace(find_toolchain(), ncu=pathlib.Path("ncu"))
-    text = validate.validate_program(
-        tmp_path / "check", ["./app"], tools=tools, ctas=(0, 8)
-    ).read_text()
+    with pytest.raises(validate.ValidationError) as stop:
+        validate.validate_program(tmp_path / "check", ["./app"], tools=tools, ctas=(0, 8))
+    assert str(stop.value) == (
+        "--ctas 0:8 kept only part of the CTAs of every launch, while Nsight Compute counts "
+        "every CTA, therefore no count would compare like with like. Run lanescope validate "
+        "without --ctas, or with --ctas 0:16 to keep the 16 CTAs of the largest launch."
+    )
+    assert profiled == []
+
+
+def test_validating_a_program_on_part_of_its_ctas_compares_only_the_launches_kept_whole(
+    tmp_path, offline_check, monkeypatch
+):
+    counters = counter_comparison.KernelCounters(
+        kernel="k(float *)",
+        metrics={
+            "memory_l1_wavefronts_shared": {0x80: 32.0},
+            "memory_l1_wavefronts_shared_ideal": {0x80: 1.0},
+        },
+        sass={0x80: "LDS R0, [R1]"},
+    )
+    program_check(monkeypatch, tmp_path, [counters, counters])
+    trace = Trace.load(tmp_path / "trace-0.npz")
+    for index, grid in enumerate(([8, 1, 1], [4, 4, 1])):
+        trace.metadata["grid"] = grid
+        trace.save(tmp_path / f"trace-{index}.npz")
+    paths = [tmp_path / "trace-0.npz", tmp_path / "trace-1.npz"]
+    monkeypatch.setattr(validate.capture, "import_recording", lambda out, tools: paths)
+    tools = dataclasses.replace(find_toolchain(), ncu=pathlib.Path("ncu"))
+    summary = validate.validate_program(tmp_path / "check", ["./app"], tools=tools, ctas=(0, 8))
+    text = summary.read_text()
     assert (
         "The recorder kept CTAs 0 to 7 of each launch, while Nsight Compute counts every CTA, "
-        "therefore the counts of 1 launch with more CTAs fall short."
+        "therefore the comparison leaves out 1 launch with more CTAs."
     ) in text
+    assert "LaneScope matches Nsight Compute in 2 of 2 instruction counts." in text
+    rows = json.loads((summary.parent / "validation.json").read_text())["rows"]
+    assert {row["launch"] for row in rows} == {0}
 
 
 NCU_RUNS = """#!/bin/sh

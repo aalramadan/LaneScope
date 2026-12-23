@@ -191,6 +191,9 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         calibration.fixed_calibration_cases()
         + calibration.instruction_cases()
         + calibration.atomic_cases()
+        + calibration.half_line_copy_cases()
+        + calibration.atomic_increment_cases()
+        + calibration.spin_atomic_cases()
     )
     random = (
         calibration.random_cases(3, 4)
@@ -204,6 +207,9 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         len(calibration.fixed_calibration_cases()),
         len(calibration.instruction_cases()),
         len(calibration.atomic_cases()),
+        len(calibration.half_line_copy_cases()),
+        len(calibration.atomic_increment_cases()),
+        len(calibration.spin_atomic_cases()),
         3,
         3,
         3,
@@ -321,3 +327,76 @@ def test_random_atomic_cases_repeat_for_one_seed_and_change_with_another():
 def test_zero_lanes_reach_only_the_kernel_of_copies_that_fill_zeros():
     zeros = [case for case in calibration.instruction_cases() if case.zeros]
     assert zeros and {case.kernel for case in zeros} == {"cp_async_16_zeros"}
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_half_line_copy_kernel_keeps_one_copy_past_l1_without_a_predicate(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_89", TOOLS))
+    functions = _sass_opcodes(cubin)
+    kernel = calibration.HALF_LINE_COPY_KERNEL
+    memory = [op for op in functions[kernel] if op.split(".")[0] in MEMORY_OPCODES]
+    assert memory == ["LDGSTS.E.BYPASS.128"]
+
+
+def test_half_line_copies_cover_each_offset_with_every_lane_on_distinct_rows():
+    cases = calibration.half_line_copy_cases()
+    assert {case.kernel for case in cases} == {calibration.HALF_LINE_COPY_KERNEL}
+    assert sorted({case.line_offset for case in cases}) == list(calibration.HALF_LINE_OFFSETS)
+    for case in cases:
+        assert case.mask == calibration.ALL and not case.zeros, case.name
+        assert sorted(case.offsets) == [16 * row for row in range(32)], case.name
+
+
+def test_only_half_line_copies_take_a_line_offset():
+    others = [case for case in calibration.launch_order_cases(300, 5) if case.line_offset]
+    assert {case.kernel for case in others} == {calibration.HALF_LINE_COPY_KERNEL}
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_atomic_increment_kernel_keeps_one_shared_increment(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_89", TOOLS))
+    functions = _sass_opcodes(cubin)
+    kernel = calibration.ATOMIC_INCREMENT_KERNEL
+    memory = [op for op in functions[kernel] if op.split(".")[0] in MEMORY_OPCODES]
+    assert memory == ["ATOMS.POPC.INC.32"]
+
+
+def test_atomic_increment_cases_spread_aligned_words_over_bins():
+    cases = calibration.atomic_increment_cases()
+    assert {case.kernel for case in cases} == {calibration.ATOMIC_INCREMENT_KERNEL}
+    for case in cases:
+        assert case.space == Space.SHARED and case.kind == Kind.ATOMIC and case.width == 4
+        assert all(o % 4 == 0 and o + 4 <= calibration.SHARED_BYTES for o in case.offsets)
+    shared_words = [len(set(case.offsets)) for case in cases if case.mask == calibration.ALL]
+    assert min(shared_words) == 1 and max(shared_words) > 16
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_spin_atomic_kernels_keep_one_load_and_its_compare_and_swap(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_120", TOOLS))
+    functions = _sass_opcodes(cubin)
+    for kernel, width in calibration.SPIN_ATOMIC_KERNELS.items():
+        memory = [op for op in functions[kernel] if op.split(".")[0] in MEMORY_OPCODES]
+        suffix = ".64" if width == 8 else ""
+        assert memory == [f"LDS{suffix}", f"ATOMS.CAST.SPIN{suffix}"], kernel
+
+
+def test_spin_atomic_cases_use_words_of_their_width_inside_shared_memory():
+    cases = calibration.spin_atomic_cases()
+    assert {(case.kernel, case.width) for case in cases} == set(
+        calibration.SPIN_ATOMIC_KERNELS.items()
+    )
+    for case in cases:
+        assert case.space == Space.SHARED and case.kind == Kind.ATOMIC, case.name
+        assert all(
+            o % case.width == 0 and o + case.width <= calibration.SHARED_BYTES for o in case.offsets
+        ), case.name

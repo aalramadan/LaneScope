@@ -240,9 +240,10 @@ def validate_program(
     Both tools see each launch of the kernels whose names hold `kernel`, up to the first
     `launches` of each kernel when it is above zero. The recorder keeps `capacity` records
     of the CTAs `ctas` of each launch, every CTA by default, as Nsight Compute counts
-    them. A recording whose record buffer filled up stops the check before the profile.
-    Returns the path of the summary. `progress` hears the name of each stage as it starts,
-    as for the bench.
+    them, and only the launches whose CTAs it kept whole take part in the comparison. A
+    recording whose record buffer filled up, or that kept no launch whole, stops the check
+    before the profile. Returns the path of the summary. `progress` hears the name of each
+    stage as it starts, as for the bench.
     """
     progress = progress or _quiet
     tools = tools or find_toolchain()
@@ -278,6 +279,15 @@ def validate_program(
         )
     traces = [Trace.load(path) for path in paths]
     _stop_on_dropped_records(traces)
+    whole = [not _cut(trace, ctas) for trace in traces]
+    if not any(whole):
+        largest = max(math.prod(trace.metadata.get("grid") or [0]) for trace in traces)
+        raise ValidationError(
+            f"--ctas {ctas[0]}:{ctas[1]} kept only part of the CTAs of every launch, while "
+            "Nsight Compute counts every CTA, therefore no count would compare like with like. "
+            f"Run lanescope validate without --ctas, or with --ctas 0:{largest} to keep the "
+            f"{largest} CTAs of the largest launch."
+        )
     names = [str(trace.metadata.get("kernel", "")) for trace in traces]
     report = out_dir / "ncu" / "program.ncu-rep"
     progress("nsight")
@@ -296,7 +306,7 @@ def validate_program(
     rows = [
         row
         for launch in paired
-        if launch.trace is not None and launch.counters is not None
+        if launch.trace is not None and launch.counters is not None and whole[launch.index]
         for row in counter_comparison.compare_launch_counters(
             launch.index, launch.trace, launch.counters
         )
@@ -347,17 +357,20 @@ def _stop_on_dropped_records(traces: list[Trace]) -> None:
 def _cta_lines(traces: list[Trace], ctas: tuple[int, int]) -> list[str]:
     """Return the line on the launches whose CTAs a --ctas range left out, if any."""
     first, count = ctas
-    cut = sum(
-        first > 0 or first + count < math.prod(trace.metadata.get("grid") or [0])
-        for trace in traces
-    )
+    cut = sum(_cut(trace, ctas) for trace in traces)
     if not cut:
         return []
     return [
         f"The recorder kept CTAs {first} to {first + count - 1} of each launch, while Nsight "
-        f"Compute counts every CTA, therefore the counts of {_launches(cut)} with more CTAs "
-        "fall short."
+        f"Compute counts every CTA, therefore the comparison leaves out {_launches(cut)} with "
+        "more CTAs."
     ]
+
+
+def _cut(trace: Trace, ctas: tuple[int, int]) -> bool:
+    """Return whether a --ctas range left out CTAs of the launch of a trace."""
+    first, count = ctas
+    return first > 0 or first + count < math.prod(trace.metadata.get("grid") or [0])
 
 
 def _launches(count: int) -> str:

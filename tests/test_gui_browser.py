@@ -57,7 +57,7 @@ def test_the_card_explains_the_conflict_and_its_fix_in_plain_words(page):
     expect(card.locator(".diagnosis-title")).to_have_text("Bank conflicts")
     expect(card.locator(".diagnosis-badge")).to_have_text("32× the passes it needs")
     expect(card).to_contain_text("up to 32 threads hit different words in the same bank")
-    expect(card).to_contain_text("This line causes all the extra passes of the kernel.")
+    expect(card).to_contain_text("This instruction causes all the extra passes of the kernel.")
     fix = card.locator(".fix-line")
     expect(fix).to_contain_text("This removes all 3,968 extra passes on this buffer.")
 

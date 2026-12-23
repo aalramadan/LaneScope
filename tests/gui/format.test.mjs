@@ -68,10 +68,19 @@ test("a bank conflict names its threads, its cost, and its part of the kernel", 
   assert.match(verdict.cause, /up to 32 threads hit different words in the same bank/);
   assert.equal(
     verdict.cost,
-    "Over the whole run, this load takes 4,096 passes where 128 would do. This line causes all the extra passes of the kernel. " +
+    "Over the whole run, this load takes 4,096 passes where 128 would do. This instruction causes all the extra passes of the kernel. " +
       "Removing them would cut the shared-memory passes of the kernel by 96.9%.",
   );
   assert.equal(verdict.advice, "");
+});
+
+test("the share of the extra passes belongs to the instruction, not to its whole line", () => {
+  // One of four instructions of a line, each with 96 of the 736 extra passes of the kernel.
+  const record = { ...SHARED_LOAD, line: 147, achieved: 192, ideal: 96, excessive: 96 };
+  const totals = { wavefronts: { achieved: 2592, excessive: 736 }, sectors: { achieved: 0, excessive: 0 } };
+  const verdict = format.diagnosis(record, sharedAccess([2], 2, 1), totals);
+  assert.match(verdict.cost, /This instruction causes 13% of the extra passes of the kernel\./);
+  assert.doesNotMatch(verdict.cost, /This line/);
 });
 
 test("conflicts that follow the input values name their cause and the spread of their warps", () => {

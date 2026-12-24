@@ -397,10 +397,17 @@ def _overflow_advice(facts: list[capture.TraceFacts], capacity: int, ctas: tuple
         return f"Record again with --capacity {needed}" + (
             f", or with {ctas_advice}." if ctas_advice else "."
         )
+    # The CTAs that are left may still need more records than the last recording kept.
+    scaled = math.ceil(needed * fewer / count)
+    with_capacity = f"--capacity {scaled} and " if capacity and scaled > capacity else ""
     return (
         f"The largest launch needs --capacity {needed}, more than the {largest} that fit in "
         "half the memory of this machine. Record again with "
-        + (f"{ctas_advice}, or with --kernel." if ctas_advice else "--kernel or a smaller input.")
+        + (
+            f"{with_capacity}{ctas_advice}, or with --kernel."
+            if ctas_advice
+            else "--kernel or a smaller input."
+        )
     )
 
 

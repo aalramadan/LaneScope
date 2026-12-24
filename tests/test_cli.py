@@ -1128,7 +1128,11 @@ def test_record_beyond_the_largest_capacity_names_the_need_and_fewer_ctas_than_r
     assert run_record(tmp_path, "--capacity", "16384", "--ctas", "0:2") == 0
     err = capsys.readouterr().err
     assert "The largest launch needs --capacity 50531648" in err
-    assert "Record again with fewer CTAs, such as --ctas 0:1, or with --kernel." in err
+    # The one CTA needs half of the records of the two, far more than the capacity of this run.
+    assert (
+        "Record again with --capacity 25265824 and fewer CTAs, such as --ctas 0:1, or with "
+        "--kernel." in err
+    )
     assert "--capacity 29406851" not in err and "0:8" not in err
 
 

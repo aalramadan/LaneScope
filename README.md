@@ -80,7 +80,7 @@ pip install ".[tpu]"         # the TPU mode, with JAX and the TPU compiler
 ```
 
 > [!TIP]
-> The analysis and the GUI run without a GPU. Only recording and timing need an NVIDIA GPU and `g++`. The `gpu` extra brings the CUDA tools that the two use, with no CUDA Toolkit to install. The `gpu-cuda13` extra brings the tools of CUDA 13.2 for a driver of CUDA 13.2 or later. On a driver of CUDA 13.0 or 13.1, `lanescope doctor` prints the command that installs the matching tools.
+> The analysis and the GUI run without a GPU. Only recording and timing need an NVIDIA GPU and `g++`. The `gpu` extra brings the CUDA tools that the two use, with no CUDA Toolkit to install. The `gpu-cuda13` extra brings the tools of CUDA 13.2 for a driver of CUDA 13.2 or later. Some versions of PyTorch pin another version of these tools, such as PyTorch 2.14 with CUDA 13.0. An environment of its own, as `pipx` makes it, avoids the conflict. On a driver of CUDA 13.0 or 13.1, `lanescope doctor` prints the command that installs the matching tools.
 
 ### 🐳 Docker
 
@@ -136,7 +136,7 @@ pc       line  space  kind  width  requests  unit        achieved  ideal excessi
 
 ### 🛠️ Fix Them
 
-`lanescope suggest` ranks the layouts of each buffer by the conflicts each layout removes.
+`lanescope suggest` ranks the layouts of one buffer by the conflicts that each layout removes. Without `--pc`, it takes the buffer of the worst instruction.
 
 ```console
 $ lanescope suggest transpose.npz
@@ -174,7 +174,7 @@ Some layouts break the alignment of a wide access, such as a padding of one floa
    the change breaks the alignment of the wide accesses of pcs 0x1620, 0x1660, ..., and 0x29f0, which the compiler then issues as narrower ones, therefore its counts assume 4-byte accesses
 ```
 
-Each split adds instructions. Therefore, at equal counts, a layout that keeps every access aligned ranks first. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
+Each split adds instructions. Therefore, at equal counts, a layout that keeps every access aligned ranks first. The compiler can also split wide accesses that stay aligned, since the printed code of a swizzle or a column layout indexes single floats. In that case, `suggest` names the accesses and the `--element` size whose code keeps them whole. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
 
 A buffer with more than 32,768 distinct accesses, such as the bins of a histogram, would take minutes to count under each of a thousand layouts. Therefore, LaneScope estimates each layout on a sample of 8,192 accesses and counts up to 48 of the best estimates in full. The output names the sample. Every count that it lists is exact. On the histogram kernel of CatBoost, with one million distinct accesses, the search takes 27 seconds in place of eight minutes.
 
@@ -189,7 +189,7 @@ lanescope gui run1
 ```
 
 > [!TIP]
-> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. Kernels of one name in two modules count apart, such as the fused kernels that JAX compiles for each program. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
+> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. For this limit, kernels of one name in two modules are separate kernels, such as the fused kernels that JAX compiles for each program. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
 
 ### 📊 Rank Every Launch
 
@@ -366,7 +366,7 @@ Two projects merged a fix for conflicts that LaneScope found in their kernels.
 | `compare` | Compares the passes and the kernel times of two recordings |
 | `explain` | Lists the memory instructions of a trace, worst first |
 | `lanes` | Shows where each thread of a warp lands |
-| `suggest` | Ranks the paddings, swizzles, and column layouts of each buffer |
+| `suggest` | Ranks the paddings, swizzles, and column layouts of a buffer |
 | `whatif` | Counts one layout change of a buffer |
 | `report` | Writes an HTML report of a trace |
 | `validate` | Compares the counts with Nsight Compute |
@@ -402,7 +402,7 @@ On the RTX 4060, the swizzle that LaneScope ranks first makes its built-in trans
 - Linux or WSL2 with Python 3.11 or later
 - For recording and timing, `g++` and an NVIDIA GPU with a driver for CUDA 12.4 or later
 - Counts validated on an RTX 4060 and an RTX 5070 Laptop GPU. `lanescope validate` checks them on any other GPU.
-- For the TPU mode, the `tpu` extra. Only `lanescope tpu time` needs a TPU.
+- For the TPU mode, the `tpu` extra and Python 3.12 or later. Only `lanescope tpu time` needs a TPU.
 - The counts leave out distributed shared memory and the copies of the Tensor Memory Accelerator (TMA), which kernels on an H100 or a newer GPU can use. On such a GPU, `lanescope summary` names this gap.
 
 ## 🗂️ Code Layout

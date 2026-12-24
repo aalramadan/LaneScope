@@ -540,6 +540,23 @@ def test_with_lane_31_active_the_rtx_5070_merges_the_first_half_warp_only_under_
         assert shared_memory.analyze(addresses, 16, arch="sm_89").wavefronts == rtx_4060
 
 
+# Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070.
+@pytest.mark.parametrize(
+    ("active", "wavefronts"),
+    [
+        (range(0, WARP_SIZE, 3), 1),
+        ([lane for lane in range(WARP_SIZE) if lane % 4 in (1, 2)], 1),
+        ([lane for lane in range(WARP_SIZE) if lane % 3], 2),
+        ([lane for lane in range(WARP_SIZE) if lane % 4], 2),
+        ([lane for lane in range(WARP_SIZE) if lane != 13], 2),
+        (range(WARP_SIZE), 2),
+    ],
+)
+def test_a_16_byte_load_of_one_address_takes_a_wavefront_for_each_sixteen_lanes(active, wavefronts):
+    addresses = _rows_of(dict.fromkeys(active, 1))
+    assert shared_memory.analyze(addresses, 16, arch="sm_120").wavefronts == wavefronts
+
+
 @pytest.mark.parametrize(
     ("addresses", "opcode", "wavefronts", "ideal"),
     [

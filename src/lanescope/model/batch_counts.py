@@ -538,7 +538,8 @@ def _load_counts(
         conflicts = np.where(merged, 0, np.maximum(per_span - 1, 0).sum(axis=2)).sum(axis=1)
         if size == async_copy.ROW_BYTES and not full_warp:
             broadcast = _broadcast(lanes, on)
-            achieved = np.where(broadcast, 1, achieved)
+            turns = -(-on.sum(axis=1) // shared_memory._BROADCAST_LANES)
+            achieved = np.where(broadcast, turns, achieved)
             conflicts = np.where(broadcast, 0, conflicts)
         needed = -(-on.sum(axis=1) * size // WAVEFRONT_BYTES)
         found[0, at] = achieved
@@ -625,12 +626,9 @@ def _strict(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
 
 
 def _broadcast(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
-    # A 16-byte load whose active lanes read one address fits one wavefront for the whole
-    # warp up to a number of slots.
     lowest = np.where(active, addresses, _NO_WORD).min(axis=1)
     highest = np.where(active, addresses, np.uint64(0)).max(axis=1)
-    slots = _block_slots(addresses, active).sum(axis=1)
-    return (lowest == highest) & (slots <= shared_memory._BROADCAST_SLOTS)
+    return lowest == highest
 
 
 def _sector_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray) -> np.ndarray:

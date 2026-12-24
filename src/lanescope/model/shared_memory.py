@@ -25,9 +25,9 @@ _SLOT_LIMIT = 2
 # On the RTX 4060, an active lane 31 makes the first half-warp of a 16-byte load merge
 # only under strict pairing.
 _LAST_LANE = WARP_SIZE - 1
-# A 16-byte load whose active lanes read one address fits one wavefront for the
-# whole warp up to this many slots.
-_BROADCAST_SLOTS = 8
+# A 16-byte load whose active lanes read one address takes a wavefront for each this many
+# lanes, wherever they lie in the warp.
+_BROADCAST_LANES = 16
 
 # Lane i pairs with lane i XOR 1 in the pattern a,a,b,b and with lane i XOR 2 in
 # the pattern a,b,a,b. Two paired lanes take one slot of a merged wavefront.
@@ -441,8 +441,9 @@ def _merge(
     if full_warp:
         return _merge_full_warp(addresses, width)
     active = {address for address in addresses if address is not None}
-    if width == 16 and len(active) == 1 and _slots(addresses, _ALL_LANES) <= _BROADCAST_SLOTS:
-        return (_ALL_LANES,), True
+    if width == 16 and len(active) == 1:
+        few = len(_active(addresses, _ALL_LANES)) <= _BROADCAST_LANES
+        return (_ALL_LANES,) if few else _HALVES, True
     groups: list[tuple[int, ...]] = []
     paired = False
     for span in _MERGE_SPANS[width]:

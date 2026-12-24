@@ -503,7 +503,7 @@ def test_a_copy_through_l1_on_the_rtx_5070_writes_a_zero_lane_with_its_nearest_d
 
 
 def test_only_the_rtx_5070_joins_the_zero_lanes_of_a_copy_through_l1_to_its_data_lanes():
-    sources = [None if lane == 0 else (1 << 40) + 16 * lane for lane in range(WARP_SIZE)]
+    sources = [None if lane == 0 else (1 << 40) + 16 * (lane ^ 1) for lane in range(WARP_SIZE)]
     copy = {"store": True, "opcode": "LDGSTS.E.LTC128B.128", "sources": sources}
     rows = [16 * lane for lane in range(WARP_SIZE)]
     assert shared_memory.analyze(rows, 16, arch="sm_89", **copy).wavefronts == 5
@@ -664,6 +664,35 @@ def test_a_16_byte_copy_through_l1_takes_a_turn_per_lane_on_a_bank_or_a_source(
     reads = sources + [None] * (WARP_SIZE - len(sources))
     result = shared_memory.analyze(
         destinations, 16, store=True, opcode="LDGSTS.E.128", sources=reads
+    )
+    assert result.wavefronts == wavefronts
+
+
+# Counts that Nsight Compute 2026.4.1.3 gives on an RTX 5070 for copies of one warp. Each lane
+# copies from the first unit of its width to the second.
+@pytest.mark.parametrize(
+    ("width", "copies", "wavefronts"),
+    [
+        # A copy may take words of several global lines in one wavefront.
+        (16, {0: (1, 0), 4: (9, 4), 5: (13, 5), 7: (21, 7)}, 2),
+        (8, {0: (23, 4), 5: (11, 28), 6: (13, 36), 7: (15, 44)}, 2),
+        (16, {7: (5, 7), 13: (13, 15), 15: (21, 23), 21: (29, 31), 25: (37, 39), 30: (41, 43)}, 5),
+        # A lane that waits for its source holds back a later lane that writes to its bank.
+        (4, {0: (22, 17), 1: (22, 19), 5: (24, 19)}, 3),
+        (8, {1: (8, 13), 2: (8, 12), 6: (10, 12)}, 3),
+        (4, {0: (19, 5), 4: (19, 5), 5: (18, 5), 8: (18, 6), 10: (18, 6), 14: (18, 6)}, 6),
+    ],
+)
+def test_a_copy_through_l1_takes_each_lane_after_the_earlier_lanes_of_its_places(
+    width, copies, wavefronts
+):
+    sources, rows = (
+        [width * copies[lane][side] if lane in copies else None for lane in range(WARP_SIZE)]
+        for side in (0, 1)
+    )
+    opcode = {4: "LDGSTS.E", 8: "LDGSTS.E.64", 16: "LDGSTS.E.128"}[width]
+    result = shared_memory.analyze(
+        rows, width, store=True, arch="sm_120", opcode=opcode, sources=sources
     )
     assert result.wavefronts == wavefronts
 

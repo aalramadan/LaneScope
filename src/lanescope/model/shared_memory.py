@@ -61,11 +61,13 @@ class Phase:
 
     lanes: tuple[int, ...]
     bank_words: tuple[tuple[int, ...], ...]
+    # The turns of the lanes of a cp.async through L1, which its global side may add to.
+    turns: int = 1
 
     @functools.cached_property
     def wavefronts(self) -> int:
-        """Return the most words that one bank serves in this phase."""
-        return max(len(words) for words in self.bank_words)
+        """Return the most words that one bank serves in this phase, or its turns if more."""
+        return max(self.turns, *map(len, self.bank_words))
 
     @property
     def worst_bank(self) -> int:
@@ -162,7 +164,7 @@ def assumes_sources(
 
     A lane that fills zeros has no recorded address. Without a zero pass, a 16-byte copy
     that bypasses L1 gives it the address that the layout of the data lanes suggests.
-    Through L1, it reads width * lane unless it joins the line of a data lane among its eight.
+    Through L1, it reads width * lane unless it writes with the lanes that read.
     """
     if opcode.split(".")[0] != _ASYNC_COPY_OPCODE:
         return False
@@ -224,42 +226,36 @@ def _async_copy(
 ) -> SharedAccess:
     if width == 16 and bypass:
         return _async_copy_rows(addresses, sources, zero_pass)
-    # Through L1, a copy writes the lanes that read one global line together, each lane on
-    # its own. A bank serves one lane per wavefront, also when lanes share an address, and
-    # lanes that read the same bytes take turns.
+    # Through L1, each lane goes one wavefront after the last earlier lane of its group that
+    # reads the same place of a global line or writes the same place of a shared line.
     active = _active(addresses, _ALL_LANES)
     zeros = _joining_zeros(active, width, sources, zero_pass)
-    reads = {
-        lane: width * lane if (source := sources[lane]) is None else source
-        for lane in active
-        if lane not in zeros
-    }
-    lines: dict[tuple[str, int], list[list[int]]] = {}
-    for lane in active:
-        if lane in zeros:
-            # A lane that fills zeros reads no bytes and joins the first turn of its line.
-            lines.setdefault(_line_of(lane, active, zeros, sources), [[]])[0].append(lane)
+    unit = max(width, WORD_BYTES)
+    phases = []
+    for group in _GROUPS[width]:
+        if not (lanes := _active(addresses, group)):
             continue
-        address = reads[lane]
-        turns = lines.setdefault(("line", address // WAVEFRONT_BYTES), [])
-        free = next((turn for turn in turns if address not in map(reads.get, turn)), None)
-        if free is None:
-            free = []
-            turns.append(free)
-        free.append(lane)
-    phases = [
-        _lane_phase(addresses, tuple(sorted(turn)), width)
-        for turns in lines.values()
-        for turn in turns
-    ]
+        turns: dict[tuple[str, int], int] = {}
+        for lane in lanes:
+            address, source = addresses[lane], sources[lane]
+            assert address is not None
+            places = [("to", address % WAVEFRONT_BYTES // unit)]
+            # A lane that fills zeros reads no bytes.
+            if lane not in zeros:
+                read = width * lane if source is None else source
+                places.append(("from", read % WAVEFRONT_BYTES // unit))
+            turn = 1 + max(turns.get(place, 0) for place in places)
+            turns.update(dict.fromkeys(places, turn))
+        phase = _lane_phase(addresses, lanes, width)
+        phases.append(dataclasses.replace(phase, turns=max(turns.values())))
     return _with_ideal(addresses, width, tuple(phases))
 
 
 def _joining_zeros(
     active: tuple[int, ...], width: int, sources: tuple[int | None, ...], zero_pass: bool
 ) -> set[int]:
-    # Without a zero pass, a 16-byte lane that fills zeros through L1 writes with the lanes of
-    # the nearest data lane among its eight, or with its eight when none of them reads.
+    # Without a zero pass, a 16-byte lane that fills zeros through L1 writes with the lanes
+    # that read.
     zeros = {lane for lane in active if sources[lane] is None}
     if zero_pass or width != async_copy.ROW_BYTES or len(zeros) == len(active):
         return set()

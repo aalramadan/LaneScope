@@ -192,11 +192,6 @@ RTX_5070 = json.loads(
     (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
 )
 
-# Copies through L1 whose groups of eight lanes read parts of separate global lines.
-RTX_5070_PARTIAL_LINE_MISSES = {
-    "probe-5/copyl1l2-d-contig-rows-alternate-halves",
-    "probe-5/copyl1l2-d-contig-rows-three-quarters",
-}
 # Copies that bypass L1 whose zero lanes read a global address that the recorder never sees,
 # since Compute Sanitizer reports none for them. The model places such a lane by the layout
 # of the data lanes, while these copies give it an address far away, clamped to the start of
@@ -241,10 +236,7 @@ RTX_5070_REPEATED_SOURCE_MISSES = {
 # the model gives, and a trace keeps no predicate operand.
 RTX_5070_PREDICATE_P0_MISSES = {"triton-prologue/triton-prologue-predicate-p0"}
 RTX_5070_KNOWN_MISSES = (
-    RTX_5070_PARTIAL_LINE_MISSES
-    | RTX_5070_HIDDEN_ADDRESS_MISSES
-    | RTX_5070_REPEATED_SOURCE_MISSES
-    | RTX_5070_PREDICATE_P0_MISSES
+    RTX_5070_HIDDEN_ADDRESS_MISSES | RTX_5070_REPEATED_SOURCE_MISSES | RTX_5070_PREDICATE_P0_MISSES
 )
 
 

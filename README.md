@@ -189,7 +189,7 @@ lanescope gui run1
 ```
 
 > [!TIP]
-> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. For this limit, kernels of one name in two modules are separate kernels, such as the fused kernels that JAX compiles for each program. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
+> `--kernel` records only the kernels whose names contain the given text. A recording keeps the first 64 thread blocks of each launch. `--ctas` picks another range. `--launches` keeps only the first launches of each kernel. The later launches run at about their normal speed, since LaneScope takes its code out of a kernel that it no longer records. In a program that launches CUDA graphs, this code stays in place. For the limit of `--launches`, kernels of one name in two modules are separate kernels, such as the fused kernels that JAX compiles for each program. Compiling with `-lineinfo` adds source lines and is optional. For code inlined from a header, each instruction also names the header line that it comes from. A program that queues many launches without synchronizing gets every launch recorded, since each launch saves its records once its threads finish.
 
 ### 📊 Rank Every Launch
 
@@ -335,6 +335,8 @@ The estimate of the compiler may favor settings that spill, since a spill can co
 lanescope tpu time examples/tpu_matmul.py --try bm=256,512 --try bk=512,2048 --try bn=256,512
 ```
 
+The estimate also takes each value that a kernel loads from memory as zero. The splash attention of JAX, for example, loads a flag for each block that says whether the mask needs the block. With every flag at zero, the estimate leaves out the work of all blocks. Therefore, `tpu check` and `tpu suggest` name each branch and each loop that a loaded value decides.
+
 ### 🤖 Use with Coding Agents
 
 ```bash
@@ -358,7 +360,7 @@ Two projects merged a fix for conflicts that LaneScope found in their kernels.
 | Command | Description |
 |---|---|
 | `record` | Records the memory accesses of a CUDA or Python program |
-| `import` | Turns the launch files of a recording into traces |
+| `import` | Turns the launch files of a recording into traces and removes them with `--prune` |
 | `build` | Builds the recorder for a GPU architecture |
 | `gui` | Opens the browser GUI |
 | `summary` | Ranks the kernels and source lines of a recording by their extra passes |
@@ -382,7 +384,14 @@ Run `lanescope <command> --help` for the options of each command.
 
 ## 🎯 Accuracy
 
-On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. The RTX 5070 Laptop GPU gives a match in **all 916 counts** of the test kernels and in **2,820 of the 2,908 counts** (97.0%) of the same examples. The other 88 counts all belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton. For 86 of them, LaneScope counts more wavefronts than Nsight Compute.
+On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. The RTX 5070 Laptop GPU gives a match in **all 916 counts** of the test kernels and in **3,120 of the 3,128 counts** (99.7%) of the examples. The other eight counts belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton.
+
+Randomly generated kernels are a harder test. They mix loads, stores, atomic operations, asynchronous copies, and branches, and their builds range from `-O0` to `-O3` with and without debug code (`-G`). Over 998 such kernels on the RTX 5070 Laptop GPU, **52,085 of the 53,256 counts** (97.8%) match. The other 1,171 counts fall into four cases.
+
+- A debug build keeps some functions out of line. LaneScope records their accesses and shows them without a source line (484 counts).
+- After a branch, the hardware can regroup the threads of a warp in another way in each run (425 counts).
+- Asynchronous copies into shared memory that run under a predicate or read scattered addresses take a number of passes that LaneScope only approximates (138 counts).
+- Some atomic operations of shared memory, such as the 64-bit `atomicMin` and `atomicMax`, run as loops whose number of passes depends on the timing of the warps. For these two, the Compute Sanitizer reports no write (124 counts).
 
 `lanescope validate` repeats this comparison on your GPU, for the test kernels, for the examples of a clone, or for your program. It lists some counts in a separate table and leaves them out of its totals. These counts belong to atomic additions of floats in shared memory, which the compiler implements as loops of compare-and-swap instructions. Where several warps update one word, the passes of such a loop depend on the timing of the warps.
 

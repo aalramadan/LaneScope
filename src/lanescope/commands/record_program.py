@@ -319,7 +319,7 @@ def _import_launch_files(args: argparse.Namespace) -> int:
     )
     if args.prune:
         removed = capture.prune_launch_files(imported)
-        print(f"removed the {removed:,} launch files that these traces came from")
+        print(f"removed {plural(removed, 'launch file')} that became traces")
     return 0
 
 

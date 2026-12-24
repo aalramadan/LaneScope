@@ -439,8 +439,9 @@ def tpu_check(
     v5e by default. The answer gives the text of the command in report, with the estimated
     cycles, spills, VMEM buffers, and the lines busiest source lines of each kernel, and its
     JSON in result: the target, the chip with its VMEM limit, and in current the setting
-    with its error, its kernels, and grid_gaps that may make the result wrong. compiled is
-    false when the compile failed, whose reason report and current.error give.
+    with its error, its kernels, grid_gaps that may make the result wrong, and
+    loaded_decisions, the branches and loops whose loaded values the estimate takes as zero.
+    compiled is false when the compile failed, whose reason report and current.error give.
     """
     options = ["--lines", str(lines)]
     return _tpu("check", target, working_folder, inputs, settings, chip, options, timeout_seconds)

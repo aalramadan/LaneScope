@@ -11,7 +11,7 @@ from jax._src import cloud_tpu_init
 from jax.experimental import topologies
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from lanescope.tpu import chips, pallas_calls, targets
+from lanescope.tpu import chips, loaded_decisions, pallas_calls, targets
 
 
 def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
@@ -45,6 +45,7 @@ def compile_for_chip(spec: dict[str, Any]) -> dict[str, Any]:
         "keywords": targets.keyword_names(function),
         "vmem_limits": pallas_calls.vmem_limits(calls),
         "grid_gaps": pallas_calls.grid_gaps(calls),
+        "loaded_decisions": loaded_decisions.loaded_decisions(calls),
         "error": "",
     }
     start = time.perf_counter()

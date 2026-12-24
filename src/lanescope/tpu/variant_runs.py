@@ -49,6 +49,7 @@ class CompiledVariant:
     vmem_limit: int
     kernels: list[compiler_dumps.KernelDump]
     grid_gaps: list[str] = dataclasses.field(default_factory=list)
+    loaded_decisions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     @property
     def cycles(self) -> int | None:
@@ -251,6 +252,7 @@ def _compile(
         limit,
         kernels,
         result.get("grid_gaps", []),
+        result.get("loaded_decisions", []),
     )
     return variant, result
 

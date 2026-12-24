@@ -3,7 +3,7 @@ import os
 import pathlib
 
 from lanescope.summary_text import percent
-from lanescope.text_view import plural, printable
+from lanescope.text_view import listed, plural, printable
 from lanescope.tpu import chips
 from lanescope.tpu.compiler_dumps import KernelDump, VmemBuffer
 from lanescope.tpu.targets import Target, Value
@@ -17,6 +17,7 @@ ESTIMATE_NOTE = (
     " most, and of limit its share of the VMEM limit."
 )
 ROLE_ORDER = ("input", "output", "scratch", "internal")
+SHOWN_DECISIONS = 3
 SHOWN_ERROR = 200
 WHOLE_ERRORS = "--json keeps the whole errors."
 
@@ -33,6 +34,7 @@ def check_report(compiled: CompiledTarget, lines: int) -> str:
     text += [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
     if not variant.kernels:
         return "\n".join([*text, "The compiled function holds no Pallas kernel."]) + "\n"
+    text += _loaded_note([variant])
     for kernel in variant.kernels:
         text += ["", *_kernel_lines(kernel, variant.vmem_limit, lines)]
     return "\n".join(text) + "\n"
@@ -74,6 +76,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
     above = [v for v in ranked if v.above_vmem_limit]
     text += _vmem_groups(above, names, "compiles above", "compile above", compiled.chip)
     text += _gap_lines(ranked, names)
+    text += _loaded_note(ranked)
     text += _failures(failed, names, compiled.chip)
     text += ["", *_best_lines(ranked, current, names)]
     text += ["", ESTIMATE_NOTE, "Time the best settings on a TPU with lanescope tpu time."]
@@ -144,6 +147,25 @@ def _gap_lines(variants: list[CompiledVariant] | list[TimedVariant], names: list
     if len(gapped) > 4:
         text.append(f"  and {plural(len(gapped) - 4, 'more setting')}")
     return text
+
+
+def _loaded_note(variants: list[CompiledVariant]) -> list[str]:
+    """Say which branches and loops the estimate follows with loaded values taken as zero."""
+    places = {
+        f"the {found['kind']} at {_display_path(found['path'])}:{found['line']}": None
+        for variant in variants
+        for found in variant.loaded_decisions
+    }
+    if not places:
+        return []
+    shown = list(places)[:SHOWN_DECISIONS]
+    if len(places) > SHOWN_DECISIONS:
+        shown.append(f"{len(places) - SHOWN_DECISIONS} more")
+    decide = "Such a value decides" if len(places) == 1 else "Such values decide"
+    return [
+        "The estimate takes each value that a kernel loads from memory as zero."
+        f" {decide} {listed(shown)}, and a run on real data may take more or fewer cycles."
+    ]
 
 
 def failure(variant: CompiledVariant, chip: chips.Chip, cut: bool = True) -> str:

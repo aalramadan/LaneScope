@@ -110,6 +110,15 @@ def test_report_offsets_count_from_the_kernel_start_that_the_launch_names(monkey
     }
 
 
+def test_report_keeps_the_start_of_each_function_of_the_launch(monkeypatch):
+    # A device function that nvcc -G keeps out of line may lie below its kernel.
+    metrics = sample_metrics() | {
+        "launch__function_pcs": StandInMetric({0: KERNEL_START + 0x1B0, 1: KERNEL_START})
+    }
+    kernel = read_stand_in(monkeypatch, StandInAction(metrics, SAMPLE_SASS))
+    assert kernel.function_starts == (0, 0x1B0)
+
+
 def test_report_without_a_kernel_start_counts_from_its_first_instruction(monkeypatch):
     metrics = {
         name: metric
@@ -206,6 +215,24 @@ def test_offsets_paired_by_rank_report_no_unseen_instruction():
         0, demos.transpose_trace(), with_unseen_instruction(moved, 0x1300)
     )
     assert all(row.seen for row in rows)
+
+
+def test_offsets_count_from_the_function_that_holds_the_instructions_of_the_trace():
+    counters = counters_for_transpose()
+    moved = counter_comparison.KernelCounters(
+        kernel=counters.kernel,
+        metrics={
+            name: {offset + 0x2A00: value for offset, value in values.items()} | {0x40: 8.0}
+            for name, values in counters.metrics.items()
+        },
+        sass={offset + 0x2A00: text for offset, text in counters.sass.items()},
+        function_starts=(0, 0x2A00),
+    )
+    rows = counter_comparison.compare_launch_counters(0, demos.transpose_trace(), moved)
+    seen = [row for row in rows if row.seen and row.quantity != "global_sectors_ideal"]
+    assert seen and all(row.matches for row in seen)
+    assert {row.sass for row in rows if row.offset == demos.PC_LOAD_TILE} == {"@P0 LDS R7, [R6]"}
+    assert {row.offset for row in rows if not row.seen} == {0x40 - 0x2A00}
 
 
 def test_unknown_metric_names_resolve_by_their_words():

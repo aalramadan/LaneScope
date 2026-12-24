@@ -48,12 +48,13 @@ PROCESS_BYTES = 1 << 23
 # would import the main script of the caller in each worker, which runs a script without a
 # __main__ guard again.
 IMPORT_WORKER = (sys.executable, "-m", "lanescope.recorder.import_worker")
-# The source lines, the origins of inlined instructions, the counted opcodes, and the loads
-# of the compare-and-swap loops of each kernel of a module.
+# The source lines, the origins of inlined instructions, the counted opcodes, the loads of the
+# compare-and-swap loops, and the bytes of each load, for each kernel of a module.
 ModuleLines = tuple[
     dict[str, line_info.FunctionLines],
     dict[str, line_info.FunctionLines],
     dict[str, dict[int, str]],
+    dict[str, dict[int, int]],
     dict[str, dict[int, int]],
 ]
 TRACE_COLUMNS = tuple(field.name for field in dataclasses.fields(Trace) if field.name != "metadata")
@@ -374,7 +375,8 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
     of line, stays absolute.
     """
     ran = records["mask"] != 0
-    known = np.isin(records["width"], WIDTHS)
+    width = _moved_widths(records["width"])
+    known = np.isin(width, WIDTHS)
     keep = ran & known
     kept = records if keep.all() else records[keep]
     base = int(info.get("function_pc", 0))
@@ -403,7 +405,7 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
         pc=np.where(inside, kept["pc"] - np.uint64(base), kept["pc"]) if relative else kept["pc"],
         space=kept["space"],
         kind=kept["kind"],
-        width=kept["width"],
+        width=width if keep.all() else width[keep],
         mask=kept["mask"],
         cta=kept["cta"],
         warp=kept["warp"],
@@ -411,6 +413,17 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
         addr=np.where(lanes == 1, kept["addr"], np.uint64(0)),
         metadata=metadata,
     )
+
+
+def _moved_widths(used: np.ndarray) -> np.ndarray:
+    """Return the bytes that an access moves for a lane, given the bytes that the program uses.
+
+    The Compute Sanitizer names 12 bytes for a load of a float4 whose last element nobody reads.
+    """
+    sizes = np.array(WIDTHS, dtype=used.dtype)
+    place = np.searchsorted(sizes, used)
+    partial = (used > 0) & (place < sizes.size)
+    return np.where(partial, sizes[np.minimum(place, sizes.size - 1)], used)
 
 
 def import_recording(
@@ -625,10 +638,31 @@ def _module_listings(
             line_info.origins(text),
             line_info.opcodes(text),
             line_info.spin_loads(text),
+            line_info.load_widths(text),
         )
 
     with concurrent.futures.ThreadPoolExecutor(min(len(kernels), os.cpu_count() or 1)) as pool:
         return dict(zip(kernels, pool.map(listing, kernels), strict=True))
+
+
+def _with_load_widths(trace: Trace, widths: dict[int, int]) -> Trace:
+    """Return the trace with the width and the address of the opcode of each load.
+
+    The Compute Sanitizer names the bytes that the program uses, from the first one on, such as
+    8 bytes for a 16-byte load whose second half nobody reads.
+    """
+    if not widths:
+        return trace
+    offsets = np.array(sorted(widths), dtype=np.uint64)
+    sizes = np.array([widths[offset] for offset in offsets.tolist()], dtype=trace.width.dtype)
+    place = np.minimum(np.searchsorted(offsets, trace.pc), offsets.size - 1)
+    rows = np.flatnonzero((offsets[place] == trace.pc) & (sizes[place] > trace.width))
+    if not rows.size:
+        return trace
+    width, addr = trace.width.copy(), trace.addr.copy()
+    width[rows] = sizes[place[rows]]
+    addr[rows] &= ~(width[rows, None].astype(np.uint64) - np.uint64(1))
+    return dataclasses.replace(trace, width=width, addr=addr)
 
 
 def _with_spin_swaps(trace: Trace, loads: dict[int, int]) -> Trace:
@@ -684,7 +718,7 @@ def save_trace(
         module = None
     elif not isinstance(found := modules[module], ValueError):
         kernel = str(info.get("kernel", ""))
-        lines, inlined, codes, spins = found
+        lines, inlined, codes, spins, widths = found
         listed = kernel in codes
         # The recorder writes the module as the program loads it.
         recorded = module.stat().st_mtime
@@ -692,6 +726,7 @@ def save_trace(
         if kernel_codes := codes.get(kernel):
             data["opcodes"] = {f"{offset:#x}": opcode for offset, opcode in kernel_codes.items()}
         trace = dataclasses.replace(trace, metadata=trace.metadata | data)
+        trace = _with_load_widths(trace, widths.get(kernel, {}))
         trace = _with_spin_swaps(trace, spins.get(kernel, {}))
     trace = dataclasses.replace(trace, metadata=trace.metadata | {"listing": listed})
     path = out_dir / f"trace-{number}.npz"

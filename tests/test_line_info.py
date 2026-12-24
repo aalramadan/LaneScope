@@ -342,6 +342,25 @@ def test_opcodes_keep_shared_atomics_for_their_counting_rule():
     assert line_info.opcodes(listing) == {"k": {0x40: "ATOMS.CAS"}}
 
 
+def test_load_widths_name_the_bytes_that_each_load_moves():
+    listing = (
+        ".text.k:\n"
+        "        /*0010*/                   LDS.128 R4, [R1] ;\n"
+        "        /*0020*/                   LDS.S8 R4, [R1] ;\n"
+        "        /*0030*/              @!P0 LDG.E.64.CONSTANT R2, desc[UR4][R2.64] ;\n"
+        "        /*0040*/                   LD.E.U16 R0, desc[UR4][R4.64] ;\n"
+        "        /*0050*/                   LDG.E R0, desc[UR4][R4.64] ;\n"
+        "        /*0060*/                   STS.128 [R1], R4 ;\n"
+        "        /*0070*/                   LDC.64 R2, c[0x0][0x210] ;\n"
+        "        /*0080*/                   LDSM.16.M88.4 R4, [R0] ;\n"
+        ".text.none:\n"
+    )
+    assert line_info.load_widths(listing) == {
+        "k": {0x10: 16, 0x20: 1, 0x30: 8, 0x40: 2, 0x50: 4},
+        "none": {},
+    }
+
+
 # The loops of shared atomicAdd on a float and a double for sm_120, as NVRTC 13.1 compiles
 # them. The first loads through another register than it swaps through.
 SPIN_LISTING = """

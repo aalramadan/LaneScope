@@ -15,6 +15,9 @@ OPCODE = re.compile(
 )
 # Instructions whose wavefronts follow rules of their own, beyond those of their width.
 RULE_OPCODES = ("LDSM", "STSM", "LDGSTS", "ATOMS")
+# The loads of shared memory, of a generic address, and of global memory.
+LOAD_OPCODES = ("LDS", "LD", "LDG")
+LOAD_BYTES = {"U8": 1, "S8": 1, "U16": 2, "S16": 2, "32": 4, "64": 8, "128": 16}
 CODE = re.compile(
     r"^\s*/\*(?P<offset>[0-9a-f]{4,})\*/\s+(?P<guard>@!?U?P\w+\s+)?"
     r"(?P<opcode>[A-Z][\w.]*)\s*(?P<operands>[^;]*);"
@@ -105,6 +108,19 @@ def opcodes(listing: str) -> dict[str, dict[int, str]]:
         elif current is not None and (code := OPCODE.match(text)):
             if code["opcode"].split(".")[0] in RULE_OPCODES:
                 current[int(code["offset"], 16)] = code["opcode"]
+    return functions
+
+
+def load_widths(listing: str) -> dict[str, dict[int, int]]:
+    """Return the bytes that each load moves for a lane, for each function."""
+    functions: dict[str, dict[int, int]] = {}
+    current: dict[int, int] | None = None
+    for text in listing.splitlines():
+        if section := SECTION.match(text):
+            current = functions.setdefault(section["name"], {})
+        elif current is not None and (code := OPCODE.match(text)):
+            if code["opcode"].split(".")[0] in LOAD_OPCODES:
+                current[int(code["offset"], 16)] = LOAD_BYTES[_size(code["opcode"])]
     return functions
 
 

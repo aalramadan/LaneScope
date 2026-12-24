@@ -273,7 +273,7 @@ def test_import_removes_the_launch_files_only_with_prune(tmp_path, capsys, optio
     left = {path.name for path in tmp_path.iterdir()}
     assert {"trace-0.npz", "trace-1.npz"} <= left
     assert ("launch-0.bin" in left) == ("launch-1.json" in left) == (not options)
-    assert ("removed the 4 launch files" in capsys.readouterr().out) == bool(options)
+    assert ("removed 4 launch files that became traces" in capsys.readouterr().out) == bool(options)
 
 
 def test_record_needs_a_program(tmp_path, capsys):

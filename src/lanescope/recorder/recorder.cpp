@@ -260,8 +260,14 @@ struct Admission {
     u64 index = 0;
 };
 
-// The module of the launch call that this thread is in, when the launch may record.
-thread_local CUmodule launching_module = nullptr;
+// The launch call that this thread is in, with its module where the launch may record. The module
+// stays null for a function that the driver names no module for.
+struct LaunchCall {
+    CUfunction function = nullptr;
+    CUmodule module = nullptr;
+    bool may_record = false;
+};
+thread_local LaunchCall launch_call;
 
 // A slot that the lock holder gave up, which the recorder frees once it has released the lock.
 using FreedSlots = std::vector<std::pair<CUcontext, Slot>>;
@@ -367,63 +373,56 @@ public:
     // happens before the launch call starts, since the driver may hold its locks in the
     // launch callback, where the Sanitizer would wait for them forever.
     void OnLaunchCall(CUcontext context, CUfunction function) {
-        if (!Active() || launching_module != nullptr) {
+        if (!Active() || launch_call.function != nullptr) {
             return;
         }
-        const CUmodule module = FunctionModule(function);
-        if (module == nullptr) {
-            KeepPatches();
-            return;
-        }
-        bool ended = false;
+        launch_call.function = function;
+        CUmodule module = FunctionModule(function);
         {
             std::unique_lock<std::mutex> lock(mutex_);
             auto found = ended_functions_.find(function);
-            ended = found != ended_functions_.end() && found->second == module;
+            const bool ended =
+                found != ended_functions_.end() && (module == nullptr || found->second == module);
+            if (ended) {
+                module = found->second;
+            }
             if (ended && (resting_modules_.count(module) != 0 || patched_modules_.count(module) == 0)) {
                 return;
             }
             if (ended) {
                 SaveFinished(lock, context);
             } else {
+                launch_call.module = module;
+                launch_call.may_record = true;
                 ++launching_[module];
-                launching_module = module;
-                if (resting_modules_.count(module) == 0 && switching_modules_.count(module) == 0) {
-                    return;
-                }
             }
         }
-        if (ended) {
+        if (!launch_call.may_record) {
             RestModule(context, module);
-        } else {
+        } else if (module != nullptr) {
             WakeModule(module);
+        } else {
+            WakeModules();
         }
     }
 
     void OnLaunchCallEnd() {
-        if (launching_module != nullptr) {
+        if (launch_call.may_record) {
             std::lock_guard<std::mutex> lock(mutex_);
-            --launching_[launching_module];
-            launching_module = nullptr;
+            --launching_[launch_call.module];
         }
+        launch_call = LaunchCall{};
     }
 
     // A graph launches its kernels without a call for each, so every module keeps its patches
     // from the first graph on.
     void KeepPatches() {
         switching_.store(false, std::memory_order_release);
-        std::vector<CUmodule> resting;
         {
             // A switch that began before ends first.
             std::lock_guard<std::mutex> patch(patch_mutex_);
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (const auto& [module, context] : resting_modules_) {
-                resting.push_back(module);
-            }
         }
-        for (const CUmodule module : resting) {
-            WakeModule(module);
-        }
+        WakeModules();
     }
 
     void OnGraphLaunchBegin() {
@@ -557,6 +556,8 @@ public:
                 free_slots_.erase(found);
             }
             context_patches_.erase(context);
+            // The functions of the context end, and later ones may take their handles.
+            ended_functions_.clear();
             for (auto module = resting_modules_.begin(); module != resting_modules_.end();) {
                 module = module->second == context ? resting_modules_.erase(module) : std::next(module);
             }
@@ -714,6 +715,12 @@ private:
         return PatchSucceeded(sanitizerPatchModule(module));
     }
 
+    // Notes that no later launch of a kernel records. The driver may name no module for the
+    // function of the launch call, which the launch itself names. The caller holds mutex_.
+    void EndRecording(const Sanitizer_LaunchData& data) {
+        ended_functions_[launch_call.function != nullptr ? launch_call.function : data.function] = data.module;
+    }
+
     // Drops what the recorder knows of a module handle. The caller holds mutex_.
     void Forget(CUmodule module) {
         patched_modules_.erase(module);
@@ -728,7 +735,7 @@ private:
         std::lock_guard<std::mutex> patch(patch_mutex_);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const bool recording = launching_[module] > 0 ||
+            const bool recording = launching_[module] > 0 || launching_[nullptr] > 0 ||
                                    std::any_of(launches_.begin(), launches_.end(),
                                                [module](const auto& entry) { return entry.second.module == module; });
             if (recording || resting_modules_.count(module) != 0 || !switching_.load(std::memory_order_acquire)) {
@@ -744,8 +751,28 @@ private:
         }
     }
 
+    void WakeModules() {
+        std::vector<CUmodule> waking;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [module, context] : resting_modules_) {
+                waking.push_back(module);
+            }
+            waking.insert(waking.end(), switching_modules_.begin(), switching_modules_.end());
+        }
+        for (const CUmodule module : waking) {
+            WakeModule(module);
+        }
+    }
+
     // Gives a module its patches back. Called without the locks.
     void WakeModule(CUmodule module) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (resting_modules_.count(module) == 0 && switching_modules_.count(module) == 0) {
+                return;
+            }
+        }
         std::lock_guard<std::mutex> patch(patch_mutex_);
         CUcontext context = nullptr;
         {
@@ -846,7 +873,7 @@ private:
             }
             if (!FilterMatches(kernel)) {
                 ++counts_.filtered;
-                ended_functions_[data.function] = data.module;
+                EndRecording(data);
                 return {};
             }
             if (patched_modules_.count(data.module) == 0) {
@@ -861,7 +888,7 @@ private:
             if (settings_.launch_limit > 0) {
                 const u64 launches = ++kernel_launches_[{data.module, kernel}];
                 if (launches >= settings_.launch_limit) {
-                    ended_functions_[data.function] = data.module;
+                    EndRecording(data);
                 }
                 if (launches > settings_.launch_limit) {
                     ++counts_.beyond_limit;
@@ -1385,7 +1412,8 @@ private:
     // The patched modules that go without their patches now, and those that lose them now.
     std::map<CUmodule, CUcontext> resting_modules_;
     std::set<CUmodule> switching_modules_;
-    // The calls in progress that launch a kernel of each module that may record.
+    // The calls in progress that launch a kernel of each module that may record, with those of
+    // an unknown module under null.
     std::map<CUmodule, int> launching_;
     // The kernels that no later launch records, with their modules.
     std::map<CUfunction, CUmodule> ended_functions_;

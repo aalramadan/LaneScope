@@ -1398,14 +1398,25 @@ def test_recorder_counts_the_launch_limit_apart_for_kernels_of_one_name_in_two_m
 
 # Two copies of one kernel in two modules: the recorder takes the first two launches of the
 # first, and --kernel leaves the module of the second unpatched. The script prints how much
-# longer the later launches of the first take than those of the second.
+# longer the later launches of the first take than those of the second. Where
+# FROM_LIBRARY holds, the first kernel comes from cuLibraryGetKernel, and cuFuncGetModule
+# refuses its handle.
 LATER_LAUNCHES_TIMED = (
     COUNT_PRELUDE
     + r"""
 import time
 
 driver = Driver()
-recorded = count_kernel(driver, "timed_rows")
+if FROM_LIBRARY:
+    source = SOURCE.replace("count_tile", "timed_rows")
+    options = [f"--gpu-architecture={driver.arch()}"]
+    cubin = nvrtc.compile_cuda(source, "k.cu", options, find_toolchain().nvrtc).cubin
+    library, recorded = ctypes.c_void_p(), ctypes.c_void_p()
+    call = driver._call_driver_function
+    call("cuLibraryLoadData", ctypes.byref(library), cubin, 0, None, None, 0, None, None)
+    call("cuLibraryGetKernel", ctypes.byref(recorded), library, b"timed_rows")
+else:
+    recorded = count_kernel(driver, "timed_rows")
 plain = count_kernel(driver, "plain_rows")
 out = driver.alloc(4 * 64)
 for _ in range(2):
@@ -1425,10 +1436,10 @@ driver.close()
 
 
 @needs_gpu
-def test_launches_past_the_launch_limit_run_as_fast_as_unrecorded_kernels(tmp_path):
-    traces, _, done = record_within(
-        tmp_path, LATER_LAUNCHES_TIMED, 300, kernel="timed_rows", launches=2
-    )
+@pytest.mark.parametrize("from_library", [False, True])
+def test_launches_past_the_launch_limit_run_as_fast_as_unrecorded_kernels(tmp_path, from_library):
+    script = LATER_LAUNCHES_TIMED.replace("FROM_LIBRARY", str(from_library))
+    traces, _, done = record_within(tmp_path, script, 300, kernel="timed_rows", launches=2)
     assert done.returncode == 0, done.stderr
     assert record_counts(traces) == [count_records(20000)] * 2
     assert float(done.stdout.split()[-1]) < 3, done.stdout
@@ -1501,8 +1512,9 @@ def launch_in_turn(stream, module, outs):
 
 def keep_loading():
     driver._call_driver_function("cuCtxSetCurrent", driver._context)
-    while loading:
-        driver.load(cubin)
+    for _ in range(100):
+        if loading:
+            driver.load(cubin)
 
 
 launches = 5 * (KERNELS + 1)

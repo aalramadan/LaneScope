@@ -59,6 +59,15 @@ def split_accesses_note(pcs: list[str], piece: int) -> str:
     )
 
 
+def wide_accesses_note(pcs: list[str], size: int) -> str:
+    """Return the sentences on the wide accesses that code for narrower elements can split."""
+    return (
+        f"The compiler can split the {size}-byte accesses of {pc_names(pcs)} under the code of a "
+        "swizzle or a column layout for narrower elements, which then removes less than "
+        f"predicted. --element {size} prints code that keeps them whole."
+    )
+
+
 def printable(value: object) -> str:
     """Return text with each control character replaced by a question mark."""
     # Trace files are untrusted, and control characters would reach the terminal.

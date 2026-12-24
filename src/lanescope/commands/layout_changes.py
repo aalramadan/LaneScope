@@ -65,7 +65,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         help="START:SIZE or START+SIZE in bytes, inferred by default",
     )
     search.add_argument(
-        "--limit", type=argument_types.nonnegative_count, default=5, help="most changes to list"
+        "--limit",
+        type=argument_types.nonnegative_count,
+        default=5,
+        help="most changes to list, %(default)s by default",
     )
     search.add_argument(
         "--element",
@@ -141,6 +144,8 @@ def _whatif(args: argparse.Namespace) -> int:
 
 def _trace_and_pc(args: argparse.Namespace) -> tuple[pathlib.Path, Trace, int | None, dict | None]:
     """Return the trace file, the trace, the PC, and the line that a recording folder picked."""
+    if not args.trace.exists():
+        raise ValueError(summary_text.missing_path(args.trace))
     if not args.trace.is_dir():
         trace = Trace.load(args.trace)
         if args.pc is not None:
@@ -236,15 +241,22 @@ def worst_fixable_line(root: pathlib.Path) -> dict:
     """
     paths = summary.trace_files(root, summary.MAX_TRACES)
     if not paths:
-        raise ValueError(f"found no trace files in {root}")
+        raise ValueError(summary_text.no_trace_files(root))
     data = summary.summarize_files(paths, summary.read_many(paths, processes=True))
-    lines = [
-        line
-        for line in data["lines"]
-        if line["unit"] == "wavefronts" and not line["data_dependent"]
-    ]
+    if not data["traces"]:
+        raise ValueError(summary_text.no_readable_trace(data))
+    conflicts = [line for line in data["lines"] if line["unit"] == "wavefronts"]
+    if not conflicts:
+        raise ValueError(f"no kernel of {root} has bank conflicts")
+    lines = [line for line in conflicts if not line["data_dependent"]]
     if not lines:
-        raise ValueError(f"no line of {root} has bank conflicts that a layout can remove")
+        place = conflicts[0]["worst"]
+        raise ValueError(
+            f"no line of {root} has bank conflicts that a layout can remove. Its conflicts "
+            f"follow the values that the kernels read. lanescope suggest "
+            f"{summary_text.quoted(place['id'])} --pc {place['pc']} ranks the changes on the "
+            "recorded values."
+        )
     worst = lines[0]
     return {
         "trace": worst["worst"]["id"],
@@ -273,6 +285,13 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         )
     if data["split_pcs"]:
         notes.append(_split_note(data["split_pcs"]))
+    if data["counts_above"]:
+        notes.append(
+            "These counts take in the accesses of the shared arrays above the buffer, since a "
+            "padding moves them."
+        )
+    if wide := data["wide_accesses"]:
+        notes.append(text_view.wide_accesses_note(wide["pcs"], wide["bytes"]))
     notes += _dependence_lines(data)
     if screened := data["screened"]:
         notes.append(

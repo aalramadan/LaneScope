@@ -121,7 +121,7 @@ def test_suggest_ranks_the_settings_and_names_those_that_exceed_vmem(capsys):
 @needs_tpu_compiler
 def test_a_keyword_that_the_function_lacks_is_an_error(capsys):
     assert cli.main(["tpu", "suggest", EXAMPLE, "--try", "block=1,2"]) == 2
-    assert "takes no keyword block" in capsys.readouterr().err
+    assert "takes no keyword block. Its keywords are bk, bm, and bn" in capsys.readouterr().err
 
 
 @needs_tpu_compiler

@@ -23,10 +23,10 @@ def read_side(path: pathlib.Path, processes: bool = False) -> dict:
     folder, or from beside a trace file that is alone in its folder.
     """
     if not path.exists():
-        raise ValueError(f"no such file or folder: {path}")
+        raise ValueError(summary_text.missing_path(path))
     paths = summary.trace_files(path, summary.MAX_TRACES)
     if not paths:
-        raise ValueError(f"found no trace files in {path}")
+        raise ValueError(summary_text.no_trace_files(path))
     facts = summary.read_many(paths, processes=processes)
     data = summary.summarize_files(paths, facts, run=path)
     if not data["traces"]:

@@ -61,7 +61,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--limit",
         type=argument_types.positive_count,
         default=10,
-        help="most kernels and lines to list",
+        help="most kernels and lines to list, %(default)s by default",
     )
     summing.add_argument(
         "--sort",
@@ -119,10 +119,7 @@ def pick_trace(
     says on stderr which trace it took. A trace file stands for itself, without a PC.
     """
     if not path.exists():
-        raise ValueError(
-            f"no such file or folder: {path}. lanescope record --out FOLDER -- ./my_app records "
-            "a program, and lanescope demo writes a trace to try."
-        )
+        raise ValueError(summary_text.missing_path(path))
     if not path.is_dir():
         return path, None
     trace, pc = worst_trace(path)
@@ -143,10 +140,7 @@ def worst_trace(folder: pathlib.Path) -> tuple[pathlib.Path, str | None]:
     """
     paths = summary.trace_files(folder, summary.MAX_TRACES)
     if not paths:
-        raise ValueError(
-            f"{folder} holds no trace files. lanescope record --out {summary_text.quoted(folder)} "
-            "-- ./my_app records a program into it."
-        )
+        raise ValueError(summary_text.no_trace_files(folder))
     facts = list(summary.read_many(paths, processes=True))
     data = summary.summarize_files(paths, facts)
     if not data["traces"]:
@@ -243,14 +237,14 @@ def _summary(args: argparse.Namespace) -> int:
     given = 0
     for root in args.paths:
         if not root.exists():
-            raise ValueError(f"no such file or folder: {root}")
+            raise ValueError(summary_text.missing_path(root))
         for path in summary.trace_files(root, summary.MAX_TRACES - len(found)):
             given += 1
             # One folder lists each file once, and only several paths can name one twice.
             found.setdefault(path.resolve() if len(args.paths) > 1 else path, path)
     paths = list(found.values())
     if not paths:
-        raise ValueError(f"found no trace files in {', '.join(str(root) for root in args.paths)}")
+        raise ValueError(summary_text.no_trace_files(*args.paths))
     facts = _read_facts(paths)
     data = summary.summarize_files(paths, facts, by_template=not args.instances)
     if not data["traces"]:

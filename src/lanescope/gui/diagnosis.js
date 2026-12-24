@@ -72,7 +72,7 @@ function fixLine(advice) {
     return line;
   }
   const recorded = format.recordedValues(item);
-  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item)}.${recorded ? ` ${recorded}` : ""}`;
+  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item, suggestions.counts_above)}.${recorded ? ` ${recorded}` : ""}`;
   const shown = Object.entries(item.params).every(([key, value]) => state.change[key] === value);
   const button = document.createElement("button");
   button.type = "button";

@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import lanescope
-from lanescope import demos, mcp_server, summary
+from lanescope import demos, mcp_server, summary, trace_reports
 from lanescope.cli import main
 from lanescope.commands import calibration_bench, nsight_check, record_program
 from lanescope.cuda import toolchain
@@ -317,6 +317,39 @@ def test_record_imports_each_launch_of_a_program_that_succeeds(tmp_path, monkeyp
     ]
 
 
+def test_record_quotes_a_folder_with_a_space_in_the_next_commands(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "my run"
+    fake_recorder(monkeypatch, status=0, launches=2)
+    assert run_record(out) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    for command in ("summary", "time", "gui"):
+        assert f"lanescope {command} '{out}' " in last
+    fake_recorder(monkeypatch, status=0, launches=1)
+    assert run_record(tmp_path / "one run") == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert f"lanescope explain '{tmp_path / 'one run' / 'trace-0.npz'}' " in last
+    fake_recorder(monkeypatch, status=1, launches=1)
+    assert run_record(out) == 2
+    assert f"lanescope import '{out}' turns" in capsys.readouterr().err
+
+
+def test_import_of_a_missing_folder_says_so(tmp_path, capsys):
+    assert main(["import", str(tmp_path / "missing")]) == 2
+    assert f"no such folder: {tmp_path / 'missing'}" in capsys.readouterr().err
+
+
+def test_demo_makes_the_folder_of_its_trace(tmp_path, capsys):
+    path = tmp_path / "new" / "t.npz"
+    assert main(["demo", "--out", str(path)]) == 0
+    assert path.is_file()
+
+
+def test_report_names_a_folder_given_as_its_file(trace_path, tmp_path, capsys):
+    assert main(["report", str(trace_path), "-o", str(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    assert f"{tmp_path} is a folder. -o takes the HTML file to write" in err
+
+
 def test_record_stores_its_command_and_settings_for_the_timing_and_drops_earlier_times(
     tmp_path, monkeypatch
 ):
@@ -481,6 +514,50 @@ def test_record_of_a_program_that_cannot_start_names_it_and_removes_the_folder_i
         capsys.readouterr().err
     )
     assert not (tmp_path / "out").exists()
+
+
+def test_record_stopped_by_ctrl_c_names_the_import_of_the_launches_it_left(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=2)
+    leave_launches = capture.record_command
+
+    def stopped(command, built, out_dir, **given):
+        leave_launches(command, built, out_dir, **given)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(capture, "record_command", stopped)
+    out = tmp_path / "my run"
+    assert run_record(out) == 130
+    assert capsys.readouterr().err.splitlines()[-2:] == [
+        f"lanescope: lanescope import '{out}' turns the 2 launch files that the program left "
+        "into traces.",
+        "lanescope: stopped by Ctrl+C",
+    ]
+
+
+def test_record_stopped_by_ctrl_c_before_a_launch_removes_the_folder_it_made(
+    tmp_path, monkeypatch, capsys
+):
+    def stopped(command, built, out_dir, **given):
+        raise KeyboardInterrupt
+
+    fake_recorder(monkeypatch, status=0, launches=0)
+    monkeypatch.setattr(capture, "record_command", stopped)
+    assert run_record(tmp_path / "out") == 130
+    assert "lanescope import" not in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_command_stopped_by_ctrl_c_ends_with_one_line_and_status_130(
+    trace_path, monkeypatch, capsys
+):
+    def stopped(*args, **given):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trace_reports, "suggest", stopped)
+    assert main(["suggest", str(trace_path)]) == 130
+    assert capsys.readouterr().err == "lanescope: stopped by Ctrl+C\n"
 
 
 def test_record_without_launches_keeps_a_folder_that_held_files_before_and_says_so(
@@ -789,6 +866,17 @@ def test_validate_checks_the_examples_of_the_folder_given(tmp_path, monkeypatch,
         "- conflict_kinds: 2 of 2 counts match",
         f"wrote {tmp_path / 'examples.md'}",
     ]
+
+
+def test_validate_names_the_example_scripts_that_a_folder_lacks(tmp_path, capsys):
+    command = ["validate", "--out", str(tmp_path / "out"), "--examples", str(tmp_path)]
+    assert main(command) == 2
+    assert (
+        f"{tmp_path} lacks conflict_kinds.py, triton_matmul.py, triton_softmax.py, "
+        "triton_attention.py, and pytorch_ops.py. --examples takes the examples folder of a "
+        "LaneScope checkout."
+    ) in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
 
 
 def test_validate_takes_the_examples_without_a_program(tmp_path, capsys):
@@ -1269,6 +1357,49 @@ def test_suggest_of_a_trace_without_bank_conflicts_says_so_and_lists_no_fix(tmp_
     ]
 
 
+def test_suggest_says_that_the_compiler_can_split_the_wide_accesses_of_narrow_elements(
+    vector_row_sums, tmp_path, capsys
+):
+    path = tmp_path / "rows.npz"
+    vector_row_sums.save(path)
+    note = (
+        "The compiler can split the 16-byte accesses of pc 0x20 under the code of a swizzle or "
+        "a column layout for narrower elements, which then removes less than predicted. "
+        "--element 16 prints code that keeps them whole."
+    )
+    assert main(["suggest", str(path)]) == 0
+    assert note in capsys.readouterr().out.splitlines()
+    assert main(["suggest", str(path), "--element", "16"]) == 0
+    assert "The compiler can split" not in capsys.readouterr().out
+
+
+def test_suggest_says_that_its_counts_take_in_the_arrays_above_the_buffer(
+    tile_with_a_copy_above, trace_path, tmp_path, capsys
+):
+    path = tmp_path / "copy.npz"
+    tile_with_a_copy_above().save(path)
+    note = (
+        "These counts take in the accesses of the shared arrays above the buffer, since a "
+        "padding moves them."
+    )
+    assert main(["suggest", str(path), "--buffer", "1024:4608"]) == 0
+    assert note in capsys.readouterr().out.splitlines()
+    assert main(["suggest", str(trace_path)]) == 0
+    assert note not in capsys.readouterr().out
+
+
+def test_suggest_of_a_buffer_that_no_change_fits_says_so(trace_path, capsys):
+    assert main(["suggest", str(trace_path), "--buffer", "0x400:4097"]) == 0
+    out = capsys.readouterr().out
+    assert "no padding, swizzle, or column layout fits a buffer of 4,097 bytes" in out
+
+
+def test_a_buffer_of_one_number_names_both_forms_that_it_takes(trace_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["suggest", str(trace_path), "--buffer", "12"])
+    assert "expected START:SIZE or START+SIZE, such as 0x0+4096" in capsys.readouterr().err
+
+
 def test_suggest_of_a_folder_without_traces_says_so(tmp_path, capsys):
     assert main(["suggest", str(tmp_path)]) == 2
     assert f"found no trace files in {tmp_path}" in capsys.readouterr().err
@@ -1279,7 +1410,19 @@ def test_suggest_of_a_recording_whose_conflicts_follow_the_input_says_no_layout_
 ):
     demos.histogram_trace().save(tmp_path / "trace-0.npz")
     assert main(["suggest", str(tmp_path)]) == 2
-    assert "has bank conflicts that a layout can remove" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "has bank conflicts that a layout can remove" in err
+    assert (
+        "Its conflicts follow the values that the kernels read. lanescope suggest "
+        f"{tmp_path / 'trace-0.npz'} --pc 0x170 ranks the changes on the recorded values."
+    ) in err
+
+
+def test_suggest_of_a_recording_without_conflicts_says_so(tmp_path, capsys):
+    row = [Access(0x20, Space.SHARED, Kind.LOAD, 4, tuple(range(0, 128, 4)))]
+    Trace.from_accesses(row, {"kernel": "read_row"}).save(tmp_path / "trace-0.npz")
+    assert main(["suggest", str(tmp_path)]) == 2
+    assert f"no kernel of {tmp_path} has bank conflicts" in capsys.readouterr().err
 
 
 def test_suggest_of_a_recording_takes_no_pc(recording, capsys):
@@ -1379,18 +1522,52 @@ def test_lanes_without_a_pc_shows_the_worst_instruction_of_a_trace(trace_path, c
 def test_a_trace_command_names_the_next_step_for_a_missing_path_or_an_empty_folder(
     tmp_path, capsys
 ):
-    for command, out in (("explain", []), ("lanes", []), ("report", ["-o", "r.html"])):
-        assert main([command, str(tmp_path / "missing"), *out]) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for command, *more in (
+        ("explain",),
+        ("lanes",),
+        ("report", "-o", "r.html"),
+        ("summary",),
+        ("suggest",),
+        ("whatif", "--pad", "128:4"),
+        ("compare", str(empty)),
+    ):
+        assert main([command, str(tmp_path / "missing"), *more]) == 2
         assert (
             f"lanescope: no such file or folder: {tmp_path / 'missing'}. lanescope record --out "
             "FOLDER -- ./my_app records a program, and lanescope demo writes a trace to try."
-        ) in capsys.readouterr().err
-    (tmp_path / "empty").mkdir()
-    assert main(["explain", str(tmp_path / "empty")]) == 2
-    assert (
-        f"lanescope: {tmp_path / 'empty'} holds no trace files. lanescope record --out "
-        f"{tmp_path / 'empty'} -- ./my_app records a program into it."
-    ) in capsys.readouterr().err
+        ) in capsys.readouterr().err, command
+        assert main([command, str(empty), *more]) == 2
+        assert (
+            f"lanescope: found no trace files in {empty}. lanescope record --out {empty} "
+            "-- ./my_app records a program into it."
+        ) in capsys.readouterr().err, command
+
+
+def test_suggest_of_a_folder_without_any_readable_trace_gives_the_reason(tmp_path, capsys):
+    broken = tmp_path / "trace-0.npz"
+    broken.write_bytes(b"no zip file")
+    for command in (["suggest"], ["whatif", "--pad", "128:4"]):
+        assert main([*command, str(tmp_path)]) == 2
+        err = capsys.readouterr().err
+        assert f"found no readable trace: {broken} is no .npz trace file" in err
+
+
+@pytest.mark.parametrize(
+    ("command", "texts"),
+    [
+        ("demo", ["trace file to write, transpose.npz by default"]),
+        ("import", ["folder of a recording"]),
+        ("record", ["FIRST:COUNT of the CTAs to record, 0:64 by default"]),
+        ("summary", ["most kernels and lines to list, 10 by default"]),
+    ],
+)
+def test_help_says_what_each_argument_takes_and_its_default(command, texts, capsys):
+    with pytest.raises(SystemExit):
+        main([command, "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    assert all(text in shown for text in texts)
 
 
 def test_version_flag_prints_the_version(capsys):

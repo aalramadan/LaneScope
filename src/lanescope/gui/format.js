@@ -300,6 +300,12 @@ export function searchFacts(answer) {
       ),
     );
   }
+  if (answer.wide_accesses) {
+    const { pcs, bytes: size } = answer.wide_accesses;
+    lines.push(
+      `The compiler can split the ${size}-byte accesses of ${instructionNames(pcs)} under the code of a swizzle or a column layout for narrower elements, which then removes less than predicted. Code that moves whole ${size}-byte elements keeps them.`,
+    );
+  }
   if (!answer.ranks_dependent) {
     for (const item of answer.dependent_instructions) {
       lines.push(...leftOut(item, answer.found));
@@ -357,13 +363,14 @@ export function splitNote(split) {
 }
 
 // What the top-ranked change does, such as "removes all 3,968 extra passes on this buffer".
-export function fixEffect(item) {
+export function fixEffect(item, countsAbove = false) {
   const before = item.excessive_before;
   const after = item.excessive_after;
+  const where = countsAbove ? "this buffer and the arrays above it" : "this buffer";
   const parts = [
     after === 0
-      ? `removes all ${count(before)} extra passes on this buffer`
-      : `removes ${count(before - after)} of the ${count(before)} extra passes on this buffer`,
+      ? `removes all ${count(before)} extra passes on ${where}`
+      : `removes ${count(before - after)} of the ${count(before)} extra passes on ${where}`,
   ];
   if (item.extra_bytes) {
     parts.push(`adds ${bytes(item.extra_bytes)} of shared memory`);

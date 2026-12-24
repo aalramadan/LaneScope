@@ -7,12 +7,18 @@ import { fixControlsMatchSelection, isCurrentSelection, latest, selectionToken, 
 import { searchRequest, showSuggestions } from "./suggestions.js";
 import { scheduleWhatif, showFixError } from "./whatif.js";
 
+// Milliseconds before the panel says that it waits, so a quick answer never makes it flicker.
+const SEARCH_NOTE_DELAY = 150;
+
 // The buffer of an instruction is the one that its fix search ranks, unless a typed buffer
 // holds the access on screen.
 export async function prepareBuffer(record, token) {
   state.suggestionError = null;
   const covered = state.buffer && state.bufferFromUser && bufferHolds(state.buffer, state.access);
   if (!covered) {
+    // On a large trace the answer takes seconds, during which the panel still shows the
+    // instruction that the page left.
+    const waiting = setTimeout(() => showBufferSearch(token), SEARCH_NOTE_DELAY);
     let buffer;
     try {
       buffer = await latest.buffer.run((signal) =>
@@ -26,6 +32,8 @@ export async function prepareBuffer(record, token) {
         renderDiagnosis();
       }
       return;
+    } finally {
+      clearTimeout(waiting);
     }
     if (!isCurrentSelection(token)) {
       return;
@@ -37,6 +45,13 @@ export async function prepareBuffer(record, token) {
   showSuggestions(searchRequest(record));
   if (state.change.kind !== "none") {
     scheduleWhatif(0);
+  }
+}
+
+function showBufferSearch(token) {
+  if (isCurrentSelection(token) && !fixControlsMatchSelection()) {
+    state.buffer = null;
+    renderFixPanel("Searching the buffer of this instruction...");
   }
 }
 

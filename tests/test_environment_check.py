@@ -148,6 +148,15 @@ def test_doctor_without_nvrtc_cannot_record_where_nvcc_refuses_the_host_compiler
     assert "CUDA_HOME" in found
 
 
+def test_doctor_records_with_nvcc_alone_and_validates_only_with_nvrtc(machine, tmp_path, capsys):
+    machine(full_tools(tmp_path, nvrtc=None, ptxas=None))
+    assert main(["doctor"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "This machine can run lanescope record, time, and gui. It cannot run lanescope validate "
+        "until the gaps above are fixed."
+    )
+
+
 def test_nvcc_error_is_none_for_an_nvcc_that_compiles_and_names_a_failure(tmp_path):
     nvcc = tmp_path / "nvcc"
     nvcc.write_text("#!/bin/sh\nexit 0\n")

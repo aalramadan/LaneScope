@@ -171,6 +171,16 @@ def test_suggest_names_the_accesses_that_a_change_needs_split(vector_filled_tran
     assert whole[0]["change"] == "XOR swizzle Swizzle<3,4,3> on byte offsets"
 
 
+def test_suggest_names_the_wide_accesses_that_code_for_narrow_elements_can_split(vector_row_sums):
+    data = trace_reports.suggest(vector_row_sums)
+    assert data["changes"][0]["params"]["kind"] == "swizzle"
+    assert data["changes"][0]["excessive_after"] == 0
+    assert data["wide_accesses"] == {"pcs": ["0x20"], "bytes": 16}
+    # Code for whole 16-byte elements keeps each access, and so does a padding.
+    assert trace_reports.suggest(vector_row_sums, element_bytes=16)["wide_accesses"] is None
+    assert trace_reports.suggest(TRANSPOSE)["wide_accesses"] is None
+
+
 def test_suggest_names_the_sample_of_a_search_of_many_distinct_accesses(monkeypatch):
     assert trace_reports.suggest(demos.transpose_trace())["screened"] is None
     monkeypatch.setattr(ranking, "EXACT_FIXED_ROWS", 32)

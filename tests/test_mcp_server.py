@@ -14,6 +14,7 @@ import lanescope
 from lanescope import demos, mcp_server
 from lanescope.cuda import toolchain
 from lanescope.cuda.driver import Driver, DriverError
+from lanescope.trace import Access, Kind, Space, Trace
 
 try:
     from mcp.client.client import Client
@@ -144,7 +145,7 @@ def test_tool_errors_reach_the_agent_with_their_reason(tmp_path):
     content = result.content[0]
     assert TextContent is not None and isinstance(content, TextContent)
     assert result.is_error
-    assert "no access at pc 0x999" in content.text
+    assert "no memory access at pc 0x999" in content.text
 
 
 def test_suggest_tool_takes_a_known_buffer(tmp_path):
@@ -310,6 +311,8 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "passed_over",
         "split_pcs",
         "split_accesses",
+        "wide_accesses",
+        "counts_above",
         "dependent_instructions",
         "ranks_dependent",
         "forms",
@@ -669,6 +672,25 @@ def test_reading_tools_take_a_recording_folder_and_name_the_trace_of_its_worst_l
     assert data["picked"]["pc"] == hex(demos.PC_LOAD_TILE)
 
 
+def test_whatif_and_suggest_tools_pick_the_same_line_of_a_recording_folder(tmp_path):
+    demos.histogram_trace().save(tmp_path / "trace-0.npz")
+    row = tuple(128 * (lane % 2) for lane in range(32))
+    fixed = [Access(0x20, Space.SHARED, Kind.LOAD, 4, row)]
+    Trace.from_accesses(fixed, {"kernel": "two_rows"}).save(tmp_path / "trace-1.npz")
+    suggested = mcp_server.suggest(str(tmp_path), limit=1)
+    changed = mcp_server.whatif(str(tmp_path), 0, 256, pad_row_bytes=128, pad_bytes=4)
+    assert suggested["picked"]["trace"] == str(tmp_path / "trace-1.npz")
+    assert changed["picked"] == suggested["picked"]
+
+
+@pytest.mark.parametrize(("tool", "pc"), [("lanes", "0x121"), ("suggest", "0xa0")])
+def test_a_tool_given_a_wrong_pc_names_the_instructions_of_the_trace(tmp_path, tool, pc):
+    demos.transpose_trace().save(tmp_path / "t.npz")
+    _, result = call(tool, {"trace_path": str(tmp_path / "t.npz"), "pc": pc})
+    text = error_text(result)
+    assert f"access at pc {pc}" in text and "instructions are at 0x120" in text
+
+
 def test_lanes_tool_takes_a_recording_folder_and_shows_its_worst_line(tmp_path):
     folder = recording_folder(tmp_path)
     _, result = call("lanes", {"trace_path": str(folder)})
@@ -707,6 +729,14 @@ def test_a_relative_path_without_client_roots_names_the_folder_of_the_server(tmp
     _, result = call("compare", {"before_path": "t.npz", "after_path": "missing"})
     text = error_text(result)
     assert "missing" in text and str(tmp_path) in text and "absolute path" in text
+
+
+def test_a_missing_absolute_path_names_the_closest_folder_that_exists(tmp_path):
+    _, result = call("explain", {"trace_path": str(tmp_path / "run1" / "trace-0.npz")})
+    assert error_text(result) == (
+        f"no such file or folder: {tmp_path / 'run1' / 'trace-0.npz'}. The closest folder that "
+        f"exists is {tmp_path}."
+    )
 
 
 def test_lanes_tool_names_a_pc_that_is_no_number(tmp_path):

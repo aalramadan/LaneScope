@@ -228,6 +228,8 @@ class LayoutSearch:
     wavefronts_before: int = 0
     excessive_before: int = 0
     excessive_sectors_before: int = 0
+    # Whether the counts take in the accesses above the buffer, which some padding alters.
+    counts_above: bool = False
     screen: Screen | None = None
 
     def fewest_dependent(self, pcs: Collection[int]) -> tuple[int, int, Change | None]:
@@ -548,6 +550,7 @@ def _search(
         wavefronts_before=wavefronts_before,
         excessive_before=excessive_before,
         excessive_sectors_before=sectors[0],
+        counts_above=bool(shifted),
         screen=screen,
     )
 
@@ -622,6 +625,7 @@ def _with_split_layouts(
         suggestions=better,
         tried=search.tried + other.tried,
         dependent=tuple(dependent.values()),
+        counts_above=search.counts_above or other.counts_above,
     )
 
 

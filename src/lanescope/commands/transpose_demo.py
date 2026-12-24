@@ -10,12 +10,18 @@ from lanescope.model.counters import count_instructions, worst_first
 def add_parsers(commands: argparse._SubParsersAction) -> None:
     """Declare demo."""
     demo = commands.add_parser("demo", help="write and analyze the trace of a tiled transpose")
-    demo.add_argument("--out", type=pathlib.Path, default=pathlib.Path("transpose.npz"))
+    demo.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=pathlib.Path("transpose.npz"),
+        help="trace file to write, %(default)s by default",
+    )
     demo.set_defaults(run=_demo)
 
 
 def _demo(args: argparse.Namespace) -> int:
     trace = demos.transpose_trace()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     trace.save(args.out)
     print(f"wrote {args.out}")
     print()

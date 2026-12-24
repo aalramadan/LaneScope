@@ -31,6 +31,17 @@ def test_padding_of_a_float_tile_gives_one_extra_column():
     assert "__shared__ T tile[32][32 + 1];" in codes["Declaration"]
 
 
+@pytest.mark.parametrize(
+    ("size", "named"),
+    [(8, "an 8-byte type, such as double"), (16, "a 16-byte type, such as float4")],
+)
+def test_the_element_type_of_a_declaration_takes_the_right_article(size, named):
+    for change in (Padding(256, size), ColumnMajor(256, size, 16), XorSwizzle(3, 4, 5)):
+        codes = _codes(codegen.layout_change_code(TILE, change, size))
+        declared = [code for code in codes.values() if "// T is" in code]
+        assert declared and all(named in code for code in declared), change.describe()
+
+
 def test_padding_that_splits_elements_keeps_only_the_byte_form():
     found = codegen.layout_change_code(TILE, Padding(128, 4), 8)
     assert [form["label"] for form in found] == ["Byte offset o inside the buffer"]

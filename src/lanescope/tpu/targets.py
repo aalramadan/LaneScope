@@ -29,7 +29,10 @@ def parse_target(text: str, inputs: str = "inputs") -> Target:
     if not text.endswith(".py") and ":" in text:
         path, function = text.rsplit(":", 1)
     if not pathlib.Path(path).is_file():
-        raise ValueError(f"{path} is no file")
+        raise ValueError(
+            f"{path} is no file. Give FILE.py or FILE.py:FUNCTION, with the path from the folder "
+            "of the command"
+        )
     if not function.isidentifier() or not inputs.isidentifier():
         raise ValueError(f"{text} names no Python function")
     return Target(pathlib.Path(path), function, inputs)
@@ -49,7 +52,13 @@ def load(target: Target) -> tuple[Callable[..., Any], list[Any]]:
     spec.loader.exec_module(module)
     function = getattr(module, target.function, None)
     if not callable(function):
-        raise ValueError(f"{target.path} defines no function {target.function}")
+        own = [
+            key
+            for key, value in vars(module).items()
+            if inspect.isfunction(value) and value.__module__ == name
+        ]
+        found = f". Give one of its functions: {', '.join(own)}" if own else ""
+        raise ValueError(f"{target.path} defines no function {target.function}{found}")
     inputs = getattr(module, target.inputs, None)
     if callable(inputs):
         inputs = inputs()

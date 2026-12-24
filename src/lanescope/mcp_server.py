@@ -20,8 +20,9 @@ from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwi
 from lanescope.model.counters import count_instructions, worst_first
 from lanescope.recorder import capture
 from lanescope.summary import MAX_TRACES, UNITS, read_many, summarize_files, trace_files
+from lanescope.summary_text import missing_path, no_trace_files
 from lanescope.tpu import chips
-from lanescope.trace import Trace
+from lanescope.trace import Space, Trace
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
@@ -118,6 +119,7 @@ def lanes(trace_path: str, pc: str = "") -> str:
         if not counters:
             raise ValueError(f"{path} holds no memory access")
         address = counters[0].pc
+    trace_views.require_pc(trace, address)
     view = trace_reports.lanes(trace, address)
     if picked is not None:
         view = f"pc {address:#x} of {path}, the trace of the worst line in {trace_path}\n\n{view}"
@@ -154,8 +156,8 @@ def whatif(
     device, and registers (by_registers, null without a register count), the shared memory
     limit it stays under in limit_before and limit_after (default, opt-in, or beyond the
     opt-in), and a sentence to show. It is null for a trace without device facts. A
-    recording folder in trace_path stands for the trace of its worst line, which picked
-    names with the pc of that line.
+    recording folder in trace_path stands for the trace that suggest picks in it, the one
+    of its worst line that a layout change can fix, which picked names with its pc.
     """
     change: Change
     if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
@@ -179,7 +181,10 @@ def whatif(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
             "for a column layout"
         )
-    path, picked = _picked(trace_path)
+    path, picked = pathlib.Path(trace_path), None
+    if path.is_dir():
+        picked = worst_fixable_line(path)
+        path = pathlib.Path(picked["trace"])
     trace, resources = _load(path)
     return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources))
 
@@ -195,7 +200,8 @@ def suggest(
 ) -> dict:
     """Rank paddings, swizzles, and column layouts of a shared buffer.
 
-    Each change gives the excess wavefronts of the buffer and the excess global sectors of
+    Each change gives the excess wavefronts of the buffer, and with counts_above true also
+    those of the shared arrays above it, which some padding alters, and the excess global sectors of
     the cp.async copies that fill it, before and after the change, and its C++ forms in
     forms for elements of element_bytes bytes, by default the width that most accesses use.
     Give buffer_start and buffer_size for a known buffer. Otherwise the buffer is the range
@@ -221,11 +227,13 @@ def suggest(
     the best estimates that were counted in full and alone are listed; null otherwise.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
     whatif does, and in split_accesses the plain loads and stores whose alignment it
-    breaks, as whatif does. Among changes of equal counts, one that keeps every access
-    aligned ranks first, then one that keeps the launch. The
-    top-level launch gives the recorded launch as explain does, with limited_by naming the
-    limits of shared memory, threads, the device, registers, or the driver that set its
-    blocks per SM.
+    breaks, as whatif does. wide_accesses names the plain accesses of bytes bytes that the
+    compiler can split under the code of a swizzle or a column layout for narrower elements,
+    which then removes less than predicted; element_bytes of that size keeps them whole.
+    Among changes of equal counts, one that keeps every access aligned ranks first, then one
+    that keeps the launch. The top-level launch gives the recorded launch as explain does,
+    with limited_by naming the limits of shared memory, threads, the device, registers, or
+    the driver that set its blocks per SM.
     Both are null for a trace without device facts. same_launch lists only the changes that
     keep the blocks per SM and stay inside the limit, and launch_left_out counts the others.
     A recording folder in trace_path, without pc and buffer, stands for the trace of its
@@ -246,6 +254,8 @@ def suggest(
         picked = worst_fixable_line(path)
         path, pc = pathlib.Path(picked["trace"]), picked["pc"]
     trace, resources = _load(path)
+    if pc:
+        trace_views.require_pc(trace, _address(pc), Space.SHARED)
     return _with_picked(
         picked,
         trace_reports.suggest(
@@ -293,10 +303,10 @@ def summary(recording_path: str, limit: int = 20) -> dict:
         raise ValueError("limit must be zero or more")
     root = pathlib.Path(recording_path)
     if not root.exists():
-        raise ValueError(f"no such file or folder: {recording_path}")
+        raise ValueError(missing_path(recording_path))
     paths = trace_files(root, MAX_TRACES)
     if not paths:
-        raise ValueError(f"found no trace files in {recording_path}")
+        raise ValueError(no_trace_files(recording_path))
     data = summarize_files(paths, read_many(paths))
     kept = [
         line for unit in UNITS for line in [x for x in data["lines"] if x["unit"] == unit][:limit]
@@ -553,7 +563,10 @@ def _resolved(given: str, roots: list[pathlib.Path]) -> str:
     path = pathlib.Path(given).expanduser()
     if path.is_absolute():
         if not path.exists():
-            raise ValueError(f"no such file or folder: {given}")
+            closest = next(parent for parent in path.parents if parent.exists())
+            raise ValueError(
+                f"no such file or folder: {given}. The closest folder that exists is {closest}."
+            )
         return str(path)
     bases = roots or [pathlib.Path.cwd()]
     for base in bases:

@@ -152,6 +152,7 @@ test("a ranked fix reads as the object of a sentence with its effect", () => {
   assert.equal(format.fixName({ kind: "swizzle", bits: 5, base: 2, shift: 5 }), "swizzling the byte offsets with Swizzle<5,2,5>");
   const item = { excessive_before: 192, excessive_after: 64, extra_bytes: 0, excessive_sectors_before: 0, excessive_sectors_after: 0 };
   assert.equal(format.fixEffect(item), "removes 128 of the 192 extra passes on this buffer");
+  assert.equal(format.fixEffect(item, true), "removes 128 of the 192 extra passes on this buffer and the arrays above it");
   const padded = { ...item, excessive_after: 0, extra_bytes: 128, excessive_sectors_after: 8 };
   assert.equal(
     format.fixEffect(padded),
@@ -203,6 +204,7 @@ const SEARCH = {
   inferred: { pc: "0x120" },
   passed_over: [],
   split_pcs: [],
+  wide_accesses: null,
   dependent_instructions: [],
   ranks_dependent: false,
   data_dependent: false,
@@ -212,6 +214,13 @@ test("a search names the buffer it passed over in one line", () => {
   const answer = { ...SEARCH, passed_over: [{ start: 1040, size: 996, grown: false, removed: 432 }] };
   assert.deepEqual(format.searchFacts(answer), [
     "The smaller buffer at 0x410 of 996 B, which the instruction at 0x120 alone reaches, removes 432 excess wavefronts, against 3,968 in this one.",
+  ]);
+});
+
+test("a search names the wide accesses that its code can split", () => {
+  const answer = { ...SEARCH, wide_accesses: { pcs: ["0x20"], bytes: 16 } };
+  assert.deepEqual(format.searchFacts(answer), [
+    "The compiler can split the 16-byte accesses of the instruction at 0x20 under the code of a swizzle or a column layout for narrower elements, which then removes less than predicted. Code that moves whole 16-byte elements keeps them.",
   ]);
 });
 

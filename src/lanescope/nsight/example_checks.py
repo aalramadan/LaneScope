@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from lanescope.cuda.toolchain import Toolchain
 from lanescope.nsight.validate import SUMMARY, ValidationError, matched_counts, validate_program
+from lanescope.text_view import listed
 
 EXAMPLES_SUMMARY = "examples.md"
 
@@ -47,6 +48,12 @@ def validate_examples(
     An example whose modules are missing, or whose check stops, gets a line that says why.
     Returns the path of the summary.
     """
+    scripts = dict.fromkeys(check.script for check in EXAMPLE_CHECKS)
+    if absent := [script for script in scripts if not (folder / script).is_file()]:
+        raise ValueError(
+            f"{folder} lacks {listed(absent)}. --examples takes the examples folder of a "
+            "LaneScope checkout."
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = [f"# LaneScope validation of the examples in {folder}", ""]
     for check in EXAMPLE_CHECKS:

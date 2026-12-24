@@ -223,6 +223,23 @@ def test_table_marks_estimated_counts_with_one_footnote_per_kind(zero_fill_copy)
     assert re.search(r"0x0040</a> \+</td>", page)
 
 
+def test_table_marks_the_instructions_whose_conflicts_follow_the_input_values():
+    page = html_report.render_trace_report(demos.histogram_trace())
+    assert re.search(r"0x0170</a> \*</td>", page)
+    assert page.count('<p class="sub">* The conflicts of this instruction follow the values') == 1
+    assert "* The conflicts" not in html_report.render_trace_report(demos.transpose_trace())
+
+
+def test_the_report_shows_the_readable_name_of_a_mangled_kernel():
+    trace = demos.transpose_trace()
+    mangled = {"kernel": "_Z9transposeIfEvPT_"}
+    page = html_report.render_trace_report(
+        dataclasses.replace(trace, metadata=trace.metadata | mangled)
+    )
+    assert "<title>LaneScope report of transpose&lt;float&gt;</title>" in page
+    assert '<h1 title="void transpose&lt;float&gt;(float*)">transpose&lt;float&gt;</h1>' in page
+
+
 def test_the_excess_and_the_bank_conflicts_stay_in_view_at_a_width_of_1200_pixels(browser):
     trace = demos.transpose_trace()
     source = list(trace.metadata["source"])

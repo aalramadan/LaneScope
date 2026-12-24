@@ -37,7 +37,7 @@ def _padding_forms(
     found.append(
         _form(
             "Declaration",
-            f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
+            _element_comment(element_bytes)
             + _declaration(rows, f"{columns} + {extra}", rows, buffer, dynamic),
         )
     )
@@ -62,8 +62,7 @@ def _column_forms(
     found.append(
         _form(
             "Declaration",
-            f"// T is a {size}-byte type, such as {ELEMENT_TYPES[size]}.\n"
-            f"{_declaration(columns, str(rows), rows, buffer, dynamic)}\n"
+            _element_comment(size) + f"{_declaration(columns, str(rows), rows, buffer, dynamic)}\n"
             "tile[c][r]  // in place of tile[r][c]",
         )
     )
@@ -103,12 +102,18 @@ def _swizzle_forms(
         found.append(
             _form(
                 f"Rows of {columns} elements",
-                f"// T is a {element_bytes}-byte type, such as {ELEMENT_TYPES[element_bytes]}.\n"
-                f"{_declaration(rows, str(columns), rows, buffer, dynamic)}\n"
+                _element_comment(element_bytes)
+                + f"{_declaration(rows, str(columns), rows, buffer, dynamic)}\n"
                 f"tile[r][c ^ (r & {element_mask:#x})]",
             )
         )
     return found
+
+
+def _element_comment(size: int) -> str:
+    """Return the comment line that names the type of the elements of a declaration."""
+    article = "an" if size == 8 else "a"
+    return f"// T is {article} {size}-byte type, such as {ELEMENT_TYPES[size]}.\n"
 
 
 def _declaration(first: int, second: str, rows: int, buffer: Buffer, dynamic: bool) -> str:

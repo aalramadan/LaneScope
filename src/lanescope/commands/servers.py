@@ -28,7 +28,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--host", default="127.0.0.1", help="address to listen on, 0.0.0.0 inside a container"
     )
     window.add_argument(
-        "--port", type=argument_types.port, default=server.DEFAULT_PORT, help="port to listen on"
+        "--port",
+        type=argument_types.port,
+        default=server.DEFAULT_PORT,
+        help="port to listen on, %(default)s by default",
     )
     window.add_argument(
         "--allow-host",

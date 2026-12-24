@@ -15,12 +15,16 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--limit",
         type=argument_types.nonnegative_count,
         default=20,
-        help="most instructions to draw",
+        help="most instructions to draw, %(default)s by default",
     )
     report.set_defaults(run=_report)
 
 
 def _report(args: argparse.Namespace) -> int:
+    if args.out.is_dir():
+        raise ValueError(
+            f"{args.out} is a folder. -o takes the HTML file to write, such as report.html"
+        )
     path, _ = trace_views.pick_trace(args.trace, "report")
     trace = Trace.load(path)
     resources = kernel_times.trace_launch_resources(path, trace.metadata)

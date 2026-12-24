@@ -248,6 +248,27 @@ def page(browser, url):
 
 
 @pytest.fixture
+def held():
+    """Return a function that makes a server function wait until the test calls its release."""
+    releases = []
+
+    def wrap(function):
+        released = threading.Event()
+        releases.append(released.set)
+
+        def call(*args, **kwargs):
+            released.wait(30)
+            return function(*args, **kwargs)
+
+        call.release = released.set
+        return call
+
+    yield wrap
+    for release in releases:
+        release()
+
+
+@pytest.fixture
 def slow():
     """Return a function that wraps a server function to answer only after a delay."""
 

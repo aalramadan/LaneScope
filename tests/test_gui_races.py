@@ -30,27 +30,32 @@ def test_a_slow_access_of_a_left_instruction_never_lands(page, monkeypatch, slow
     assert title_matches_grid(page)
 
 
-def test_pattern_buttons_of_a_left_instruction_do_nothing(page, monkeypatch, slow):
-    monkeypatch.setattr(trace_reports, "access", slow(trace_reports.access, 0.6))
+def test_pattern_buttons_of_a_left_instruction_do_nothing(page, monkeypatch, held):
+    access = held(trace_reports.access)
+    monkeypatch.setattr(trace_reports, "access", access)
     page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()
     page.wait_for_timeout(150)
     # The buttons still show the patterns of 0x120 while the access of 0xa0 runs.
     page.locator("#patterns button").nth(1).click()
-    page.wait_for_timeout(1500)
+    access.release()
+    expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
+    page.wait_for_timeout(500)
     expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
     assert title_matches_grid(page)
     expect(page.locator("#fix-form")).to_be_hidden()
 
 
-def test_fix_controls_moved_while_an_instruction_loads_send_nothing(page, monkeypatch, slow):
+def test_fix_controls_moved_while_an_instruction_loads_send_nothing(page, monkeypatch, held):
     expect(page.locator("#suggestion-list li").first).to_be_visible()
     page.locator('input[name="kind"][value="padding"]').check(force=True)
     expect(page.locator("#result .hero .figure")).to_have_text("0")
     posts = []
     page.on("request", lambda request: request.method == "POST" and posts.append(request))
-    monkeypatch.setattr(trace_reports, "patterns", slow(trace_reports.patterns, 0.6))
+    patterns = held(trace_reports.patterns)
+    monkeypatch.setattr(trace_reports, "patterns", patterns)
     page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()
     page.locator("#pad-bytes").fill("8")
+    patterns.release()
     expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
     page.wait_for_timeout(500)
     assert posts == []
@@ -58,15 +63,17 @@ def test_fix_controls_moved_while_an_instruction_loads_send_nothing(page, monkey
     expect(page.locator("#code")).to_be_hidden()
 
 
-def test_a_prediction_from_before_a_trace_switch_never_lands(page, monkeypatch, slow):
+def test_a_prediction_from_before_a_trace_switch_never_lands(page, monkeypatch, held):
     expect(page.locator("#suggestion-list li").first).to_be_visible()
-    monkeypatch.setattr(trace_reports, "whatif", slow(trace_reports.whatif, 0.8))
+    whatif = held(trace_reports.whatif)
+    monkeypatch.setattr(trace_reports, "whatif", whatif)
     page.locator('input[name="kind"][value="padding"]').check(force=True)
     page.wait_for_timeout(200)
     # A trace without accesses starts no prediction of its own that could cover the old one.
     page.locator("#trace-select").select_option("0/empty.npz")
     expect(page.locator("#lanes-title")).to_have_text("No memory accesses")
-    page.wait_for_timeout(1200)
+    whatif.release()
+    page.wait_for_timeout(500)
     expect(page.locator("#result")).to_be_hidden()
 
 
@@ -167,53 +174,61 @@ def test_the_fix_panel_says_that_it_searches_the_buffer_of_a_new_instruction(
     expect(page.locator("#fix-note")).to_be_hidden()
 
 
-def test_none_drops_a_prediction_that_is_still_running(page, monkeypatch, slow):
-    monkeypatch.setattr(trace_reports, "whatif", slow(trace_reports.whatif, 0.8))
+def test_none_drops_a_prediction_that_is_still_running(page, monkeypatch, held):
+    whatif = held(trace_reports.whatif)
+    monkeypatch.setattr(trace_reports, "whatif", whatif)
     page.locator('input[name="kind"][value="padding"]').check(force=True)
     page.wait_for_timeout(200)
     page.locator('input[name="kind"][value="none"]').check(force=True)
-    page.wait_for_timeout(1200)
+    whatif.release()
+    page.wait_for_timeout(500)
     expect(page.locator("#result")).to_be_hidden()
     expect(page.locator("figure.grid")).to_have_count(1)
 
 
-def test_fix_controls_moved_while_a_shared_instruction_loads_send_nothing(page, monkeypatch, slow):
+def test_fix_controls_moved_while_a_shared_instruction_loads_send_nothing(page, monkeypatch, held):
     expect(page.locator("#suggestion-list li").first).to_be_visible()
     page.locator('input[name="kind"][value="padding"]').check(force=True)
     expect(page.locator("#result .hero .figure")).to_have_text("0")
     posts = []
     page.on("request", lambda request: request.method == "POST" and posts.append(request))
-    monkeypatch.setattr(trace_reports, "patterns", slow(trace_reports.patterns, 0.8))
+    patterns = held(trace_reports.patterns)
+    monkeypatch.setattr(trace_reports, "patterns", patterns)
     page.locator('#instruction-rows tr[data-key="0xb0/shared"]').click()
     page.locator("#pad-bytes").fill("8")
     page.wait_for_timeout(500)
     assert posts == []
+    patterns.release()
     expect(page.locator("#lanes-title")).to_have_text("0xb0, line 5")
 
 
-def test_a_ranked_fix_clicked_while_an_instruction_loads_sends_nothing(page, monkeypatch, slow):
+def test_a_ranked_fix_clicked_while_an_instruction_loads_sends_nothing(page, monkeypatch, held):
     expect(page.locator("#suggestion-list li").first).to_be_visible()
     posts = []
     page.on("request", lambda request: request.method == "POST" and posts.append(request))
-    monkeypatch.setattr(trace_reports, "patterns", slow(trace_reports.patterns, 0.8))
+    patterns = held(trace_reports.patterns)
+    monkeypatch.setattr(trace_reports, "patterns", patterns)
     page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()
     page.locator("#suggestion-list button").first.click()
+    patterns.release()
     expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
     page.wait_for_timeout(300)
     assert posts == []
     expect(page.locator("#result")).to_be_hidden()
 
 
-def test_a_buffer_typed_while_an_instruction_loads_opens_nothing(page, monkeypatch, slow):
+def test_a_buffer_typed_while_an_instruction_loads_opens_nothing(page, monkeypatch, held):
     expect(page.locator("#suggestion-list li").first).to_be_visible()
-    monkeypatch.setattr(trace_reports, "patterns", slow(trace_reports.patterns, 0.4))
-    monkeypatch.setattr(gui, "_buffer_facts", slow(gui._buffer_facts, 1.2))
+    patterns, facts = held(trace_reports.patterns), held(gui._buffer_facts)
+    monkeypatch.setattr(trace_reports, "patterns", patterns)
+    monkeypatch.setattr(gui, "_buffer_facts", facts)
     page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()
     page.locator("#buffer-size").fill("2048")
     page.locator("#buffer-size").press("Enter")
-    # The check of the typed buffer answers once 0xa0 is on screen.
+    patterns.release()
     expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
-    page.wait_for_timeout(1500)
+    facts.release()
+    page.wait_for_timeout(500)
     expect(page.locator("#suggestions")).to_be_hidden()
     expect(page.locator("#result")).to_be_hidden()
 

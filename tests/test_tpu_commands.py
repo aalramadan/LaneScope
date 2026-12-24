@@ -27,6 +27,27 @@ def kernel(x):
 
 inputs = [jax.ShapeDtypeStruct((8, 128), jnp.float32)]
 """
+BRANCH_ON_FLAG = """
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+
+
+def heavy(x):
+    for _ in range(20):
+        x = jnp.tanh(x) * 1.5
+    return x
+
+
+def kernel(x, wanted=1.0):
+    def body(x_ref, o_ref):
+        o_ref[...] = jax.lax.cond(x_ref[0, 0] == wanted, heavy, jnp.abs, x_ref[...])
+
+    return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
+
+
+inputs = [jax.ShapeDtypeStruct((256, 512), jnp.float32)]
+"""
 needs_tpu_compiler = pytest.mark.skipif(
     any(importlib.util.find_spec(name) is None for name in ("jax", "libtpu")),
     reason="needs JAX and the TPU compiler, pip install 'lanescope[tpu]'",
@@ -41,10 +62,6 @@ def _installed(name):
 
 
 INSTALLED = {name: _installed(name) for name in ("jax", "jaxlib", "libtpu")}
-
-
-def _leftover_folders():
-    return set(pathlib.Path(tempfile.gettempdir()).glob("lanescope-tpu-*"))
 
 
 def test_tpu_without_an_action_prints_its_help(capsys):
@@ -76,8 +93,11 @@ def test_a_missing_tpu_compiler_names_the_install(monkeypatch, capsys):
 
 
 @needs_tpu_compiler
-def test_check_compiles_the_example_and_shows_its_buffers_and_lines(capsys, tmp_path):
-    before = _leftover_folders()
+def test_check_compiles_the_example_and_shows_its_buffers_and_lines(capsys, tmp_path, monkeypatch):
+    # Other tests compile in the shared temporary folder at the same time.
+    compiles = tmp_path / "compiles"
+    compiles.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(compiles))
 
     status = cli.main(
         ["tpu", "check", EXAMPLE, "--chip", "v6e", "--json", str(tmp_path / "r.json")]
@@ -92,7 +112,7 @@ def test_check_compiles_the_example_and_shows_its_buffers_and_lines(capsys, tmp_
     result = json.loads((tmp_path / "r.json").read_text())
     assert result["current"]["params"] == {"bm": 256, "bk": 512, "bn": 256}
     assert result["current"]["kernels"][0]["cycles"] > 0
-    assert _leftover_folders() == before
+    assert list(compiles.iterdir()) == []
 
 
 @needs_tpu_compiler
@@ -223,3 +243,20 @@ def test_v4_is_no_chip_since_libtpu_cannot_estimate_its_cycles(capsys):
     with pytest.raises(SystemExit):
         cli.main(["tpu", "check", EXAMPLE, "--chip", "v4"])
     assert "invalid choice: 'v4'" in capsys.readouterr().err
+
+
+@needs_tpu_compiler
+def test_check_names_a_branch_on_loaded_data_whose_work_the_estimate_leaves_out(tmp_path, capsys):
+    target = tmp_path / "branch_on_flag.py"
+    target.write_text(BRANCH_ON_FLAG)
+    cycles = {}
+    for wanted in ("1.0", "0.0"):
+        result = tmp_path / "result.json"
+        command = ["tpu", "check", str(target), "--set", f"wanted={wanted}", "--json", str(result)]
+        assert cli.main(command) == 0
+        current = json.loads(result.read_text())["current"]
+        cycles[wanted] = sum(kernel["cycles"] for kernel in current["kernels"])
+        assert [(d["kind"], d["line"]) for d in current["loaded_decisions"]] == [("branch", 15)]
+    assert "branch_on_flag.py:15, and a run on real data" in capsys.readouterr().out
+    # The estimate loads a zero, and only the second kernel then does its work.
+    assert cycles["0.0"] > cycles["1.0"]

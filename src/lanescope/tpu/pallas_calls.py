@@ -20,7 +20,7 @@ def traced_calls(call: Callable[..., Any], shapes: list[Any]) -> list[Any]:
             if equation.primitive.name == "pallas_call":
                 calls.append(equation)
             else:
-                pending.extend(_inner_jaxprs(equation.params.values()))
+                pending.extend(inner_jaxprs(equation.params.values()))
     return calls
 
 
@@ -78,9 +78,10 @@ def _limit(params: object) -> int | None:
     return getattr(params, "vmem_limit_bytes", None)
 
 
-def _inner_jaxprs(values: Iterable[object]) -> Iterator[Any]:
+def inner_jaxprs(values: Iterable[object]) -> Iterator[Any]:
+    """Yield the jaxprs among the parameters of an equation, such as the body of a loop."""
     for value in values:
         if isinstance(value, list | tuple):
-            yield from _inner_jaxprs(value)
+            yield from inner_jaxprs(value)
         elif hasattr(getattr(value, "jaxpr", value), "eqns"):
             yield getattr(value, "jaxpr", value)

@@ -19,14 +19,17 @@ PHYSICAL_OVERFLOW = (
 )
 
 
-def _variant(bm, cycles=None, spills=0, error="", limit=16 * chips.MIB, vmem=(), gaps=()):
+def _variant(
+    bm, cycles=None, spills=0, error="", limit=16 * chips.MIB, vmem=(), gaps=(), decisions=()
+):
     kernels = []
     if cycles is not None:
         kernels = [KernelDump("kernel.1", cycles, bundles=10, spill_stores=spills)]
     for index, size in enumerate(vmem):
         buffers = [VmemBuffer("scratch", "f32[8,128]", round(size * chips.MIB))]
         kernels.append(KernelDump(f"kernel.{index + 2}", 0, vmem=buffers))
-    return CompiledVariant({"bm": bm}, 1.0, error, limit, kernels, list(gaps))
+    loaded = [{"kind": kind, "path": "kernel.py", "line": line} for kind, line in decisions]
+    return CompiledVariant({"bm": bm}, 1.0, error, limit, kernels, list(gaps), loaded)
 
 
 def _scoped(size, limit):
@@ -238,6 +241,36 @@ def test_check_warns_of_a_grid_that_misses_part_of_an_array():
     text = reports.check_report(compiled, lines=5)
 
     assert f"The result may be wrong, since {GAP}." in text
+
+
+def test_check_names_the_branch_that_the_estimate_follows_with_a_zero():
+    text = reports.check_report(_compiled(_variant(256, 400, decisions=[("branch", 12)])), 8)
+
+    assert (
+        "The estimate takes each value that a kernel loads from memory as zero. Such a value"
+        " decides the branch at kernel.py:12, and a run on real data may take more or fewer"
+        " cycles.\n"
+    ) in text
+
+
+def test_suggest_names_the_decisions_of_every_setting_once_and_counts_the_rest():
+    first = _variant(256, 400, decisions=[("branch", 12), ("loop", 20)])
+    second = _variant(512, 200, decisions=[("branch", 12), ("branch", 31), ("loop", 44)])
+
+    text = reports.suggest_report(_compiled(first, second), ["bm"], top=10)
+
+    assert (
+        "Such values decide the branch at kernel.py:12, the branch at kernel.py:31, the loop at"
+        " kernel.py:44, and 1 more, and a run on real data"
+    ) in text
+    assert text.count("Such values decide") == 1
+
+
+def test_a_kernel_without_a_decision_on_loaded_values_gets_no_note():
+    compiled = _compiled(_variant(256, 400), _variant(512, 200))
+
+    assert "loads from memory" not in reports.check_report(compiled, 8)
+    assert "loads from memory" not in reports.suggest_report(compiled, ["bm"], top=10)
 
 
 def test_time_marks_the_outputs_that_differ_from_the_current_setting():

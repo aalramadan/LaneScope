@@ -14,12 +14,8 @@ _NO_WORD = np.uint64(np.iinfo(np.uint64).max)
 # Rows counted in one NumPy pass, which bounds the memory of the word arrays of 16-byte rows.
 _CHUNK_ROWS = 4096
 # The lanes that one bank phase serves: the whole warp, half-warps for 8 bytes, and quarters
-# for 16 bytes, as the groups of a shared store or a narrow load in shared_memory.
+# for 16 bytes, as the groups of a shared store, atomic, or narrow load in shared_memory.
 _GROUP_LANES = {width: len(groups[0]) for width, groups in shared_memory._GROUPS.items()}
-_ATOMIC_GROUP_LANES = {
-    width: WARP_SIZE if width <= WORD_BYTES else len(shared_memory._HALF_WARPS[0])
-    for width in WIDTHS
-}
 # The lanes of each span inside which a load of 8 or 16 bytes merges its groups into one.
 _SPAN_LANES = {width: len(spans[0]) for width, spans in shared_memory._MERGE_SPANS.items()}
 _MATRIX_LANES = len(shared_memory._QUARTERS[0])
@@ -227,11 +223,8 @@ class RowShapes:
         other than an increment.
         """
         width = self.width.astype(np.int64)
-        plain, atomic = (
-            np.array([lanes.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
-            for lanes in (_GROUP_LANES, _ATOMIC_GROUP_LANES)
-        )
-        lanes = np.select([self.matrix, self.atomic], [_MATRIX_LANES, atomic], plain)
+        plain = np.array([_GROUP_LANES.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
+        lanes = np.where(self.matrix, _MATRIX_LANES, plain)
         groups = _LANES[None, :] // lanes[:, None]
         moving = self.active & ~(
             self.matrix[:, None] & (_LANES // _MATRIX_LANES >= self.matrices[:, None])
@@ -440,11 +433,10 @@ def _bank_counts(
     # Phases serve each distinct word of a bank once, but a shared atomic serves every lane,
     # unless it is an increment.
     found = np.zeros((4, width.size), dtype=np.int64)
-    lanes = _ATOMIC_GROUP_LANES if atomic else _GROUP_LANES
     distinct = not atomic or increment
     for size in np.unique(width).tolist():
         at = np.flatnonzero(width == size)
-        passes = _bank_passes(addresses[at], active[at], size, lanes[size], distinct)
+        passes = _bank_passes(addresses[at], active[at], size, _GROUP_LANES[size], distinct)
         achieved = passes.sum(axis=1)
         needed = -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES)
         found[0, at] = achieved
@@ -546,7 +538,8 @@ def _load_counts(
         conflicts = np.where(merged, 0, np.maximum(per_span - 1, 0).sum(axis=2)).sum(axis=1)
         if size == async_copy.ROW_BYTES and not full_warp:
             broadcast = _broadcast(lanes, on)
-            achieved = np.where(broadcast, 1, achieved)
+            turns = -(-on.sum(axis=1) // shared_memory._BROADCAST_LANES)
+            achieved = np.where(broadcast, turns, achieved)
             conflicts = np.where(broadcast, 0, conflicts)
         needed = -(-on.sum(axis=1) * size // WAVEFRONT_BYTES)
         found[0, at] = achieved
@@ -633,12 +626,9 @@ def _strict(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
 
 
 def _broadcast(addresses: np.ndarray, active: np.ndarray) -> np.ndarray:
-    # A 16-byte load whose active lanes read one address fits one wavefront for the whole
-    # warp up to a number of slots.
     lowest = np.where(active, addresses, _NO_WORD).min(axis=1)
     highest = np.where(active, addresses, np.uint64(0)).max(axis=1)
-    slots = _block_slots(addresses, active).sum(axis=1)
-    return (lowest == highest) & (slots <= shared_memory._BROADCAST_SLOTS)
+    return lowest == highest
 
 
 def _sector_counts(addresses: np.ndarray, active: np.ndarray, width: np.ndarray) -> np.ndarray:
@@ -661,38 +651,38 @@ def _through_l1_counts(
     sourced: np.ndarray,
     zero_pass: bool,
 ) -> np.ndarray:
-    # As shared_memory._async_copy through L1: the lanes that read one global line write
-    # together, in turns that keep equal reads apart, and a bank serves every lane.
+    # As shared_memory._async_copy through L1: each lane goes one wavefront after the last
+    # earlier lane of its group that reads or writes one of its two places in a line.
     joins = (width == async_copy.ROW_BYTES) & (active & sourced).any(axis=1) & (not zero_pass)
-    joining = active & ~sourced & joins[:, None]
-    readers = active & ~joining
+    readers = active & (sourced | ~joins[:, None])
     reads = np.where(sourced, sources, width.astype(np.uint64)[:, None] * _LANE_NUMBERS)
-    same = (reads[:, :, None] == reads[:, None, :]) & readers[:, None, :] & _EARLIER
-    turns = same.sum(axis=2).astype(np.uint64)
-    nearest, near = _nearest_lanes(active & sourced)
-    line_shift = np.uint64(6)
-    keys = np.where(
-        readers,
-        reads // np.uint64(WAVEFRONT_BYTES) << line_shift | turns << np.uint64(1),
-        np.where(
-            near,
-            np.take_along_axis(sources, nearest, axis=1) // np.uint64(WAVEFRONT_BYTES)
-            << line_shift,
-            _LANE_NUMBERS // np.uint64(_EIGHT) << line_shift | np.uint64(1),
-        ),
-    )
     found = np.zeros((4, width.size), dtype=np.int64)
     for size in np.unique(width).tolist():
         at = np.flatnonzero(width == size)
-        unit = max(size, WORD_BYTES)
-        units = addresses[at] // np.uint64(unit) % np.uint64(WAVEFRONT_BYTES // unit)
-        achieved, conflicts, phases = _unit_passes(
-            keys[at], active[at], units, WAVEFRONT_BYTES // unit
+        unit = np.uint64(max(size, WORD_BYTES))
+        froms, tos = (
+            (side[at] % np.uint64(WAVEFRONT_BYTES) // unit).astype(np.intp)
+            for side in (reads, addresses)
         )
-        needed = -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES)
-        found[0, at] = achieved
-        found[1, at] = np.minimum(needed, phases)
-        found[3, at] = conflicts
+        every = np.arange(at.size)
+        for first in range(0, WARP_SIZE, _GROUP_LANES[size]):
+            # The last turn at each place that the lanes read and at each that they write.
+            read, written = np.zeros((2, at.size, BANKS), dtype=np.int64)
+            for lane in range(first, first + _GROUP_LANES[size]):
+                on, reading = active[at, lane], readers[at, lane]
+                source, target = froms[:, lane], tos[:, lane]
+                before = np.maximum(
+                    np.where(reading, read[every, source], 0), written[every, target]
+                )
+                read[every, source] = np.where(reading, before + 1, read[every, source])
+                written[every, target] = np.where(on, before + 1, written[every, target])
+            turns = written.max(axis=1)
+            found[0, at] += turns
+            found[1, at] += turns > 0
+            found[3, at] += np.maximum(turns - 1, 0)
+        found[1, at] = np.minimum(
+            -(-active[at].sum(axis=1) * size // WAVEFRONT_BYTES), found[1, at]
+        )
     found[2] = np.maximum(found[0] - found[1], 0)
     return found
 

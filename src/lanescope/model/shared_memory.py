@@ -25,9 +25,9 @@ _SLOT_LIMIT = 2
 # On the RTX 4060, an active lane 31 makes the first half-warp of a 16-byte load merge
 # only under strict pairing.
 _LAST_LANE = WARP_SIZE - 1
-# A 16-byte load whose active lanes read one address fits one wavefront for the
-# whole warp up to this many slots.
-_BROADCAST_SLOTS = 8
+# A 16-byte load whose active lanes read one address takes a wavefront for each this many
+# lanes, wherever they lie in the warp.
+_BROADCAST_LANES = 16
 
 # Lane i pairs with lane i XOR 1 in the pattern a,a,b,b and with lane i XOR 2 in
 # the pattern a,b,a,b. Two paired lanes take one slot of a merged wavefront.
@@ -53,9 +53,6 @@ _INCREMENT_SUFFIX = ".POPC.INC"
 # The compare-and-swap of the loop of an atomic that the GPU lacks, such as atomicAdd on floats,
 # serves one 128-byte line of its words per wavefront, as measured on an RTX 5070.
 _SPIN_SUFFIX = ".CAST.SPIN"
-# A 64-bit shared atomic serves each half-warp in passes of its own, as measured on an
-# RTX 5070. A 32-bit one serves the whole warp together.
-_HALF_WARPS = (tuple(range(16)), tuple(range(16, 32)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,11 +61,13 @@ class Phase:
 
     lanes: tuple[int, ...]
     bank_words: tuple[tuple[int, ...], ...]
+    # The turns of the lanes of a cp.async through L1, which its global side may add to.
+    turns: int = 1
 
     @functools.cached_property
     def wavefronts(self) -> int:
-        """Return the most words that one bank serves in this phase."""
-        return max(len(words) for words in self.bank_words)
+        """Return the most words that one bank serves in this phase, or its turns if more."""
+        return max(self.turns, *map(len, self.bank_words))
 
     @property
     def worst_bank(self) -> int:
@@ -165,7 +164,7 @@ def assumes_sources(
 
     A lane that fills zeros has no recorded address. Without a zero pass, a 16-byte copy
     that bypasses L1 gives it the address that the layout of the data lanes suggests.
-    Through L1, it reads width * lane unless it joins the line of a data lane among its eight.
+    Through L1, it reads width * lane unless it writes with the lanes that read.
     """
     if opcode.split(".")[0] != _ASYNC_COPY_OPCODE:
         return False
@@ -227,42 +226,36 @@ def _async_copy(
 ) -> SharedAccess:
     if width == 16 and bypass:
         return _async_copy_rows(addresses, sources, zero_pass)
-    # Through L1, a copy writes the lanes that read one global line together, each lane on
-    # its own. A bank serves one lane per wavefront, also when lanes share an address, and
-    # lanes that read the same bytes take turns.
+    # Through L1, each lane goes one wavefront after the last earlier lane of its group that
+    # reads the same place of a global line or writes the same place of a shared line.
     active = _active(addresses, _ALL_LANES)
     zeros = _joining_zeros(active, width, sources, zero_pass)
-    reads = {
-        lane: width * lane if (source := sources[lane]) is None else source
-        for lane in active
-        if lane not in zeros
-    }
-    lines: dict[tuple[str, int], list[list[int]]] = {}
-    for lane in active:
-        if lane in zeros:
-            # A lane that fills zeros reads no bytes and joins the first turn of its line.
-            lines.setdefault(_line_of(lane, active, zeros, sources), [[]])[0].append(lane)
+    unit = max(width, WORD_BYTES)
+    phases = []
+    for group in _GROUPS[width]:
+        if not (lanes := _active(addresses, group)):
             continue
-        address = reads[lane]
-        turns = lines.setdefault(("line", address // WAVEFRONT_BYTES), [])
-        free = next((turn for turn in turns if address not in map(reads.get, turn)), None)
-        if free is None:
-            free = []
-            turns.append(free)
-        free.append(lane)
-    phases = [
-        _lane_phase(addresses, tuple(sorted(turn)), width)
-        for turns in lines.values()
-        for turn in turns
-    ]
+        turns: dict[tuple[str, int], int] = {}
+        for lane in lanes:
+            address, source = addresses[lane], sources[lane]
+            assert address is not None
+            places = [("to", address % WAVEFRONT_BYTES // unit)]
+            # A lane that fills zeros reads no bytes.
+            if lane not in zeros:
+                read = width * lane if source is None else source
+                places.append(("from", read % WAVEFRONT_BYTES // unit))
+            turn = 1 + max(turns.get(place, 0) for place in places)
+            turns.update(dict.fromkeys(places, turn))
+        phase = _lane_phase(addresses, lanes, width)
+        phases.append(dataclasses.replace(phase, turns=max(turns.values())))
     return _with_ideal(addresses, width, tuple(phases))
 
 
 def _joining_zeros(
     active: tuple[int, ...], width: int, sources: tuple[int | None, ...], zero_pass: bool
 ) -> set[int]:
-    # Without a zero pass, a 16-byte lane that fills zeros through L1 writes with the lanes of
-    # the nearest data lane among its eight, or with its eight when none of them reads.
+    # Without a zero pass, a 16-byte lane that fills zeros through L1 writes with the lanes
+    # that read.
     zeros = {lane for lane in active if sources[lane] is None}
     if zero_pass or width != async_copy.ROW_BYTES or len(zeros) == len(active):
         return set()
@@ -355,9 +348,10 @@ def _atomic(
     addresses: tuple[int | None, ...], width: int, swap: bool, increment: bool
 ) -> SharedAccess:
     # Lanes that hit one word still take a turn each, except in an increment.
-    # A compare-and-swap takes two passes.
+    # A compare-and-swap takes two passes. As measured on an RTX 5070, the lanes of the
+    # whole warp, of a half-warp for 8 bytes, and of a quarter for 16 bytes share a pass.
     lanes = _active(addresses, _ALL_LANES)
-    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
+    groups = [_active(addresses, group) for group in _GROUPS[width]]
     phase = _phase if increment else _lane_phase
     phases = tuple(phase(addresses, group, width) for group in groups if group)
     passes = 2 if swap else 1
@@ -369,7 +363,7 @@ def _atomic(
 def _spin_swap(addresses: tuple[int | None, ...], width: int) -> SharedAccess:
     # Each line of the words of a group of lanes takes a wavefront in each of two passes.
     lanes = _active(addresses, _ALL_LANES)
-    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALF_WARPS)
+    groups = (lanes,) if width <= 4 else tuple(_active(addresses, half) for half in _HALVES)
     phases = tuple(
         _phase(addresses, line, width) for group in groups for line in _line_lanes(addresses, group)
     )
@@ -443,8 +437,9 @@ def _merge(
     if full_warp:
         return _merge_full_warp(addresses, width)
     active = {address for address in addresses if address is not None}
-    if width == 16 and len(active) == 1 and _slots(addresses, _ALL_LANES) <= _BROADCAST_SLOTS:
-        return (_ALL_LANES,), True
+    if width == 16 and len(active) == 1:
+        few = len(_active(addresses, _ALL_LANES)) <= _BROADCAST_LANES
+        return (_ALL_LANES,) if few else _HALVES, True
     groups: list[tuple[int, ...]] = []
     paired = False
     for span in _MERGE_SPANS[width]:

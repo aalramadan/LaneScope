@@ -384,6 +384,23 @@ def test_spin_loads_leave_out_a_guarded_compare_and_swap_and_a_load_of_another_w
     assert line_info.spin_loads(listing) == {"k": {}}
 
 
+# The loop of a shared atomicAdd on a double for sm_120, as nvcc 13.2 compiles it with -O0.
+UNOPTIMIZED_SPIN_LISTING = """
+.text.k:
+.L_x_2:
+        /*0a40*/                   LDS.64 R4, [R21];
+        /*0a50*/                   MOV.64 R4, R4;
+        /*0a60*/                   DADD R6, R4, R22;
+        /*0a70*/                   MOV.64 R6, R6;
+        /*0a80*/                   ATOMS.CAST.SPIN.64 P0, [R21], R4, R6;
+        /*0a90*/              @!P0 BRA `(.L_x_2);
+"""
+
+
+def test_spin_loads_pair_the_loop_of_an_unoptimized_kernel_that_moves_its_word_onto_itself():
+    assert line_info.spin_loads(UNOPTIMIZED_SPIN_LISTING) == {"k": {0xA80: 0xA40}}
+
+
 # Cut from the CUB merge sort of CCCL 3.7.0 for sm_120, with /opt/cccl for its folder.
 MERGE_SORT_LISTING = (pathlib.Path(__file__).parent / "data" / "merge_sort_listing.txt").read_text()
 MERGE_SORT_KERNEL = "/opt/cccl/cub/cub/device/dispatch/kernels/kernel_merge_sort.cuh"

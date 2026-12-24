@@ -142,7 +142,12 @@ def spin_loads(listing: str) -> dict[str, dict[int, int]]:
                 )
             elif opcode.split(".")[0] in CONTROL_OPCODES or opcode.startswith("LDS"):
                 load = None
-            elif load and _registers(operands[0], _size(opcode)) & load.registers:
+            elif (
+                load
+                and _registers(operands[0], _size(opcode)) & load.registers
+                # A build with -O0 moves the loaded value onto its own register.
+                and not (opcode.startswith("MOV") and operands[1:] == operands[:1])
+            ):
                 load = None
     return functions
 

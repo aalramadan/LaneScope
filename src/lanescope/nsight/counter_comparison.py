@@ -61,6 +61,8 @@ class KernelCounters:
     # The recorder names a kernel by its mangled name, which a C++ kernel has apart from
     # the name that Nsight Compute shows.
     mangled: str = ""
+    # The offset of each function that the launch may run, one of which is the kernel.
+    function_starts: tuple[int, ...] = (0,)
 
     def quantity(self, name: str) -> tuple[str | None, dict[int, float]]:
         """Return the metric used for a quantity and its value per instruction offset."""
@@ -154,6 +156,7 @@ def compare_launch_counters(
     """
     ours = lanescope_counts(trace)
     timing = timing_dependent_offsets(trace)
+    counters = _from_kernel_start(counters, ours)
     aligned = align_instruction_offsets(sorted(ours), counters)
     name = counters.mangled or counters.kernel
     rows = []
@@ -225,6 +228,26 @@ def align_instruction_offsets(offsets: list[int], counters: KernelCounters) -> d
     return dict(zip(offsets, theirs, strict=True))
 
 
+def _from_kernel_start(counters: KernelCounters, offsets: Iterable[int]) -> KernelCounters:
+    # A device function that nvcc keeps out of line, as in a build with -G, may lie below the
+    # kernel. The report names no function, but the offsets of the trace fit the kernel alone.
+    theirs = set(_offsets(counters))
+    start = max(
+        counters.function_starts, key=lambda start: sum(o + start in theirs for o in offsets)
+    )
+    if not start:
+        return counters
+    return dataclasses.replace(
+        counters,
+        metrics={
+            name: {offset - start: value for offset, value in values.items()}
+            for name, values in counters.metrics.items()
+        },
+        sass={offset - start: text for offset, text in counters.sass.items()},
+        function_starts=tuple(found - start for found in counters.function_starts),
+    )
+
+
 def _offsets(counters: KernelCounters) -> list[int]:
     return sorted({o for quantity in QUANTITIES for o in counters.quantity(quantity)[1]})
 
@@ -257,7 +280,8 @@ def dump_source_counters(kernels: list[KernelCounters], path: pathlib.Path) -> N
 
 
 def _kernel_counters(action) -> KernelCounters:
-    start = _kernel_start(action)
+    starts = _function_starts(action)
+    start = starts[0] if starts else None
     metrics: dict[str, dict[int, float]] = {}
     for name in action.metric_names():
         metric = action.metric_by_name(name)
@@ -283,15 +307,16 @@ def _kernel_counters(action) -> KernelCounters:
         },
         sass={pc - start: action.sass_by_pc(pc) for pc in pcs},
         mangled=action.name(mangled) if mangled is not None else "",
+        function_starts=tuple(found - start for found in starts) or (0,),
     )
 
 
-def _kernel_start(action) -> int | None:
-    # The address of the kernel, from which the recorder counts its offsets as well.
+def _function_starts(action) -> list[int]:
+    # The addresses of the kernel and of the device functions that the compiler kept apart.
     metric = action.metric_by_name("launch__function_pcs")
-    if metric is None or not metric.num_instances():
-        return None
-    return min(metric.as_uint64(i) for i in range(metric.num_instances()))
+    if metric is None:
+        return []
+    return sorted(metric.as_uint64(i) for i in range(metric.num_instances()))
 
 
 def _matches(metric: str, required: tuple[str, ...], forbidden: tuple[str, ...]) -> bool:

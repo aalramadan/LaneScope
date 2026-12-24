@@ -2,9 +2,16 @@
 
 #include <cxxabi.h>
 #include <elf.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -13,16 +20,105 @@
 
 namespace lanescope {
 
-// Return whether a mangled kernel name, or its C++ form, holds `text`.
-inline bool NameHolds(std::string_view name, const std::string& text) {
-    if (name.find(text) != std::string_view::npos) {
-        return true;
+// Return the output lines of a program that reads `names`, one per line, or none if it fails.
+// The files in place of pipes keep the two sides from waiting for each other. The program runs
+// without LD_PRELOAD, which would load the recorder into it.
+inline std::vector<std::string> ProgramLines(const std::vector<const char*>& command,
+                                             const std::vector<std::string>& names) {
+    std::vector<std::string> lines;
+    FILE* given = std::tmpfile();
+    FILE* taken = std::tmpfile();
+    if (given != nullptr && taken != nullptr) {
+        for (const std::string& name : names) {
+            std::fprintf(given, "%s\n", name.c_str());
+        }
+        std::fflush(given);
+        std::rewind(given);
+        std::vector<char*> arguments;
+        for (const char* argument : command) {
+            arguments.push_back(const_cast<char*>(argument));
+        }
+        arguments.push_back(nullptr);
+        std::vector<char*> variables;
+        for (char** variable = environ; *variable != nullptr; ++variable) {
+            if (std::strncmp(*variable, "LD_PRELOAD=", 11) != 0) {
+                variables.push_back(*variable);
+            }
+        }
+        variables.push_back(nullptr);
+        posix_spawn_file_actions_t files;
+        posix_spawn_file_actions_init(&files);
+        posix_spawn_file_actions_adddup2(&files, fileno(given), STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&files, fileno(taken), STDOUT_FILENO);
+        posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        pid_t child = 0;
+        int status = -1;
+        if (posix_spawnp(&child, arguments[0], &files, nullptr, arguments.data(), variables.data()) == 0) {
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+            }
+        }
+        posix_spawn_file_actions_destroy(&files);
+        if (status == 0) {
+            std::rewind(taken);
+            std::string line;
+            for (int c = std::fgetc(taken); c != EOF; c = std::fgetc(taken)) {
+                if (c == '\n') {
+                    lines.push_back(line);
+                    line.clear();
+                } else {
+                    line += static_cast<char>(c);
+                }
+            }
+        }
     }
-    int status = 0;
-    char* readable = abi::__cxa_demangle(std::string(name).c_str(), nullptr, nullptr, &status);
-    const bool holds = status == 0 && std::string_view(readable).find(text) != std::string_view::npos;
-    std::free(readable);
-    return holds;
+    for (FILE* file : {given, taken}) {
+        if (file != nullptr) {
+            std::fclose(file);
+        }
+    }
+    return lines.size() == names.size() ? lines : std::vector<std::string>();
+}
+
+// Return whether the C++ form of one of the mangled names holds `text`, read by the first
+// demangler of the machine that knows it. __cxa_demangle of GCC gives up on names longer than
+// 1,024 characters, as c++filt does without its option.
+inline bool LongNameHolds(const std::vector<std::string>& names, const std::string& text) {
+    static const std::vector<const char*> kDemanglers[] = {
+        {"c++filt", "--no-recursion-limit"}, {"llvm-cxxfilt"}, {"cu++filt"}};
+    for (const auto& command : kDemanglers) {
+        const std::vector<std::string> lines = ProgramLines(command, names);
+        if (!lines.empty() && lines[0].compare(0, 2, "_Z") != 0) {
+            return std::any_of(lines.begin(), lines.end(), [&](const std::string& line) {
+                return line.find(text) != std::string::npos;
+            });
+        }
+    }
+    return false;
+}
+
+// Return whether one of the mangled kernel names, or its C++ form, holds `text`.
+inline bool AnyNameHolds(const std::vector<std::string>& names, const std::string& text) {
+    std::vector<std::string> refused;
+    for (const std::string& name : names) {
+        if (name.find(text) != std::string::npos) {
+            return true;
+        }
+        int status = 0;
+        char* readable = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+        const bool holds = status == 0 && std::string_view(readable).find(text) != std::string_view::npos;
+        std::free(readable);
+        if (holds) {
+            return true;
+        }
+        if (status != 0 && name.compare(0, 2, "_Z") == 0) {
+            refused.push_back(name);
+        }
+    }
+    return !refused.empty() && LongNameHolds(refused, text);
+}
+
+inline bool NameHolds(std::string_view name, const std::string& text) {
+    return AnyNameHolds({std::string(name)}, text);
 }
 
 // Call `visit` with the name of each function of an ELF cubin. Returns false for a cubin that
@@ -73,11 +169,10 @@ bool ForEachFunctionName(const void* cubin, size_t size, Visit visit) {
 // Return whether the name of a function in an ELF cubin, or its C++ form, holds `text`. A
 // cubin that the search cannot read counts as one that holds it, which keeps its module patched.
 inline bool NamesFunction(const void* cubin, size_t size, const std::string& text) {
-    bool found = false;
-    const bool walked = ForEachFunctionName(cubin, size, [&](std::string_view name) {
-        found = found || NameHolds(name, text);
-    });
-    return found || !walked;
+    std::vector<std::string> names;
+    const bool walked =
+        ForEachFunctionName(cubin, size, [&](std::string_view name) { names.emplace_back(name); });
+    return !walked || AnyNameHolds(names, text);
 }
 
 }  // namespace lanescope

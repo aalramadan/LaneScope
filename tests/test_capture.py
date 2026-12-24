@@ -426,6 +426,73 @@ def test_import_pairs_each_launch_with_the_module_of_its_own_process(tmp_path, m
     assert all(Trace.load(path).metadata["listing"] for path in paths)
 
 
+def test_import_gives_the_facts_of_each_trace_that_its_report_needs(tmp_path):
+    write_launch(tmp_path, 0, [row(0x10, [0] * WARP_SIZE)], records=1, dropped=5, grid=[4, 2, 1])
+    (imported,) = capture.import_traces(tmp_path)
+    assert imported.trace == tmp_path / "trace-0.npz"
+    assert imported.launch == tmp_path / "launch-0.json"
+    assert imported.facts == capture.TraceFacts(
+        listing=False, lines=False, records=1, dropped=5, grid=(4, 2, 1)
+    )
+
+
+def test_import_warns_about_accesses_of_widths_without_a_rule_and_names_them(tmp_path):
+    lanes = [4 * lane for lane in range(WARP_SIZE)]
+    rows = [row(0x10, lanes), row(0x20, lanes, width=32), row(0x30, lanes, width=32)]
+    write_launch(tmp_path, 0, rows)
+    write_launch(tmp_path, 1, [row(0x10, lanes, width=64)])
+    with pytest.warns(UserWarning) as caught:
+        paths = capture.import_recording(tmp_path)
+    assert [len(Trace.load(path)) for path in paths] == [1, 0]
+    (message,) = [str(item.message) for item in caught]
+    assert message.startswith(
+        "3 accesses of 32 and 64 bytes in 2 launches have no counting rule in LaneScope"
+    )
+
+
+def test_import_marks_and_warns_about_a_source_edited_after_its_recording(tmp_path, monkeypatch):
+    source = tmp_path / "k.cu"
+    source.write_text("int a;\nint b;\nint c;\n")
+    write_launch(tmp_path, 0, [row(0x10, [0] * WARP_SIZE)], module=0)
+    cubin = tmp_path / "module-0.cubin"
+    cubin.write_bytes(b"cubin")
+    os.utime(cubin, (1_000_000, 1_000_000))
+    listing = f'.text.k:\n\t//## File "{source}", line 3\n        /*0010*/ LDS R0, [R1] ;\n'
+    monkeypatch.setattr(capture.line_info, "module_listing", lambda *_: listing)
+    with pytest.warns(UserWarning, match=f"{source} changed after the recording"):
+        (path,) = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    assert Trace.load(path).metadata["changed_sources"] == [str(source)]
+
+
+def test_import_leaves_unmarked_a_source_older_than_its_recording(tmp_path, monkeypatch):
+    source = tmp_path / "k.cu"
+    source.write_text("int a;\n")
+    os.utime(source, (1_000_000, 1_000_000))
+    write_launch(tmp_path, 0, [row(0x10, [0] * WARP_SIZE)], module=0)
+    (tmp_path / "module-0.cubin").write_bytes(b"cubin")
+    listing = f'.text.k:\n\t//## File "{source}", line 1\n        /*0010*/ LDS R0, [R1] ;\n'
+    monkeypatch.setattr(capture.line_info, "module_listing", lambda *_: listing)
+    (path,) = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    assert "changed_sources" not in Trace.load(path).metadata
+
+
+def test_prune_removes_the_launch_files_that_became_traces_alone(tmp_path):
+    write_process(tmp_path, 7, started=1, launches=["a", "b"])
+    process = tmp_path / "process-7"
+    (process / "launch-1.bin").write_bytes(b"cut")
+    with pytest.warns(UserWarning, match="ends inside a record"):
+        imported = capture.import_traces(tmp_path)
+    removed = capture.prune_launch_files(imported)
+    assert removed == 2
+    assert sorted(path.name for path in process.iterdir()) == [
+        "launch-1.bin",
+        "launch-1.json",
+        "module-0.cubin",
+        "process.json",
+    ]
+    assert (tmp_path / "trace-0.npz").is_file()
+
+
 def test_a_trace_says_when_the_listing_of_its_kernel_was_not_read(tmp_path):
     write_process(tmp_path, 1, started=1, launches=["a"])
     (path,) = capture.import_recording(tmp_path)
@@ -1330,6 +1397,213 @@ def test_recorder_counts_the_launch_limit_apart_for_kernels_of_one_name_in_two_m
     assert (manifest["seen"], manifest["saved"], manifest["beyond_limit"]) == (6, 4, 2)
 
 
+# Two copies of one kernel in two modules: the recorder takes the first two launches of the
+# first, and --kernel leaves the module of the second unpatched. The script prints how much
+# longer the later launches of the first take than those of the second. Where
+# FROM_LIBRARY holds, the first kernel comes from cuLibraryGetKernel, and cuFuncGetModule
+# refuses its handle.
+LATER_LAUNCHES_TIMED = (
+    COUNT_PRELUDE
+    + r"""
+import time
+
+driver = Driver()
+if FROM_LIBRARY:
+    source = SOURCE.replace("count_tile", "timed_rows")
+    options = [f"--gpu-architecture={driver.arch()}"]
+    cubin = nvrtc.compile_cuda(source, "k.cu", options, find_toolchain().nvrtc).cubin
+    library, recorded = ctypes.c_void_p(), ctypes.c_void_p()
+    call = driver._call_driver_function
+    call("cuLibraryLoadData", ctypes.byref(library), cubin, 0, None, None, 0, None, None)
+    call("cuLibraryGetKernel", ctypes.byref(recorded), library, b"timed_rows")
+else:
+    recorded = count_kernel(driver, "timed_rows")
+plain = count_kernel(driver, "plain_rows")
+out = driver.alloc(4 * 64)
+for _ in range(2):
+    launch(driver, recorded, out, 20000)
+driver._call_driver_function("cuCtxSynchronize")
+seconds = []
+for kernel in (recorded, plain, recorded, plain):
+    start = time.perf_counter()
+    for _ in range(20):
+        launch(driver, kernel, out, 20000)
+    driver._call_driver_function("cuCtxSynchronize")
+    seconds.append(time.perf_counter() - start)
+print("ratio", min(seconds[0::2]) / min(seconds[1::2]))
+driver.close()
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.parametrize("from_library", [False, True])
+def test_launches_past_the_launch_limit_run_as_fast_as_unrecorded_kernels(tmp_path, from_library):
+    script = LATER_LAUNCHES_TIMED.replace("FROM_LIBRARY", str(from_library))
+    traces, _, done = record_within(tmp_path, script, 300, kernel="timed_rows", launches=2)
+    assert done.returncode == 0, done.stderr
+    assert record_counts(traces) == [count_records(20000)] * 2
+    assert float(done.stdout.split()[-1]) < 3, done.stdout
+
+
+# The launches of two kernels of one module take turns, so the module goes without its patches
+# after the third launch of the first and needs them again for the second.
+ONE_MODULE_TWO_KERNELS = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+source = SOURCE + SOURCE.replace("count_tile", "other_tile")
+program = nvrtc.compile_cuda(source, "two.cu", options, find_toolchain().nvrtc)
+module = driver.load(program.cubin)
+first = driver.function(module, "count_tile")
+second = driver.function(module, "other_tile")
+out = driver.alloc(4 * 64)
+for kernel, iters in ((first, 1), (first, 2), (first, 3), (second, 4), (first, 5), (second, 6)):
+    launch(driver, kernel, out, iters)
+    driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_a_module_past_the_limit_of_one_kernel_records_the_next_launches_of_another(tmp_path):
+    traces, out_dir = record_script(tmp_path, ONE_MODULE_TWO_KERNELS, launches=2)
+    assert [(trace.metadata["kernel"], len(trace)) for trace in traces] == [
+        ("count_tile", count_records(1)),
+        ("count_tile", count_records(2)),
+        ("other_tile", count_records(4)),
+        ("other_tile", count_records(6)),
+    ]
+    manifest = recording_manifest(out_dir)
+    assert (manifest["saved"], manifest["beyond_limit"], manifest["without_patches"]) == (4, 2, 0)
+
+
+# Three threads each launch the kernels of a module in turn, always after launches of a kernel
+# past its limit that may still run, while a fourth thread loads modules. Every launch writes
+# to memory of its own, whose values show whether it ran whole.
+SWITCHES_WHILE_LAUNCHING = (
+    COUNT_PRELUDE
+    + r"""
+import numpy as np
+
+KERNELS = 12
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+library = find_toolchain().nvrtc
+names = [f"tile_{number}" for number in range(KERNELS)]
+source = "".join(SOURCE.replace("count_tile", name) for name in names)
+cubin = nvrtc.compile_cuda(source, "tiles.cu", options, library).cubin
+expected = np.array([sum((t + i) % 64 for i in range(500)) for t in range(64)], dtype=np.float32)
+wrong = []
+loading = True
+
+
+def launch_in_turn(stream, module, outs):
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    first, *others = [driver.function(module, name) for name in names]
+    slot = 0
+    for kernel in (first, first, *others):
+        for turn in (kernel, first, first, kernel, first):
+            launch(driver, turn, outs + 256 * slot, 500, stream)
+            slot += 1
+    driver._call_driver_function("cuStreamSynchronize", stream)
+
+
+def keep_loading():
+    driver._call_driver_function("cuCtxSetCurrent", driver._context)
+    for _ in range(100):
+        if loading:
+            driver.load(cubin)
+
+
+launches = 5 * (KERNELS + 1)
+work = []
+for _ in range(3):
+    stream = ctypes.c_void_p()
+    driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 0)
+    work.append((stream, driver.load(cubin), driver.alloc(256 * launches)))
+loader = threading.Thread(target=keep_loading)
+threads = [threading.Thread(target=launch_in_turn, args=item) for item in work]
+for thread in (loader, *threads):
+    thread.start()
+for thread in threads:
+    thread.join()
+loading = False
+loader.join()
+for _, _, outs in work:
+    values = np.frombuffer(driver.download(outs, 256 * launches), dtype=np.float32)
+    wrong.append(int((values.reshape(launches, 64) != expected).any(axis=1).sum()))
+print("wrong", *wrong)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_modules_lose_and_regain_their_patches_while_other_threads_launch_and_load(tmp_path):
+    traces, out_dir, done = record_within(
+        tmp_path, SWITCHES_WHILE_LAUNCHING, 240, launches=2, capacity=4096
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["wrong", "0", "0", "0"]
+    assert record_counts(traces) == [count_records(500)] * (3 * 12 * 2)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["unfinished"], manifest["without_patches"]) == ([], 0)
+
+
+# The third launch of count_tile is past its limit, which takes the patches off its module
+# before a graph launches the other kernel of the module. A second module loses its patches and
+# goes before the graph.
+GRAPH_AFTER_THE_LIMIT = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+source = SOURCE + SOURCE.replace("count_tile", "other_tile")
+module = driver.load(nvrtc.compile_cuda(source, "two.cu", options, find_toolchain().nvrtc).cubin)
+first, second = driver.function(module, "count_tile"), driver.function(module, "other_tile")
+out = driver.alloc(4 * 64)
+stream, graph, instance = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 1)
+for iters in (1, 2, 3, 4):
+    launch(driver, first, out, iters, stream)
+    driver._call_driver_function("cuStreamSynchronize", stream)
+unloaded = driver.load(nvrtc.compile_cuda(SOURCE, "one.cu", options, find_toolchain().nvrtc).cubin)
+for _ in range(4):
+    launch(driver, driver.function(unloaded, "count_tile"), out, 1, stream)
+    driver._call_driver_function("cuStreamSynchronize", stream)
+driver._call_driver_function("cuModuleUnload", unloaded)
+driver._call_driver_function("cuStreamBeginCapture_v2", stream, 0)
+launch(driver, second, out, 10, stream)
+driver._call_driver_function("cuStreamEndCapture", stream, ctypes.byref(graph))
+driver._call_driver_function("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
+for _ in range(2):
+    driver._call_driver_function("cuGraphLaunch", instance, stream)
+driver._call_driver_function("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_a_graph_records_a_kernel_whose_module_had_lost_its_patches(tmp_path):
+    traces, out_dir = record_script(tmp_path, GRAPH_AFTER_THE_LIMIT, launches=2)
+    assert record_counts(traces) == [count_records(iters) for iters in (1, 2, 1, 1, 10, 10)]
+    manifest = recording_manifest(out_dir)
+    assert (manifest["unfinished"], manifest["modules_without_patches"]) == ([], 0)
+
+
+@needs_gpu
+def test_recorder_reuses_one_slot_larger_than_its_pinned_limit(tmp_path):
+    # 4,194,304 records take 1.17 GB, above the 1 GiB that the recorder pins at most.
+    traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, capacity=1 << 22)
+    assert record_counts(traces) == [count_records(iters) for iters in range(1, 6)]
+    (process,) = out_dir.glob("process-*/process.json")
+    assert json.loads(process.read_text())["pinned_slots"] == 1
+
+
 @needs_gpu
 def test_recorder_names_the_kernels_it_saw_when_its_filter_matches_none(tmp_path):
     traces, out_dir = record_script(tmp_path, REPEATED_LAUNCHES, kernel="nothing")
@@ -1479,7 +1753,8 @@ for _ in range(20):
 
 # A second thread records launches while the main thread forks children that end through exit(),
 # which runs the exit handlers in each child. A child still alive after 5 s gets its stack read
-# by gdb, which the child allows, and the program prints how many hung inside the recorder.
+# by gdb, which the child allows. The program prints how many hung, how many of these hung inside
+# the recorder, and how many lost their exit status or the text in the buffer of the C library.
 FORK_WHILE_RECORDING = (
     COUNT_PRELUDE
     + r"""
@@ -1501,16 +1776,25 @@ def keep_launching():
 worker = threading.Thread(target=keep_launching)
 worker.start()
 time.sleep(0.5)
-hung = in_recorder = 0
+hung = in_recorder = lost = 0
 for _ in range(10):
+    reader, writer = os.pipe()
     child = os.fork()
     if child == 0:
-        ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1).value, 0, 0, 0)
-        sys.exit(0)
+        libc = ctypes.CDLL(None)
+        libc.prctl(0x59616D61, ctypes.c_ulong(-1).value, 0, 0, 0)
+        os.dup2(writer, 1)
+        libc.printf(b"buffered")
+        sys.exit(3)
+    os.close(writer)
     deadline = time.time() + 5
-    while time.time() < deadline and os.waitpid(child, os.WNOHANG) == (0, 0):
+    ended = (0, 0)
+    while time.time() < deadline and ended == (0, 0):
         time.sleep(0.01)
-    if time.time() >= deadline:
+        ended = os.waitpid(child, os.WNOHANG)
+    if ended != (0, 0):
+        lost += os.waitstatus_to_exitcode(ended[1]) != 3 or os.read(reader, 99) != b"buffered"
+    else:
         hung += 1
         stack = subprocess.run(
             ["gdb", "-q", "-batch", "-p", str(child), "-ex", "bt"],
@@ -1521,21 +1805,44 @@ for _ in range(10):
         os.waitpid(child, 0)
 running = False
 worker.join()
-print("hung", hung, "in_recorder", in_recorder)
+print("hung", hung, "in_recorder", in_recorder, "lost", lost)
 """
 )
 
 
 @needs_gpu
 @pytest.mark.skipif(shutil.which("gdb") is None, reason="gdb reads the stack of a hung child")
-def test_a_forked_child_that_exits_while_another_thread_records_never_waits_in_the_recorder(
+def test_a_forked_child_exits_with_its_status_and_output_while_another_thread_records(
     tmp_path,
 ):
     traces, _, done = record_within(tmp_path, FORK_WHILE_RECORDING, 600)
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split()[-2:] == ["in_recorder", "0"], done.stdout
+    assert done.stdout.split() == ["hung", "0", "in_recorder", "0", "lost", "0"]
     assert traces
     assert set(record_counts(traces)) == {count_records(200)}
+
+
+MANY_LAUNCHES = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernel = count_kernel(driver)
+out = driver.alloc(4 * 64)
+for _ in range(10_050):
+    launch(driver, kernel, out, 1)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.parametrize(("launches", "warnings"), [(0, 1), (10_040, 0)])
+def test_recorder_warns_once_about_many_launches_without_a_limit(tmp_path, launches, warnings):
+    _, _, done = record_within(tmp_path, MANY_LAUNCHES, 300, capacity=8, launches=launches)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.count("has recorded 10,000 launches") == warnings
+    assert ("--launches" in done.stderr) == bool(warnings)
 
 
 CPP_KERNEL_LAUNCH = (

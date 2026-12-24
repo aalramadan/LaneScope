@@ -108,10 +108,7 @@ def test_a_kernel_matches_by_any_part_of_its_cpp_name(names_function):
 
 
 @needs_compiler
-@pytest.mark.xfail(
-    strict=True,
-    reason="__cxa_demangle of GCC 16 gives up on mangled names longer than 1,024 characters",
-)
+@pytest.mark.skipif(shutil.which("c++filt") is None, reason="c++filt reads the long name")
 def test_a_kernel_with_a_name_of_thousands_of_characters_matches_by_its_cpp_name(tmp_path):
     source = tmp_path / "name_holds.cpp"
     source.write_text(NAME_HOLDS)
@@ -121,5 +118,14 @@ def test_a_kernel_with_a_name_of_thousands_of_characters_matches_by_its_cpp_name
     name = tmp_path / "name.txt"
     name.write_text(LONG_TEMPLATE)
     assert len(LONG_TEMPLATE) == 2_402
-    holds = subprocess.run([str(program), str(name), "long_template_kernel<float"], check=False)
-    assert holds.returncode == 0
+
+    def holds(text: str, **options) -> bool:
+        return (
+            subprocess.run([str(program), str(name), text], check=False, **options).returncode == 0
+        )
+
+    assert holds("long_template_kernel<float")
+    assert not holds("long_template_kernel<double")
+    # Without a demangler, the name matches by its mangled form alone.
+    assert not holds("long_template_kernel<float", env={"PATH": str(tmp_path)})
+    assert holds("long_template_kernelIf", env={"PATH": str(tmp_path)})

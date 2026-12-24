@@ -9,13 +9,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import typing
 import warnings
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
 import numpy as np
 
 from lanescope.cuda import install_extras, line_info
 from lanescope.recorder.build import RecorderBuild
+from lanescope.text_view import plural
 from lanescope.trace import WARP_SIZE, WIDTHS, Kind, Space, Trace
 
 RECORD_DTYPE = np.dtype(
@@ -54,8 +57,30 @@ ModuleLines = tuple[
     dict[str, dict[int, int]],
 ]
 TRACE_COLUMNS = tuple(field.name for field in dataclasses.fields(Trace) if field.name != "metadata")
-# The path of a saved trace, the module whose lines it took, and a warning about its launch.
-SavedTrace = tuple[pathlib.Path | None, pathlib.Path | None, str]
+
+
+class TraceFacts(typing.NamedTuple):
+    """What the report of an import reads of each trace, a small part of its metadata."""
+
+    listing: bool
+    lines: bool
+    records: int
+    dropped: int
+    grid: tuple[int, ...]
+    skipped_widths: dict[int, int] = {}
+    changed_sources: tuple[str, ...] = ()
+
+
+class ImportedTrace(typing.NamedTuple):
+    """A trace that an import wrote, with the launch description that it came from."""
+
+    trace: pathlib.Path
+    launch: pathlib.Path
+    facts: TraceFacts
+
+
+# A saved trace, the module whose lines it took, and a warning about its launch.
+SavedTrace = tuple[ImportedTrace | None, pathlib.Path | None, str]
 # The files that a recording and its import write, which the next recording replaces.
 RECORDING_FILE = re.compile(
     r"launch-\d+\.(json|bin)|module-\d+\.cubin|trace-\d+\.npz|recording\.json"
@@ -348,7 +373,9 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
     A PC outside the kernel, such as one of a device function that the compiler kept out
     of line, stays absolute.
     """
-    keep = (records["mask"] != 0) & np.isin(records["width"], WIDTHS)
+    ran = records["mask"] != 0
+    known = np.isin(records["width"], WIDTHS)
+    keep = ran & known
     kept = records if keep.all() else records[keep]
     base = int(info.get("function_pc", 0))
     end = base + int(info.get("function_size", 0)) if info.get("function_size") else 2**64
@@ -366,6 +393,11 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
         "skipped": int(len(records) - len(kept)),
         "pc_base": base if relative else 0,
     }
+    widths, counts = np.unique(records["width"][ran & ~known], return_counts=True)
+    if widths.size:
+        metadata["skipped_widths"] = {
+            str(width): count for width, count in zip(widths.tolist(), counts.tolist(), strict=True)
+        }
     metadata |= {key: info[key] for key in LAUNCH_FACTS if key in info}
     return Trace(
         pc=np.where(inside, kept["pc"] - np.uint64(base), kept["pc"]) if relative else kept["pc"],
@@ -384,7 +416,14 @@ def to_trace(info: dict, records: np.ndarray) -> Trace:
 def import_recording(
     out_dir: pathlib.Path, disassemblers: Sequence[pathlib.Path] = ()
 ) -> list[pathlib.Path]:
-    """Write trace-<n>.npz into a recording for each of its launch files and return their paths.
+    """Write trace-<n>.npz into a recording for each of its launch files and return their paths."""
+    return [imported.trace for imported in import_traces(out_dir, disassemblers)]
+
+
+def import_traces(
+    out_dir: pathlib.Path, disassemblers: Sequence[pathlib.Path] = ()
+) -> list[ImportedTrace]:
+    """Write trace-<n>.npz into a recording for each of its launch files and return their facts.
 
     The traces number the launches of all processes in turn. With nvdisasm among the
     disassemblers, each trace also maps its PCs to the source lines of its kernel. A
@@ -433,7 +472,48 @@ def import_recording(
                 f"toolkit on PATH, lanescope import {out_dir} reads the module again.",
                 stacklevel=2,
             )
-    return [path for path, _, _ in done if path is not None]
+    imported = [trace for trace, _, _ in done if trace is not None]
+    for problem in _shared_problems(imported):
+        warnings.warn(problem, stacklevel=2)
+    return imported
+
+
+def _shared_problems(imported: Sequence[ImportedTrace]) -> list[str]:
+    """Return one warning for each problem that many traces of an import may share."""
+    problems = []
+    skipped: Counter[int] = Counter()
+    for _, _, facts in imported:
+        skipped.update(facts.skipped_widths)
+    if skipped:
+        launches = sum(bool(facts.skipped_widths) for _, _, facts in imported)
+        widths = " and ".join(str(width) for width in sorted(skipped))
+        problems.append(
+            f"{plural(skipped.total(), 'access')} of {widths} bytes in "
+            f"{plural(launches, 'launch')} have no counting rule in LaneScope, which knows "
+            f"widths of {', '.join(map(str, WIDTHS))} bytes. The traces leave them out, "
+            "therefore their counts are low."
+        )
+    changed = sorted({file for _, _, facts in imported for file in facts.changed_sources})
+    if changed:
+        problems.append(
+            f"{', '.join(changed)} changed after the recording, therefore the traces may show "
+            "the wrong text and the wrong line for an instruction. Record the program again "
+            "after a new build."
+        )
+    return problems
+
+
+def prune_launch_files(imported: Sequence[ImportedTrace]) -> int:
+    """Remove the description and the records of each launch whose trace exists, and return
+    the number of files removed."""
+    removed = 0
+    for trace, launch, _ in imported:
+        if not trace.is_file():
+            continue
+        for path in (launch, launch.with_suffix(".bin")):
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def _save_in_workers(
@@ -606,7 +686,9 @@ def save_trace(
         kernel = str(info.get("kernel", ""))
         lines, inlined, codes, spins = found
         listed = kernel in codes
-        data = line_info.metadata(lines.get(kernel, {}), inlined.get(kernel))
+        # The recorder writes the module as the program loads it.
+        recorded = module.stat().st_mtime
+        data = line_info.metadata(lines.get(kernel, {}), inlined.get(kernel), recorded)
         if kernel_codes := codes.get(kernel):
             data["opcodes"] = {f"{offset:#x}": opcode for offset, opcode in kernel_codes.items()}
         trace = dataclasses.replace(trace, metadata=trace.metadata | data)
@@ -614,4 +696,16 @@ def save_trace(
     trace = dataclasses.replace(trace, metadata=trace.metadata | {"listing": listed})
     path = out_dir / f"trace-{number}.npz"
     trace.save(path)
-    return path, module, problem
+    return ImportedTrace(path, info_path, _facts(trace.metadata)), module, problem
+
+
+def _facts(metadata: dict) -> TraceFacts:
+    return TraceFacts(
+        listing=bool(metadata["listing"]),
+        lines=bool(metadata.get("lines")),
+        records=metadata["records"],
+        dropped=metadata["dropped"],
+        grid=tuple(metadata["grid"]),
+        skipped_widths={int(k): v for k, v in metadata.get("skipped_widths", {}).items()},
+        changed_sources=tuple(metadata.get("changed_sources", ())),
+    )

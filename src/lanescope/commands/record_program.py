@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import math
 import pathlib
 import re
 import shlex
@@ -18,7 +19,6 @@ from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
 from lanescope.summary_text import quoted
 from lanescope.text_view import plural
-from lanescope.trace import read_metadata
 
 # A recording with more traces than this prints their count in place of their paths.
 LISTED_TRACES = 10
@@ -29,8 +29,8 @@ PROGRESS_SECONDS = 5.0
 OWN_ENTRY = re.compile(r"build|run\.json|\.?recording\.json(\.part)?|process-\d+")
 EARLIER_TRACE = re.compile(r"trace-\d+\.npz")
 UNREADABLE_MODULE = "nvdisasm cannot read"
-# The recorder reads the C++ form of a kernel name through __cxa_demangle, which gives up
-# on longer mangled names, as GCC 16 does.
+# __cxa_demangle, which the recorder reads the C++ form of a kernel name with, gives up on longer
+# mangled names, as GCC 16 does. The recorder then runs c++filt or another demangler.
 DEMANGLED_LENGTH = 1_024
 
 
@@ -56,8 +56,8 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--kernel",
         default="",
         help="record only kernels whose name holds this text, in its C++ or its mangled form. "
-        f"A mangled name longer than {DEMANGLED_LENGTH:,} characters matches only by a part "
-        "of its mangled form, such as the kernel name without its template arguments",
+        f"The C++ form of a mangled name longer than {DEMANGLED_LENGTH:,} characters needs "
+        f"{', '.join(kernel_names.DEMANGLERS[:-1])}, or {kernel_names.DEMANGLERS[-1]} on PATH",
     )
     run.add_argument(
         "--capacity",
@@ -81,6 +81,11 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
     imports = commands.add_parser("import", help="turn the launch files of a recording into traces")
     imports.add_argument("folder", type=pathlib.Path, help="folder of a recording")
+    imports.add_argument(
+        "--prune",
+        action="store_true",
+        help="remove the launch files that became traces, after which import cannot run again",
+    )
     imports.set_defaults(run=_import_launch_files)
 
 
@@ -162,10 +167,15 @@ def _record(args: argparse.Namespace) -> int:
             f"the recording holds no launch. {_no_launch_reason(manifest, args.kernel)}."
             f"{_left_folder(args.out, made)}"
         )
-    paths, disassembled, unread = _import_traces(args.out)
+    imported, disassembled, unread = _import_traces(args.out)
     left_out = int(manifest.get("beyond_limit", 0)) if manifest else 0
     _report_traces(
-        args.out, paths, disassembled, unread, args.capacity, (left_out, args.launches or 0)
+        args.out,
+        imported,
+        disassembled,
+        unread,
+        (args.capacity, tuple(args.ctas)),
+        (left_out, args.launches or 0),
     )
     unended = sum(not process["ended"] for process in manifest["processes"]) if manifest else 0
     if unended:
@@ -236,18 +246,16 @@ def _left_folder(folder: pathlib.Path, made: bool) -> str:
     return f" The folder {folder} stays, since {why}."
 
 
-def _long_names_hint(kernels: list[str], names: dict[str, str]) -> str:
-    """Return the sentence on kernel names too long for the C++ form that --kernel reads, or ""."""
-    long_name = next(
-        (name for name in kernels if name.startswith("_Z") and len(name) > DEMANGLED_LENGTH), None
-    )
-    if long_name is None:
+def _long_names_hint(kernels: list[str]) -> str:
+    """Return the sentence on kernel names whose C++ form no demangler of the PATH gives, or ""."""
+    long_name = any(name.startswith("_Z") and len(name) > DEMANGLED_LENGTH for name in kernels)
+    if not long_name or any(shutil.which(name) for name in kernel_names.DEMANGLERS):
         return ""
-    example = kernel_names.template_name(names[long_name]).split("::")[-1]
     return (
-        f". The recorder reads the C++ form of a mangled name only up to {DEMANGLED_LENGTH:,} "
-        "characters, and a longer name matches --kernel only by a part of its mangled form, "
-        f"such as --kernel {shlex.quote(example)}"
+        f". The C++ form of a mangled name longer than {DEMANGLED_LENGTH:,} characters needs "
+        "c++filt, which the package binutils holds. Without it, such a name matches --kernel "
+        "only by a part of its mangled form, such as the kernel name without its template "
+        "arguments"
     )
 
 
@@ -262,7 +270,7 @@ def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
             f"No kernel name holds {kernel!r}. The program made {manifest['seen']:,} launches "
             f"of kernels such as {listed}. --kernel matches any part of the C++ name of a "
             "kernel with the same capitals, such as gemm in void gemm<128>(float*)"
-            f"{_long_names_hint(manifest['kernels'], names)}"
+            f"{_long_names_hint(manifest['kernels'])}"
         )
     if manifest.get("outside_ctas") == manifest["seen"] - manifest.get("filtered", 0):
         first = (manifest.get("ctas") or [0])[0]
@@ -273,7 +281,7 @@ def _no_launch_reason(manifest: dict | None, kernel: str) -> str:
     return "The recorder gave no launch a buffer, for the reasons in its messages above"
 
 
-def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool, bool]:
+def _import_traces(folder: pathlib.Path) -> tuple[list[capture.ImportedTrace], bool, bool]:
     """Import a recording and return its traces, whether nvdisasm was found, and whether it
     failed on a module."""
     disassemblers = find_toolchain().disassemblers
@@ -281,11 +289,11 @@ def _import_traces(folder: pathlib.Path) -> tuple[list[pathlib.Path], bool, bool
         print(f"lanescope: {capture.missing_disassembler_note()}", file=sys.stderr)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        paths = capture.import_recording(folder, disassemblers)
+        imported = capture.import_traces(folder, disassemblers)
     found = [str(item.message) for item in caught]
     for message in _import_messages(found):
         print(f"lanescope: {message}", file=sys.stderr)
-    return paths, bool(disassemblers), any(item.startswith(UNREADABLE_MODULE) for item in found)
+    return imported, bool(disassemblers), any(item.startswith(UNREADABLE_MODULE) for item in found)
 
 
 def _import_messages(found: list[str]) -> list[str]:
@@ -301,27 +309,37 @@ def _import_messages(found: list[str]) -> list[str]:
 def _import_launch_files(args: argparse.Namespace) -> int:
     if not args.folder.is_dir():
         raise ValueError(f"no such folder: {args.folder}. import takes the folder of a recording")
-    paths, disassembled, unread = _import_traces(args.folder)
-    if not paths:
+    imported, disassembled, unread = _import_traces(args.folder)
+    if not imported:
         raise ValueError(f"{args.folder} holds no launch files")
-    _report_traces(args.folder, paths, disassembled, unread)
+    manifest = capture.recording_manifest(args.folder) or {}
+    ctas = manifest.get("ctas") or (0, 64)
+    _report_traces(
+        args.folder, imported, disassembled, unread, (int(manifest.get("capacity", 0)), tuple(ctas))
+    )
+    if args.prune:
+        removed = capture.prune_launch_files(imported)
+        print(f"removed the {removed:,} launch files that these traces came from")
     return 0
 
 
 def _report_traces(
     folder: pathlib.Path,
-    paths: list[pathlib.Path],
+    imported: list[capture.ImportedTrace],
     disassembled: bool,
     unread_modules: bool = False,
-    capacity: int = 0,
+    settings: tuple[int, tuple[int, int]] = (0, (0, 64)),
     left_out: tuple[int, int] = (0, 0),
 ) -> None:
     """Print the traces of a recording, what limits their counts, and the next command.
 
-    `left_out` holds the launches that --launches left without a trace and its value, and
-    `unread_modules` says that nvdisasm could not read some modules, whose traces then lack
-    their instruction listing.
+    `settings` holds the --capacity and the --ctas of the recording, `left_out` holds the
+    launches that --launches left without a trace and its value, and `unread_modules` says
+    that nvdisasm could not read some modules, whose traces then lack their instruction
+    listing.
     """
+    paths = [trace.trace for trace in imported]
+    facts = [trace.facts for trace in imported]
     if len(paths) <= LISTED_TRACES:
         for path in paths:
             print(f"wrote {path}")
@@ -334,13 +352,9 @@ def _report_traces(
             "records "
             f"{first} of each kernel"
         )
-    metadata = [read_metadata(path) for path in paths]
     launches = plural(len(paths), "launch")
-    unlisted = sum(
-        unread_modules and item.get("listing") is False and not item.get("lines")
-        for item in metadata
-    )
-    without = sum(not item.get("lines") for item in metadata) - unlisted
+    unlisted = sum(unread_modules and not item.listing and not item.lines for item in facts)
+    without = sum(not item.lines for item in facts) - unlisted
     if disassembled and unlisted:
         print(
             f"lanescope: no source lines in {unlisted} of {launches}, since nvdisasm could not "
@@ -355,20 +369,12 @@ def _report_traces(
             "nvcc -lineinfo, gives the line of each instruction.",
             file=sys.stderr,
         )
-    lost = [int(item.get("dropped", 0)) for item in metadata if item.get("dropped")]
+    lost = [item.dropped for item in facts if item.dropped]
     if lost:
-        # A launch needs one record for every access it made, kept or left out.
-        needed = max(int(item.get("records", 0)) + int(item.get("dropped", 0)) for item in metadata)
-        largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
-        advice = (
-            f"Record again with --capacity {min(needed, largest)}, or with fewer CTAs, such as "
-            "--ctas 0:8."
-            if capacity and capacity < largest
-            else "Record again with fewer CTAs, such as --ctas 0:8, or with --kernel."
-        )
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
-            f"{plural(sum(lost), 'access')}, therefore their counts are low. {advice}",
+            f"{plural(sum(lost), 'access')}, therefore their counts are low. "
+            f"{_overflow_advice(facts, *settings)}",
             file=sys.stderr,
         )
     shown = quoted(folder)
@@ -387,6 +393,36 @@ def _report_traces(
             f"Next, lanescope explain {quoted(paths[0])} lists its memory instructions, worst "
             f"first, {timing}and lanescope gui {shown} opens it in the browser."
         )
+
+
+def _overflow_advice(facts: list[capture.TraceFacts], capacity: int, ctas: tuple[int, int]) -> str:
+    """Return the capacity that the largest launch needs, or the CTAs that fit, to record anew."""
+    # A launch needs one record for every access it made, kept or left out.
+    worst = max(facts, key=lambda item: item.records + item.dropped)
+    needed = worst.records + worst.dropped
+    first, count = ctas
+    if worst.grid:
+        count = min(count, max(1, math.prod(worst.grid) - first))
+    largest = min(argument_types.MAX_CAPACITY, capture.largest_capacity())
+    fits = min(needed, largest)
+    fewer = max(1, count * (capacity if capacity and needed <= largest else fits) // needed)
+    ctas_advice = f"fewer CTAs, such as --ctas {first}:{fewer}" if fewer < count else ""
+    if needed <= largest:
+        return f"Record again with --capacity {needed}" + (
+            f", or with {ctas_advice}." if ctas_advice else "."
+        )
+    # The CTAs that are left may still need more records than the last recording kept.
+    scaled = math.ceil(needed * fewer / count)
+    with_capacity = f"--capacity {scaled} and " if capacity and scaled > capacity else ""
+    return (
+        f"The largest launch needs --capacity {needed}, more than the {largest} that fit in "
+        "half the memory of this machine. Record again with "
+        + (
+            f"{with_capacity}{ctas_advice}, or with --kernel."
+            if ctas_advice
+            else "--kernel or a smaller input."
+        )
+    )
 
 
 def _local_arch() -> str:

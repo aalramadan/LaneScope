@@ -268,7 +268,7 @@ within spread: the rounds of the two sides lie apart by less than the larger of 
 The padding removes every extra pass of the transpose and makes it 1.27 times faster on an RTX 5070 Laptop GPU. It leaves the three other kernels unchanged, with equal passes in the two recordings. Their speedup column reads `within spread`, a difference smaller than the variation between the rounds, which counts as no change.
 
 > [!TIP]
-> Time the two recordings in one `lanescope time` call, which runs them in turns. Kernel times depend on the clock frequency of the GPU. A laptop lowers that frequency to save power. In such a state of the same laptop, the transpose took 2.75 ms before the padding and 1.85 ms after, 1.49 times faster. Times from two separate calls therefore do not compare.
+> Time the two recordings in one `lanescope time` call, which runs them in turns. Kernel times depend on the clock frequency of the GPU. A laptop lowers that frequency to save power. In such a state of the same laptop, the transpose took 2.75 ms before the padding and 1.85 ms after, 1.49 times faster. Therefore, times from two separate calls do not compare.
 
 ### 🧮 Tune a TPU Kernel
 
@@ -382,7 +382,7 @@ Run `lanescope <command> --help` for the options of each command.
 
 ## 🎯 Accuracy
 
-On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. On an RTX 5070 Laptop GPU, they match in **all 916 counts** of the test kernels and in **2,820 of the 2,908 counts** (97.0%) of the same examples. The other 88 counts all belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton. For 86 of them, LaneScope counts more wavefronts than Nsight Compute.
+On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. The RTX 5070 Laptop GPU gives a match in **all 916 counts** of the test kernels and in **2,820 of the 2,908 counts** (97.0%) of the same examples. The other 88 counts all belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton. For 86 of them, LaneScope counts more wavefronts than Nsight Compute.
 
 `lanescope validate` repeats this comparison on your GPU, for the test kernels, for the examples of a clone, or for your program. It lists some counts in a separate table and leaves them out of its totals. These counts belong to atomic additions of floats in shared memory, which the compiler implements as loops of compare-and-swap instructions. Where several warps update one word, the passes of such a loop depend on the timing of the warps.
 

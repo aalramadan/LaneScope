@@ -95,6 +95,16 @@ def test_atomics_reach_the_trace_as_atomic_accesses(tmp_path):
     assert trace.metadata["skipped"] == 0
 
 
+def test_a_load_whose_last_bytes_nobody_uses_keeps_its_whole_width(tmp_path):
+    lanes = [16 * lane for lane in range(WARP_SIZE)]
+    info = write_launch(
+        tmp_path, 0, [row(0x10, lanes, width=12), row(0x20, lanes, width=12, space=Space.GLOBAL)]
+    )
+    trace = capture.to_trace(*capture.load_launch(info))
+    assert trace.width.tolist() == [16, 16]
+    assert trace.metadata["skipped"] == 0 and "skipped_widths" not in trace.metadata
+
+
 def test_inactive_lanes_are_cleared(tmp_path):
     addresses = [4 * lane for lane in range(WARP_SIZE)]
     info = write_launch(tmp_path, 0, [row(0x10, addresses, mask=0x0000FFFF)])
@@ -576,6 +586,34 @@ def test_import_adds_a_compare_and_swap_after_each_load_of_its_spin_loop(tmp_pat
     assert trace.opcode(0x190) == "ATOMS.CAST.SPIN.64"
 
 
+def test_import_gives_each_load_the_bytes_and_the_address_of_its_opcode(tmp_path, monkeypatch):
+    lanes = [16 * lane for lane in range(WARP_SIZE)]
+    upper_halves = [16 * lane + 2 for lane in range(WARP_SIZE)]
+    half = 0x0000FFFF
+    rows = [
+        row(0x10, lanes, width=8),
+        row(0x20, upper_halves, width=2, mask=half),
+        row(0x30, lanes, width=8, space=Space.GLOBAL),
+        row(0x40, lanes, width=8, kind=Kind.STORE),
+        row(0x500, lanes, width=8),
+    ]
+    write_launch(tmp_path, 0, rows, module=0, function_size=0x100)
+    (tmp_path / "module-0.cubin").write_bytes(b"cubin")
+    listing = (
+        ".text.k:\n"
+        "        /*0010*/ LDS.128 R4, [R1] ;\n"
+        "        /*0020*/ LDS R8, [R1] ;\n"
+        "        /*0030*/ LDG.E.128 R4, desc[UR4][R2.64] ;\n"
+        "        /*0040*/ STS.64 [R1], R4 ;\n"
+    )
+    monkeypatch.setattr(capture.line_info, "module_listing", lambda *_: listing)
+    (path,) = capture.import_recording(tmp_path, [tmp_path / "nvdisasm"])
+    trace = Trace.load(path)
+    assert trace.width.tolist() == [16, 4, 16, 8, 8]
+    assert trace.addr[0].tolist() == lanes
+    assert trace.addr[1].tolist() == lanes[:16] + [0] * 16
+
+
 def test_records_inside_the_kernel_keep_their_lines_when_another_lies_outside(
     tmp_path, monkeypatch
 ):
@@ -721,6 +759,41 @@ def test_recorder_records_the_row_address_of_each_lane_of_an_ldmatrix(tmp_path):
     assert first is not None and first % 128 == 0
     assert trace.lane_addresses(rows[0]) == tuple(first + 16 * lane for lane in range(WARP_SIZE))
     assert trace.metadata["opcodes"] == {f"{int(trace.pc[rows[0]]):#x}": "LDSM.16.M88.4"}
+
+
+PARTLY_USED_LAUNCH = r'''
+import ctypes
+
+from lanescope.cuda import nvrtc
+from lanescope.cuda.driver import Driver
+from lanescope.cuda.toolchain import find_toolchain
+
+SOURCE = """
+extern "C" __global__ void length(const float4* points, float* out, unsigned shift) {
+    __shared__ float4 tile[32];
+    tile[threadIdx.x] = points[threadIdx.x];
+    __syncthreads();
+    const float4 point = tile[(threadIdx.x + shift) % 32];
+    out[threadIdx.x] = point.x * point.x + point.y * point.y + point.z * point.z;
+}
+"""
+driver = Driver()
+options = [f"--gpu-architecture={driver.arch()}"]
+program = nvrtc.compile_cuda(SOURCE, "length.cu", options, find_toolchain().nvrtc)
+kernel = driver.function(driver.load(program.cubin), "length")
+points, out = driver.alloc(512), driver.alloc(128)
+arguments = [ctypes.c_uint64(points), ctypes.c_uint64(out), ctypes.c_uint32(1)]
+driver.launch(kernel, (1, 1, 1), (32, 1, 1), arguments)
+driver.close()
+'''
+
+
+@needs_gpu
+def test_recorder_records_the_whole_load_of_a_vector_whose_last_element_nobody_uses(tmp_path):
+    (trace,), _ = record_script(tmp_path, PARTLY_USED_LAUNCH)
+    loads = (trace.space == Space.SHARED) & (trace.kind == Kind.LOAD)
+    assert trace.width[loads].tolist() == [16]
+    assert "skipped_widths" not in trace.metadata
 
 
 TWO_CONTEXTS_LAUNCH = r'''

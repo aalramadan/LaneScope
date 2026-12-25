@@ -244,12 +244,16 @@ def _suggestions(
     caution = (
         f"<p>{html.escape(text_view.DATA_DEPENDENT_FIX)}</p>" if data["ranks_dependent"] else ""
     )
+    notes = text_view.buffer_notes(data)
+    if data["screened"]:
+        notes.append(text_view.sample_note(data["screened"], data["tried"]))
+    footnotes = "".join(f'<p class="sub">{html.escape(note)}</p>' for note in notes)
     return (
         f"<p>Predicted changes for the buffer at {buffer['start']:#x} of {buffer['size']} bytes, "
         f"from the recorded addresses of its accesses.</p>{caution}"
         '<div class="scroll"><table><tr><th>Change</th><th class="num">Excess before</th>'
         f'<th class="num">Excess after</th>{sector_header}<th class="num">Extra bytes</th></tr>'
-        f"{rows}</table></div>"
+        f"{rows}</table></div>{footnotes}"
     )
 
 

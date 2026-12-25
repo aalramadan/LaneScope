@@ -108,7 +108,7 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
     if data["later_shift"]:
         print(f"shared addresses above the buffer move up by {data['later_shift']} bytes")
     if data["split_pcs"]:
-        print(_split_note(data["split_pcs"]))
+        print(text_view.split_buffer_note(data["split_pcs"]))
     if split := data["split_accesses"]:
         print(text_view.split_accesses_note(split["pcs"], split["into_bytes"]))
     if kept := data["storage_order"]:
@@ -126,17 +126,6 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
         )
     if data["launch"] is not None:
         print(f"launch: {data['launch']['sentence']}")
-
-
-def _split_note(pcs: list[str]) -> str:
-    """Return the line that names the instructions whose lanes a change moves in part."""
-    verb = "has" if len(pcs) == 1 else "have"
-    return (
-        f"{text_view.pc_names(pcs)} {verb} lanes inside and outside the buffer, or below and "
-        "above it. "
-        "A change moves the lanes inside and a padding those above, and leaves the others, a "
-        "layout that no index expression gives."
-    )
 
 
 def _whatif(args: argparse.Namespace) -> int:
@@ -193,7 +182,12 @@ def _picked_line(picked: dict) -> str:
 
 
 def _suggest(args: argparse.Namespace) -> int:
-    path, trace, pc, picked = _trace_and_pc(args)
+    try:
+        path, trace, pc, picked = _trace_and_pc(args)
+    except NoConflicts as found:
+        nothing = {"picked": None, "changes": [], "note": str(found)}
+        print(json.dumps(nothing, indent=2) if args.json else found)
+        return 0
     if picked is None and pc is None and args.buffer is None and not args.json:
         if line := _no_conflicts_line(trace):
             print(line)
@@ -258,6 +252,10 @@ def _timing_note(data: dict, path: pathlib.Path, trace: Trace) -> str | None:
     )
 
 
+class NoConflicts(ValueError):
+    """A recording whose kernels have no bank conflicts, which leaves nothing to fix."""
+
+
 def worst_fixable_line(root: pathlib.Path) -> dict:
     """Return the trace and PC of the worst line of a recording that a layout change fixes.
 
@@ -272,7 +270,7 @@ def worst_fixable_line(root: pathlib.Path) -> dict:
         raise ValueError(summary_text.no_readable_trace(data))
     conflicts = [line for line in data["lines"] if line["unit"] == "wavefronts"]
     if not conflicts:
-        raise ValueError(f"no kernel of {root} has bank conflicts")
+        raise NoConflicts(f"no kernel of {root} has bank conflicts")
     lines = [line for line in conflicts if not line["data_dependent"]]
     if not lines:
         place = conflicts[0]["worst"]
@@ -302,28 +300,10 @@ def _print_suggestions(data: dict, timing_note: str | None = None) -> None:
         for line in _fix_lines(number, item, data["element_bytes"]):
             print(line)
     notes = [*_passed_dependent_lines(data), *_passed_over_lines(data)]
-    if tail := data["untouched_tail"]:
-        start, size = data["buffer"]["start"], data["buffer"]["size"] + tail
-        notes.append(
-            f"No access touches the {tail} bytes between this buffer and the next shared access; "
-            f"if the array takes them, suggest --buffer {start:#x}+{size} searches it whole."
-        )
-    if data["split_pcs"]:
-        notes.append(_split_note(data["split_pcs"]))
-    if data["counts_above"]:
-        notes.append(
-            "These counts take in the accesses of the shared arrays above the buffer, since a "
-            "padding moves them."
-        )
-    if wide := data["wide_accesses"]:
-        notes.append(text_view.wide_accesses_note(wide["pcs"], wide["bytes"]))
+    notes += text_view.buffer_notes(data)
     notes += _dependence_lines(data)
-    if screened := data["screened"]:
-        notes.append(
-            f"With {screened['distinct']:,} distinct accesses in the buffer, the search estimated "
-            f"each of the {data['tried']} changes on a sample of {screened['sample']:,} accesses "
-            f"and counted the best {screened['counted']} in full."
-        )
+    if data["screened"]:
+        notes.append(text_view.sample_note(data["screened"], data["tried"]))
     if data["found"] == 0:
         notes.append(data["note"])
         if data["data_dependent"] and _no_layout_helps(data):

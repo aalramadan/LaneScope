@@ -98,6 +98,46 @@ def wide_accesses_note(pcs: list[str], size: int) -> str:
     )
 
 
+def split_buffer_note(pcs: list[str]) -> str:
+    """Return the line that names the instructions whose lanes a change moves in part."""
+    verb = "has" if len(pcs) == 1 else "have"
+    return (
+        f"{pc_names(pcs)} {verb} lanes inside and outside the buffer, or below and above it. "
+        "A change moves the lanes inside and a padding those above, and leaves the others, a "
+        "layout that no index expression gives."
+    )
+
+
+def buffer_notes(data: dict) -> list[str]:
+    """Return the notes on the accesses that a search for a layout takes in or leaves out."""
+    notes = []
+    if tail := data["untouched_tail"]:
+        start, size = data["buffer"]["start"], data["buffer"]["size"] + tail
+        notes.append(
+            f"No access touches the {tail} bytes between this buffer and the next shared access; "
+            f"if the array takes them, suggest --buffer {start:#x}+{size} searches it whole."
+        )
+    if data["split_pcs"]:
+        notes.append(split_buffer_note(data["split_pcs"]))
+    if data["counts_above"]:
+        notes.append(
+            "These counts take in the accesses of the shared arrays above the buffer, since a "
+            "padding moves them."
+        )
+    if wide := data["wide_accesses"]:
+        notes.append(wide_accesses_note(wide["pcs"], wide["bytes"]))
+    return notes
+
+
+def sample_note(screened: dict, tried: int) -> str:
+    """Return the sentence on a search that estimated its changes on a sample of the accesses."""
+    return (
+        f"With {screened['distinct']:,} distinct accesses in the buffer, the search estimated "
+        f"each of the {tried} changes on a sample of {screened['sample']:,} accesses and counted "
+        f"the best {screened['counted']} in full."
+    )
+
+
 def printable(value: object) -> str:
     """Return text with each control character replaced by a question mark."""
     # Trace files are untrusted, and control characters would reach the terminal.

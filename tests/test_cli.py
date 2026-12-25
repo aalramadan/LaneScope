@@ -672,6 +672,8 @@ def test_record_passes_the_largest_capacity_that_the_recorder_keeps(tmp_path, mo
         (["suggest", "t.npz", "--buffer", "0:zz"], "expected a number such as 0x120, got 'zz'"),
         (["whatif", "t.npz", "--buffer", "0:4096", "--swizzle", "1,zz,3"], "got 'zz'"),
         (["whatif", "t.npz", "--buffer", "0:4096", "--pad", "128:zz"], "got 'zz'"),
+        (["whatif", "t.npz", "--buffer", "0:4096", "--pad", "128:0"], "with positive sizes"),
+        (["demo", "--out", "x.txt"], "expected a file name that ends in .npz"),
         (["whatif", "t.npz", "--buffer", "0:0", "--pad", "128:4"], "and a positive size"),
         (["whatif", "t.npz", "--buffer=-4:4096", "--pad", "128:4"], "a start of zero or more"),
         (["whatif", "t.npz", "--buffer", f"0:{(1 << 48) + 1}", "--pad", "128:4"], "end at or"),
@@ -1525,11 +1527,20 @@ def test_suggest_of_a_recording_whose_conflicts_follow_the_input_says_no_layout_
     ) in err
 
 
-def test_suggest_of_a_recording_without_conflicts_says_so(tmp_path, capsys):
+def test_suggest_of_a_recording_without_conflicts_says_so_and_ends_well(tmp_path, capsys):
     row = [Access(0x20, Space.SHARED, Kind.LOAD, 4, tuple(range(0, 128, 4)))]
     Trace.from_accesses(row, {"kernel": "read_row"}).save(tmp_path / "trace-0.npz")
-    assert main(["suggest", str(tmp_path)]) == 2
-    assert f"no kernel of {tmp_path} has bank conflicts" in capsys.readouterr().err
+    assert main(["suggest", str(tmp_path)]) == 0
+    assert f"no kernel of {tmp_path} has bank conflicts" in capsys.readouterr().out
+    assert main(["suggest", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "picked": None,
+        "changes": [],
+        "note": f"no kernel of {tmp_path} has bank conflicts",
+    }
+    whatif = ["whatif", str(tmp_path), "--pad", "128:4"]
+    assert main(whatif) == 2
+    assert "has bank conflicts" in capsys.readouterr().err
 
 
 def test_suggest_of_a_recording_takes_no_pc(recording, capsys):

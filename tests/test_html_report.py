@@ -54,6 +54,23 @@ def test_source_text_is_escaped():
     assert "a < b" not in page
 
 
+def test_fixes_name_the_sample_and_the_shared_accesses_above_the_buffer(monkeypatch):
+    trace = demos.transpose_trace()
+    searched = trace_reports.suggest
+
+    def sampled(*arguments, **options):
+        reach = {
+            "counts_above": True,
+            "screened": {"distinct": 9000, "sample": 4096, "counted": 48},
+        }
+        return searched(*arguments, **options) | reach
+
+    monkeypatch.setattr(trace_reports, "suggest", sampled)
+    page = html_report.render_trace_report(trace)
+    assert "These counts take in the accesses of the shared arrays above the buffer" in page
+    assert "on a sample of 4,096 accesses and counted the best 48 in full." in page
+
+
 def test_trace_without_excess_says_so():
     trace = Trace.from_accesses(
         [Access(0x10, Space.SHARED, Kind.LOAD, 4, tuple(4 * lane for lane in range(WARP_SIZE)))]
@@ -137,6 +154,11 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
         "ranks_dependent": False,
         "found": 1,
         "changes": [padding],
+        "untouched_tail": 0,
+        "split_pcs": [],
+        "counts_above": False,
+        "wide_accesses": None,
+        "screened": None,
     }
     assert "Excess sectors" not in html_report.render_trace_report(demos.matmul_tile_trace())
     monkeypatch.setattr(html_report.trace_reports, "suggest", lambda *args, **kwargs: found)

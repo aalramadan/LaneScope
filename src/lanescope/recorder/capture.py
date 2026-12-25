@@ -1,4 +1,5 @@
 import concurrent.futures
+import contextlib
 import dataclasses
 import json
 import os
@@ -9,10 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import typing
 import warnings
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -454,6 +456,7 @@ def import_traces(
     damaged launch file gets a warning and no trace. The modules and large launches go
     through threads, since nvdisasm, NumPy, and the compression of a trace spend most of
     their time outside the interpreter lock, and many small launches go through processes.
+    A launch with more records than the import holds at once runs alone.
     """
     recording_manifest(out_dir)
     launches = []
@@ -463,24 +466,27 @@ def import_traces(
         except (OSError, ValueError) as error:
             warnings.warn(f"{error}. The import leaves this launch out.", stacklevel=2)
     modules = _module_listings(launches, disassemblers)
-    paths = [path for path, _, _ in launches]
-    workers = _import_worker_count(paths)
+    sizes = [_record_bytes(path) for path, _, _ in launches]
+    small = [index for index, size in enumerate(sizes) if size <= PROCESS_BYTES]
+    workers = min(IMPORT_THREADS, os.cpu_count() or 1)
     saved: list[SavedTrace | None] = [None] * len(launches)
-    if (
-        len(paths) > PROCESS_LAUNCHES
-        and _largest_launch_bytes(paths) <= PROCESS_BYTES
-        and workers > 1
-    ):
-        failure = _save_in_workers(out_dir, launches, modules, workers, saved)
+    if len(small) > PROCESS_LAUNCHES and workers > 1:
+        batches = [small[worker::workers] for worker in range(workers)]
+        failure = _save_in_workers(out_dir, launches, modules, batches, saved)
         if failure:
             warnings.warn(
                 f"{failure}. The import saved the traces of that worker in this process.",
                 stacklevel=2,
             )
     left = [index for index, result in enumerate(saved) if result is None]
+    memory = _ByteLimit(IMPORT_BYTES)
+
+    def save_within_memory(index: int) -> SavedTrace:
+        with memory.hold(sizes[index]):
+            return save_trace(out_dir, launches[index], modules)
+
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        redone = pool.map(lambda index: save_trace(out_dir, launches[index], modules), left)
-        for index, result in zip(left, redone, strict=True):
+        for index, result in zip(left, pool.map(save_within_memory, left), strict=True):
             saved[index] = result
     done = [result for result in saved if result is not None]
     for _, _, problem in done:
@@ -562,10 +568,10 @@ def _save_in_workers(
     out_dir: pathlib.Path,
     launches: Sequence[tuple[pathlib.Path, int, dict]],
     modules: dict[pathlib.Path, ModuleLines | ValueError],
-    workers: int,
+    batches: Sequence[Sequence[int]],
     saved: list[SavedTrace | None],
 ) -> str:
-    """Save the traces of the launches in worker processes, filling `saved` with each result.
+    """Save the launches of each batch in a worker process of its own, filling `saved`.
 
     Returns a description of the first worker that failed, whose launches stay None.
     """
@@ -576,7 +582,6 @@ def _save_in_workers(
     )
     failure = ""
     with tempfile.TemporaryDirectory(prefix="lanescope-import-") as folder:
-        batches = [list(range(len(launches)))[worker::workers] for worker in range(workers)]
         running = []
         for number, batch in enumerate(batches):
             given = pathlib.Path(folder, f"batch-{number}.pickle")
@@ -628,14 +633,30 @@ def _trace_numbers(
     return numbered
 
 
-def _import_worker_count(info_paths: Sequence[pathlib.Path]) -> int:
-    largest = _largest_launch_bytes(info_paths)
-    return max(1, min(IMPORT_THREADS, os.cpu_count() or 1, IMPORT_BYTES // max(largest, 1)))
+class _ByteLimit:
+    """Lets threads go on while the bytes that they hold fit a limit together, or one alone."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.held = 0
+        self.changed = threading.Condition()
+
+    @contextlib.contextmanager
+    def hold(self, amount: int) -> Iterator[None]:
+        with self.changed:
+            self.changed.wait_for(lambda: not self.held or self.held + amount <= self.limit)
+            self.held += amount
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.held -= amount
+                self.changed.notify_all()
 
 
-def _largest_launch_bytes(info_paths: Sequence[pathlib.Path]) -> int:
-    records = (path.with_suffix(".bin") for path in info_paths)
-    return max((path.stat().st_size for path in records if path.is_file()), default=0)
+def _record_bytes(info_path: pathlib.Path) -> int:
+    records = info_path.with_suffix(".bin")
+    return records.stat().st_size if records.is_file() else 0
 
 
 def _module_path(info_path: pathlib.Path, info: dict) -> pathlib.Path | None:

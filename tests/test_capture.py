@@ -6,6 +6,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -176,11 +178,31 @@ def test_import_keeps_the_origin_of_an_inlined_access_with_its_header_line(tmp_p
     assert trace.origin(0x10) == (str(header), 2, "tile[i] = v;")
 
 
-def test_import_takes_one_launch_at_a_time_when_records_fill_its_memory(tmp_path, monkeypatch):
-    paths = [write_launch(tmp_path, index, [row(0x10, [0] * WARP_SIZE)]) for index in range(4)]
-    assert capture._import_worker_count(paths) == min(capture.IMPORT_THREADS, os.cpu_count() or 1)
-    monkeypatch.setattr(capture, "IMPORT_BYTES", capture.RECORD_DTYPE.itemsize)
-    assert capture._import_worker_count(paths) == 1
+def test_import_holds_few_records_at_once_and_a_large_launch_alone(tmp_path, monkeypatch):
+    sizes = [1, 1, 9, 1, 1, 1, 1]
+    for index, size in enumerate(sizes):
+        write_launch(tmp_path, index, [row(0x10, [0] * WARP_SIZE)] * size)
+    lock = threading.Lock()
+    held: list[int] = []
+    seen = []
+
+    def slow_save(out_dir, launch, modules):
+        size = sizes[launch[1]]
+        with lock:
+            held.append(size)
+            seen.append(sorted(held))
+        time.sleep(0.05)
+        with lock:
+            held.remove(size)
+        return None, None, ""
+
+    monkeypatch.setattr(capture.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(capture, "save_trace", slow_save)
+    monkeypatch.setattr(capture, "IMPORT_BYTES", 3 * capture.RECORD_DTYPE.itemsize)
+    capture.import_traces(tmp_path)
+    assert len(seen) == len(sizes)
+    assert [9] in seen and not any(9 in group for group in seen if len(group) > 1)
+    assert max(len(group) for group in seen) == 3
 
 
 def test_record_replaces_the_files_of_an_earlier_recording(tmp_path):
@@ -337,6 +359,16 @@ def test_import_saves_every_trace_in_this_process_once_an_import_worker_dies(tmp
         paths = capture.import_recording(tmp_path)
     assert len(caught) == 1
     assert [path.name for path in paths] == [f"trace-{index}.npz" for index in range(count)]
+
+
+def test_one_large_launch_leaves_the_small_ones_to_the_import_workers(tmp_path, monkeypatch):
+    count = write_many_small_launches(tmp_path)
+    write_launch(tmp_path, count, [row(0x10, [0] * WARP_SIZE)] * 6)
+    monkeypatch.setattr(capture, "PROCESS_BYTES", 5 * capture.RECORD_DTYPE.itemsize)
+    monkeypatch.setattr(capture, "IMPORT_WORKER", (sys.executable, "-c", "import os; os._exit(9)"))
+    with pytest.warns(UserWarning, match="status 9"):
+        paths = capture.import_recording(tmp_path)
+    assert len(paths) == count + 1
 
 
 # A script that imports a recording at module level, without a __main__ guard.

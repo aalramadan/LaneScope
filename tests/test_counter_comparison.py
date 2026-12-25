@@ -3,6 +3,7 @@ import pathlib
 import types
 
 import pytest
+from conftest import StandInMetric
 
 from lanescope import demos
 from lanescope.nsight import counter_comparison
@@ -10,28 +11,6 @@ from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 KERNEL_START = 0x7FD4_A325_D200
 TIMESTAMP = 0x18E0_86DA_7F2B_1060
-
-
-class StandInMetric:
-    """An instanced metric of an Nsight Compute report, with its value per correlation ID."""
-
-    def __init__(self, instances):
-        self.ids, self.values = list(instances), list(instances.values())
-
-    def has_correlation_ids(self):
-        return True
-
-    def correlation_ids(self):
-        return types.SimpleNamespace(as_uint64=lambda index: self.ids[index])
-
-    def num_instances(self):
-        return len(self.ids)
-
-    def as_double(self, index):
-        return float(self.values[index])
-
-    def as_uint64(self, index):
-        return int(self.values[index])
 
 
 class StandInAction:

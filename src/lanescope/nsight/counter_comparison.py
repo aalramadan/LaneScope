@@ -2,7 +2,7 @@ import dataclasses
 import json
 import pathlib
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Generator, Iterable
 
 import numpy as np
 
@@ -63,6 +63,8 @@ class KernelCounters:
     mangled: str = ""
     # The offset of each function that the launch may run, one of which is the kernel.
     function_starts: tuple[int, ...] = (0,)
+    # The address in the report of offset 0.
+    start: int = 0
 
     def quantity(self, name: str) -> tuple[str | None, dict[int, float]]:
         """Return the metric used for a quantity and its value per instruction offset."""
@@ -123,16 +125,19 @@ def opcode(sass: str) -> str:
 
 def read_report(path: pathlib.Path) -> list[KernelCounters]:
     """Return the source counters of every kernel launch in an Nsight Compute report."""
+    return [kernel_counters(action) for action in report_launches(path)]
+
+
+def report_launches(path: pathlib.Path) -> Generator:
+    """Yield every kernel launch of an Nsight Compute report, as an IAction of its reader."""
     if ncu_report is None:
         raise ImportError("reading Nsight Compute reports needs pip install ncu-report")
     # The package defines load_report twice, and the type checker reads the wrong one.
     report = ncu_report.load_report(str(path))  # pyright: ignore[reportCallIssue]
-    kernels = []
     for range_index in range(report.num_ranges()):
         launches = report.range_by_idx(range_index)
         for action_index in range(launches.num_actions()):
-            kernels.append(_kernel_counters(launches.action_by_idx(action_index)))
-    return kernels
+            yield launches.action_by_idx(action_index)
 
 
 def lanescope_counts(trace: Trace) -> dict[int, dict[str, int]]:
@@ -279,11 +284,14 @@ def dump_source_counters(kernels: list[KernelCounters], path: pathlib.Path) -> N
     path.write_text(json.dumps(payload, indent=1))
 
 
-def _kernel_counters(action) -> KernelCounters:
+def kernel_counters(action, wanted: Collection[str] | None = None) -> KernelCounters:
+    """Return the source counters of one kernel launch of a report, all or the `wanted`."""
     starts = _function_starts(action)
     start = starts[0] if starts else None
     metrics: dict[str, dict[int, float]] = {}
     for name in action.metric_names():
+        if wanted is not None and name not in wanted:
+            continue
         metric = action.metric_by_name(name)
         if not metric.has_correlation_ids():
             continue
@@ -308,6 +316,7 @@ def _kernel_counters(action) -> KernelCounters:
         sass={pc - start: action.sass_by_pc(pc) for pc in pcs},
         mangled=action.name(mangled) if mangled is not None else "",
         function_starts=tuple(found - start for found in starts) or (0,),
+        start=start,
     )
 
 

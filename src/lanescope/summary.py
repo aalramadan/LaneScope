@@ -63,7 +63,8 @@ class Instruction:
     space: str
     unit: str
     kind: str
-    width: int
+    # The bytes of each lane, which the counts of Nsight Compute leave open.
+    width: int | None
     line: int | None
     source: str
     instruction: str
@@ -658,7 +659,8 @@ def _merge_lines(
         for name in ("patterns", "excess_counts"):
             del line[name]
         owner = owners[(run, kernel)]
-        place = where if line["line"] is not None else (kernel, where)
+        placed = line["line"] is not None or line["origin"] is not None
+        place = where if placed else (kernel, where)
         key = (owner, file, place, instruction, space)
         entry = merged.get(key)
         if entry is None:

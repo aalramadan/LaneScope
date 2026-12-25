@@ -10,6 +10,7 @@ from lanescope import kernel_times, summary, summary_text, text_view, trace_repo
 from lanescope.commands import argument_types
 from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
 from lanescope.model.data_dependence import data_dependent
+from lanescope.nsight import report_summary
 from lanescope.trace import Space, Trace, read_metadata
 
 TRACE_HELP = "trace file, or recording folder for the trace with its worst line"
@@ -46,10 +47,16 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     explain.set_defaults(run=print_explanation)
 
     summing = commands.add_parser(
-        "summary", help="extra passes of every kernel and line of a recording, worst first"
+        "summary",
+        help="extra passes of every kernel and line of a recording or of a report of "
+        "Nsight Compute, worst first",
     )
     summing.add_argument(
-        "paths", nargs="+", type=pathlib.Path, help="recording folders or trace files"
+        "paths",
+        nargs="+",
+        type=pathlib.Path,
+        help="recording folders or trace files, or reports of Nsight Compute, "
+        f"which end in {' or '.join(report_summary.SUFFIXES)}",
     )
     summing.add_argument(
         "--global",
@@ -233,6 +240,9 @@ def require_pc(trace: Trace, pc: int, space: Space | None = None) -> list[Instru
 
 
 def _summary(args: argparse.Namespace) -> int:
+    reports = [path for path in args.paths if path.suffix in report_summary.SUFFIXES]
+    if reports:
+        return _summarize_reports(args, reports)
     found: dict[pathlib.Path, pathlib.Path] = {}
     given = 0
     for root in args.paths:
@@ -249,15 +259,7 @@ def _summary(args: argparse.Namespace) -> int:
     data = summary.summarize_files(paths, facts, by_template=not args.instances)
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
-    unit = "sectors" if args.global_memory else "wavefronts"
-    if args.json:
-        print(json.dumps(data, indent=2))
-    elif args.markdown:
-        print(
-            summary_text.render_summary_markdown(data, unit, args.limit, args.sort, args.full_names)
-        )
-    else:
-        print(summary_text.render_summary_text(data, unit, args.limit, args.sort, args.full_names))
+    _print_summary(args, data)
     if given > len(paths):
         repeated = given - len(paths)
         were = (
@@ -266,14 +268,7 @@ def _summary(args: argparse.Namespace) -> int:
             else "files were given twice and count"
         )
         print(f"lanescope: {repeated:,} trace {were} once.", file=sys.stderr)
-    if args.sort == "time" and not data["times"]:
-        print(
-            "lanescope: no kernel times to sort by, therefore the kernels keep the order of "
-            f"extra {summary_text.UNITS[unit][1]}.",
-            file=sys.stderr,
-        )
-    for note in summary_text.notes(data):
-        print(f"lanescope: {note}", file=sys.stderr)
+    _print_notes(args, data)
     first = next(path for path, read in zip(paths, facts, strict=True) if read is not None)
     arch = str(read_metadata(first).get("arch", ""))
     if (number := re.match(r"sm_(\d+)", arch)) and int(number[1]) >= CLUSTER_ARCH:
@@ -286,6 +281,58 @@ def _summary(args: argparse.Namespace) -> int:
         limit = f"{summary.MAX_TRACES:,}"
         print(f"lanescope: summed only the first {limit} trace files", file=sys.stderr)
     return 0
+
+
+def _summarize_reports(args: argparse.Namespace, reports: list[pathlib.Path]) -> int:
+    """Print the summary of reports of Nsight Compute, with the layout of a recording's."""
+    if len(reports) < len(args.paths):
+        other = next(path for path in args.paths if path not in reports)
+        raise ValueError(
+            "summary reads reports of Nsight Compute or recordings, not both in one call. "
+            f"{reports[0]} is a report and {other} is none."
+        )
+    for path in reports:
+        if not path.is_file():
+            raise ValueError(f"no such report of Nsight Compute: {path}")
+    # Two paths can name one report, which counts once.
+    found: dict[pathlib.Path, pathlib.Path] = {}
+    for path in reports:
+        found.setdefault(path.resolve(), path)
+    paths = list(found.values())
+    data = report_summary.summarize_reports(paths, _unit(args), by_template=not args.instances)
+    _print_summary(args, data)
+    _print_notes(args, data)
+    for note in report_summary.without_counters_notes(data):
+        print(f"lanescope: {note}", file=sys.stderr)
+    return 0
+
+
+def _unit(args: argparse.Namespace) -> str:
+    return "sectors" if args.global_memory else "wavefronts"
+
+
+def _print_summary(args: argparse.Namespace, data: dict) -> None:
+    unit = _unit(args)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    elif args.markdown:
+        print(
+            summary_text.render_summary_markdown(data, unit, args.limit, args.sort, args.full_names)
+        )
+    else:
+        print(summary_text.render_summary_text(data, unit, args.limit, args.sort, args.full_names))
+
+
+def _print_notes(args: argparse.Namespace, data: dict) -> None:
+    unit = _unit(args)
+    if args.sort == "time" and not data["times"]:
+        print(
+            "lanescope: no kernel times to sort by, therefore the kernels keep the order of "
+            f"extra {summary_text.UNITS[unit][1]}.",
+            file=sys.stderr,
+        )
+    for note in summary_text.notes(data):
+        print(f"lanescope: {note}", file=sys.stderr)
 
 
 def _read_facts(paths: list[pathlib.Path]) -> list[summary.TraceFacts | None]:

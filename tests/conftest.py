@@ -5,11 +5,13 @@ import pathlib
 import re
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
 
 from lanescope import demos
+from lanescope.cuda.driver import Driver, DriverError
 from lanescope.gui import server as gui
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
@@ -19,6 +21,37 @@ RTX_5070_DEVICE = json.loads(
 # A block of 256 threads with this much static shared memory fills an RTX 5070 with 6 blocks
 # per SM, and a pad of 128 bytes leaves room for 5.
 CROWDED_STATIC_BYTES = 16_000
+
+
+def has_gpu() -> bool:
+    """Return whether the driver of a GPU answers."""
+    try:
+        Driver().close()
+    except DriverError:
+        return False
+    return True
+
+
+class StandInMetric:
+    """An instanced metric of an Nsight Compute report, with its value per correlation ID."""
+
+    def __init__(self, instances):
+        self.ids, self.values = list(instances), list(instances.values())
+
+    def has_correlation_ids(self):
+        return True
+
+    def correlation_ids(self):
+        return types.SimpleNamespace(as_uint64=lambda index: self.ids[index])
+
+    def num_instances(self):
+        return len(self.ids)
+
+    def as_double(self, index):
+        return float(self.values[index])
+
+    def as_uint64(self, index):
+        return int(self.values[index])
 
 
 @contextlib.contextmanager

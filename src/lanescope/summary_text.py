@@ -120,11 +120,13 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
     instances = sum(len(kernel["instances"]) for kernel in kernels)
     templates = len({(kernel["run"], kernel["template"]) for kernel in kernels})
     grouped = f" in {plural(templates, 'template')}" if templates < instances else ""
+    measured = f", measured by {data['measured_by']}" if "measured_by" in data else ""
     view = View(
         [
             (
                 *(_listed([Code(run) for run in data["runs"]]) or ("no run",)),
-                f": {plural(data['traces'], 'launch')} of {plural(instances, 'kernel')}{grouped}",
+                f": {plural(data['traces'], 'launch')} of {plural(instances, 'kernel')}{grouped}"
+                f"{measured}",
             )
         ]
     )
@@ -163,6 +165,9 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
         view.closing += [(f"No line adds extra {noun}.",), *timing]
         return view
     view.tables.append(_line_table(data, lines, unit, limit, name))
+    if "record_commands" in data:
+        view.closing += _recording_steps(data["record_commands"][:limit])
+        return view
     worst = lines[0]
     step = "lanes" if unit == "sectors" else "suggest"
     action = "shows its threads" if step == "lanes" else "ranks its fixes"
@@ -179,6 +184,22 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
     )
     view.closing += timing
     return view
+
+
+def _recording_steps(commands: Sequence[str]) -> list[Sentence]:
+    """Return the next step after a report of Nsight Compute, which holds no addresses."""
+    records = (
+        "this command records the worst kernel"
+        if len(commands) == 1
+        else "these commands record the worst kernels"
+    )
+    return [
+        (
+            "A report of Nsight Compute holds no addresses. A recording shows the lanes of each "
+            f"access and ranks the fixes, and {records}:",
+        ),
+        *((Code(command),) for command in commands),
+    ]
 
 
 def _kernel_table(

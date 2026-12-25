@@ -11,9 +11,10 @@ import time
 
 import numpy as np
 import pytest
+from conftest import has_gpu
 
 from lanescope.cuda import nvrtc, toolchain
-from lanescope.cuda.driver import Driver, DriverError
+from lanescope.cuda.driver import Driver
 from lanescope.model import counters
 from lanescope.recorder import capture
 from lanescope.recorder.build import RECORDER_DIR, RecorderBuild, build_recorder
@@ -748,17 +749,9 @@ def test_environment_passes_the_launch_limit_only_when_set(tmp_path):
     assert env["LANESCOPE_LAUNCHES"] == "3"
 
 
-def _has_gpu() -> bool:
-    try:
-        Driver().close()
-    except DriverError:
-        return False
-    return True
-
-
 TOOLS = toolchain.find_toolchain()
 needs_gpu = pytest.mark.skipif(
-    TOOLS.nvrtc is None or shutil.which("g++") is None or not _has_gpu(),
+    TOOLS.nvrtc is None or shutil.which("g++") is None or not has_gpu(),
     reason="NVRTC, g++, and a GPU are needed",
 )
 
@@ -1931,7 +1924,7 @@ def gpu_major():
 
 
 needs_grid_cancel = pytest.mark.skipif(
-    TOOLS.cuda_include is None or not _has_gpu() or gpu_major() < 10,
+    TOOLS.cuda_include is None or not has_gpu() or gpu_major() < 10,
     reason="a GPU of sm_100 or newer, whose blocks can cancel the rest of the grid, is needed",
 )
 # Each block of steal_blocks takes the blocks that have not started yet, and those never run,

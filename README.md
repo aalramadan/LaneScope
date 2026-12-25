@@ -176,14 +176,14 @@ Some layouts break the alignment of a wide access, such as a padding of one floa
 
 Each split adds instructions. Therefore, at equal counts, a layout that keeps every access aligned ranks first. The compiler can also split wide accesses that stay aligned, since the printed code of a swizzle or a column layout indexes single floats. In that case, `suggest` names the accesses and the `--element` size whose code keeps them whole. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
 
-Some conflicts need more than one of these steps, such as those of an array with one extra column that the kernel never reads. For them, LaneScope packs the rows without the last columns that no recorded access uses, by rows or by columns, and XORs the place in each 128-byte line with bits of the line number. The recorded accesses decide which bits. The index of such a packing takes more arithmetic, therefore the list holds one only where it leaves at most half of the extra passes that the best other fix leaves. The trace covers only the recorded blocks, therefore check in the source that nothing uses the columns that the packing drops.
+Some conflicts need more than one of these steps. For example, an array may hold one extra column that the kernel never reads. LaneScope then drops the last columns that no recorded access uses and packs the remaining elements by rows or by columns. It also XORs the place of each element in its 128-byte line with bits of the line number. The recorded accesses determine these bits. The index of such a packing takes more arithmetic. Therefore, the list holds one only where it leaves at most half of the extra passes of the best other fix. A trace covers only the recorded blocks. Therefore, check in the source that nothing uses the dropped columns.
 
 ```text
 1. store the 32 rows of 36 bytes by columns of 4-byte elements without the last column, which no recorded access uses, with the place in each line k of 32 elements XORed with ((k & 0x3) << 1) ^ ((k & 0x4) << 2)
    excessive wavefronts 16 -> 0, 0 extra bytes
 ```
 
-A loop that clears a buffer with one value works in any order of the elements. Therefore, it can keep its index when the other accesses of the buffer move to a new layout. LaneScope finds such a loop in the trace as the stores of one source line that write the whole buffer in storage order, and it counts them in place. The fix names the line.
+A loop that clears a buffer with one value works in any order of the elements. Therefore, it can keep its index while the other accesses of the buffer move to a new layout. LaneScope finds such a loop in the trace as the stores of one source line that write the whole buffer in storage order. It then counts the layout with these stores in place and names the line under the fix.
 
 ```text
    Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index and clears the buffer in storage order, which holds only where it writes the same value everywhere. The trace holds no stored values, therefore check this in the source.

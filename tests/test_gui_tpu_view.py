@@ -180,3 +180,31 @@ def test_a_phone_shows_each_result_without_scrolling_sideways(opened, results, n
 
     expect(page.locator("#tpu-subtitle")).to_have_text(re.compile(re.escape(name)))
     assert page.evaluate("document.documentElement.scrollWidth") == 390
+
+
+def test_the_summary_the_comparison_and_the_tpu_results_show_one_at_a_time(opened, results):
+    for index, name in enumerate(("before", "after")):
+        (results / name).mkdir()
+        demos.transpose_trace(tiles_per_side=1 + index).save(results / name / "trace-0.npz")
+    page = opened(results / "before", results / "after", results)
+    views = {name: page.locator(f"#{name}-view") for name in ("summary", "comparison", "tpu")}
+
+    def only(shown):
+        for name, view in views.items():
+            expect(view).to_be_visible(visible=name == shown)
+
+    only("summary")
+    page.locator("#compare-button").click()
+    only("comparison")
+    expect(page).to_have_url(re.compile("#before="))
+    page.locator("#tpu-button").click()
+    only("tpu")
+    expect(page.locator("#tpu-button")).to_have_attribute("aria-pressed", "true")
+    page.go_back()
+    only("comparison")
+    expect(page.locator("#tpu-button")).to_have_attribute("aria-pressed", "false")
+    page.locator("#summary-button").click()
+    only("summary")
+    page.locator("#summary-lines tr").first.click()
+    expect(page.locator("#layout")).to_be_visible()
+    only(None)

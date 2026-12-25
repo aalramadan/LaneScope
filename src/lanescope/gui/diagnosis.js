@@ -72,8 +72,10 @@ function fixLine(advice) {
     return line;
   }
   const recorded = format.recordedValues(item);
-  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item, suggestions.counts_above)}.${recorded ? ` ${recorded}` : ""}`;
-  const shown = Object.entries(item.params).every(([key, value]) => state.change[key] === value);
+  what.textContent = `Fix by ${format.fixName(item.params)}. This ${format.fixEffect(item, suggestions.counts_above)}.${recorded ? ` ${recorded}` : ""}${item.storage_order ? ` ${item.storage_order.sentence}` : ""}`;
+  const shown =
+    Object.entries(item.params).every(([key, value]) => state.change[key] === value) &&
+    String(state.change.kept_pcs ?? "") === String(item.storage_order?.pcs ?? "");
   const button = document.createElement("button");
   button.type = "button";
   button.className = "primary-button";

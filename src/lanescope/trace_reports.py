@@ -1,5 +1,5 @@
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -184,16 +184,19 @@ def access(trace: Trace, row: int) -> dict:
     return data | _global_lanes(trace, row)
 
 
-def access_after(trace: Trace, buffer: Buffer, change: Change, row: int) -> dict:
+def access_after(
+    trace: Trace, buffer: Buffer, change: Change, row: int, kept_pcs: Collection[int] = ()
+) -> dict:
     """Return one row as access gives it after a layout change.
 
-    A row that the change needs issued as narrower accesses shows the first of them.
+    A row that the change needs issued as narrower accesses shows the first of them, and a
+    row of `kept_pcs` stays in place.
     """
     if not 0 <= row < len(trace):
         raise ValueError(f"the trace has no row {row}")
-    narrow, origin = split_accesses(trace, needed_split(trace, buffer, change))
+    narrow, origin = split_accesses(trace, needed_split(trace, buffer, change, kept_pcs))
     first = int(np.searchsorted(origin, row))
-    return access(apply_layout_change(narrow, buffer, change), first) | {"row": row}
+    return access(apply_layout_change(narrow, buffer, change, kept_pcs), first) | {"row": row}
 
 
 def whatif(
@@ -201,16 +204,18 @@ def whatif(
     buffer: Buffer,
     change: Change,
     launch_resources: Sequence[Mapping[str, Any]] = (),
+    kept_pcs: Collection[int] = (),
 ) -> dict:
     """Return the counters before and after a layout change of every instruction it affects.
 
     `split_pcs` names the instructions with lanes inside and outside the buffer, or below
     and above it, of which the change moves only some. `split_accesses` names the plain
     accesses that the change needs issued as narrower ones, which the counts after assume.
+    `storage_order` names the lines of `kept_pcs`, stores that keep their storage order.
     `launch` says what the extra bytes do to the launch, or is None without device facts.
     """
-    split = needed_split(trace, buffer, change)
-    comparisons = compare_layout_counters(trace, buffer, change, split)
+    split = needed_split(trace, buffer, change, kept_pcs)
+    comparisons = compare_layout_counters(trace, buffer, change, split, kept_pcs)
     if not comparisons:
         raise ValueError("no shared access of the trace falls inside the buffer")
     check = ranking.launch_check(trace, launch_resources)
@@ -223,6 +228,7 @@ def whatif(
         "later_shift": later_shift(buffer, change),
         "split_pcs": [f"{pc:#x}" for pc in split_pcs(trace, buffer)],
         "split_accesses": _split_record(split),
+        "storage_order": _storage_order_record(trace, sorted(kept_pcs)),
         "instructions": [
             {"before": as_record(trace, item.before), "after": as_record(trace, item.after)}
             for item in comparisons
@@ -254,7 +260,9 @@ def suggest(
     search that follow the input values, or for every such instruction of a given buffer.
     Each change gives its C++ forms for elements of `element_bytes` bytes, by default the width
     that most accesses of the buffer use, or of the narrower pieces that the change splits
-    accesses into, with that size, and its `launch`. `wide_accesses` names the plain accesses
+    accesses into, with that size, and its `launch`. `storage_order` names the lines whose
+    stores sweep the buffer and keep their storage order under a change, which holds only where
+    they write one value. `wide_accesses` names the plain accesses
     wider than the elements of the code, which a compiler can split. `untouched_tail` gives
     the bytes under SHORT_TAIL_BYTES between an inferred buffer and the next shared access,
     or None.
@@ -361,6 +369,7 @@ def suggest(
                 **_warp_counts(item.warps),
                 "launch": launch_record(item.launch) if item.launch else None,
                 "split_accesses": _split_record(item.split),
+                "storage_order": _storage_order_record(trace, item.kept_pcs),
                 "element_bytes": size,
                 "forms": codegen.layout_change_code(
                     chosen.buffer,
@@ -404,6 +413,29 @@ def _split_record(split: AccessSplit | None) -> dict | None:
     if split is None:
         return None
     return {"pcs": [f"{pc:#x}" for pc in split.pcs], "into_bytes": split.piece}
+
+
+def _storage_order_record(trace: Trace, pcs: Sequence[int]) -> dict | None:
+    """Return the lines whose stores keep their storage order, with a sentence, or None."""
+    if not pcs:
+        return None
+    lines: dict[tuple, dict] = {}
+    for pc in pcs:
+        place = trace.origin(pc)
+        if place is None:
+            place = None, *(trace.source_line(pc) or (None, None))
+        file, line, source = place
+        name = file.replace("\\", "/").rsplit("/", 1)[-1] if file else None
+        record = {"file": name, "line": line, "source": source, "pcs": []}
+        key = (file, line) if line is not None else (pc,)
+        lines.setdefault(key, record)["pcs"].append(f"{pc:#x}")
+    found = list(lines.values())
+    note = text_view.printable(text_view.kept_order_note(found))
+    return {
+        "pcs": [f"{pc:#x}" for pc in pcs],
+        "lines": found,
+        "sentence": f"{note[0].upper()}{note[1:]}.",
+    }
 
 
 def _fewest_record(

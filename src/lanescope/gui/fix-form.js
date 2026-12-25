@@ -3,7 +3,7 @@ import { $ } from "./dom.js";
 import * as format from "./format.js";
 import { renderSwizzleBits, sectorUse } from "./grid.js";
 import { renderGrids } from "./lanes.js";
-import { cancelWhatif, fixControlsMatchSelection, latest, selectionToken, state } from "./state.js";
+import { cancelWhatif, fixControlsMatchSelection, latest, sameBuffer, selectionToken, state } from "./state.js";
 import { scheduleWhatif } from "./whatif.js";
 
 const WHATIF_DELAY = 80;
@@ -107,7 +107,25 @@ function globalNote(access) {
   return intro + reading;
 }
 
+// A ranked fix that leaves some stores in place keeps them while the controls show that fix.
+export function keepStorageOrder(item) {
+  const { start, size } = state.buffer;
+  state.kept = item.storage_order
+    ? { traceId: state.traceId, buffer: { start, size }, params: item.params, pcs: item.storage_order.pcs }
+    : null;
+}
+
 export function readControls() {
+  const change = controlValues();
+  const { kept } = state;
+  const shown =
+    kept?.traceId === state.traceId &&
+    sameBuffer(kept.buffer, state.buffer) &&
+    Object.entries(kept.params).every(([key, value]) => change[key] === value);
+  return shown ? { ...change, kept_pcs: kept.pcs } : change;
+}
+
+function controlValues() {
   const kind = document.querySelector('input[name="kind"]:checked').value;
   if (kind === "padding") {
     return {
@@ -216,6 +234,7 @@ export function onKindChanged() {
   if (kind !== "none" && !state.edited.has(kind)) {
     const best = bestOfKind(kind);
     if (best) {
+      keepStorageOrder(best);
       writeControls(best.params);
     } else {
       state.unseeded = kind;
@@ -232,6 +251,7 @@ export function seedOpenKind() {
     return;
   }
   state.unseeded = null;
+  keepStorageOrder(best);
   writeControls(best.params);
   followControls();
 }

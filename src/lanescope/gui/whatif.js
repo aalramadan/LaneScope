@@ -102,6 +102,9 @@ function renderWhatifResult() {
   if (result.split_accesses) {
     notes.push(format.splitNote(result.split_accesses));
   }
+  if (result.storage_order) {
+    notes.push(result.storage_order.sentence);
+  }
   const note = document.createElement("p");
   note.className = "note";
   note.textContent = notes.join(" ");

@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 import numpy as np
 import pytest
 
-from lanescope import demos, html_report
+from lanescope import demos, html_report, trace_reports
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 
@@ -129,6 +129,7 @@ def test_suggestions_name_the_global_sectors_of_a_change_that_alters_them(monkey
         "warps_with_excess": None,
         "launch": None,
         "split_accesses": None,
+        "storage_order": None,
     }
     found = {
         "buffer": {"start": 0, "size": 8192},
@@ -256,3 +257,15 @@ def test_the_excess_and_the_bank_conflicts_stay_in_view_at_a_width_of_1200_pixel
         cell = page.locator(".scroll th", has_text=name).first.bounding_box()
         assert cell is not None and cell["x"] + cell["width"] <= view["x"] + view["width"], name
     page.close()
+
+
+def test_suggestions_name_the_line_that_keeps_its_storage_order(coarse_bin_mask, monkeypatch):
+    found = trace_reports.suggest
+
+    def kept_first(*args, **kwargs):
+        data = found(*args, **kwargs | {"limit": 50})
+        return data | {"changes": [item for item in data["changes"] if item["storage_order"]]}
+
+    monkeypatch.setattr(html_report.trace_reports, "suggest", kept_first)
+    page = html_report.render_trace_report(coarse_bin_mask)
+    assert "Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index" in page

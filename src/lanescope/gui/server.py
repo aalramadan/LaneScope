@@ -625,7 +625,8 @@ def _whatif(loaded: LoadedTrace, buffer: Buffer, body: dict) -> dict:
             f"the changed buffer would end at byte {end:,}, beyond the {MAX_BLOCK_SHARED:,} bytes "
             "of shared memory that a block can have on any GPU"
         )
-    data = trace_reports.whatif(trace, buffer, change, loaded.launch_resources)
+    kept = _kept_pcs(body["change"].get("kept_pcs", []))
+    data = trace_reports.whatif(trace, buffer, change, loaded.launch_resources, kept)
     element = _element_bytes(_widths(trace, buffer))
     data["element_bytes"] = element
     launch = data["launch"]
@@ -640,8 +641,15 @@ def _whatif(loaded: LoadedTrace, buffer: Buffer, body: dict) -> dict:
     if row is not None:
         if not isinstance(row, int) or isinstance(row, bool):
             raise ValueError("row must be an integer")
-        data["access"] = trace_reports.access_after(trace, buffer, change, row)
+        data["access"] = trace_reports.access_after(trace, buffer, change, row, kept)
     return data
+
+
+def _kept_pcs(texts: object) -> list[int]:
+    """Return the PCs of the stores that a change leaves in place, from texts such as 0x120."""
+    if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+        raise ValueError("kept_pcs must be a list of PCs such as 0x120")
+    return [int(text, 16) for text in texts]
 
 
 def _totals(overview: dict, changed: list[dict]) -> dict:

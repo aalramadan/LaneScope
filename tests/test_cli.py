@@ -2122,3 +2122,24 @@ def test_validate_verdict_leaves_out_the_timing_dependent_counts(tmp_path):
     assert nsight_check._verdict(tmp_path / "validation.json") == (
         "LaneScope matches Nsight Compute in 1 of 2 instruction counts."
     )
+
+
+def test_suggest_and_whatif_name_the_line_that_keeps_its_storage_order(
+    tmp_path, capsys, coarse_bin_mask
+):
+    path = tmp_path / "mask.npz"
+    coarse_bin_mask.save(path)
+    note = "Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index and clears the buffer"
+    assert main(["suggest", str(path), "--pc", "0x5920"]) == 0
+    fix = capsys.readouterr().out.split("store the 256 rows of 64 bytes by columns")[1]
+    assert "excessive wavefronts 3840 -> 0" in fix.split("\n\n")[0]
+    assert note in fix.split("\n\n")[0]
+    command = ["whatif", str(path), "--pc", "0x5920", "--columns", "64:4", "--json"]
+    assert main([*command, "--keep-order", "0x930", "0x1110"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert sum(item["after"]["excessive"] for item in data["instructions"]) == 0
+    assert main([*command[:-1], "--keep-order", "0x930", "0x1110"]) == 0
+    assert note in capsys.readouterr().out
+    assert main(command) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert sum(item["after"]["excessive"] for item in data["instructions"]) == 19200

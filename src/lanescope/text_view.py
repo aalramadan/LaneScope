@@ -59,6 +59,23 @@ def split_accesses_note(pcs: list[str], piece: int) -> str:
     )
 
 
+def kept_order_note(lines: list[dict]) -> str:
+    """Return the sentences on the stores that keep their storage order under a layout change."""
+    names = []
+    for line in lines:
+        name = f"line {line['line']}" if line["line"] is not None else "the store"
+        if line["file"] is not None:
+            name += f" of {line['file']}"
+        names.append(f"{name} ({pc_names(line['pcs'])})")
+    one = len(names) == 1
+    return (
+        f"{listed(names)} {'keeps its' if one else 'keep their'} index and "
+        f"{'clears' if one else 'clear'} the buffer in storage order, which holds only where "
+        f"{'it writes' if one else 'each writes'} the same value everywhere. The trace holds no "
+        "stored values, therefore check this in the source"
+    )
+
+
 def wide_accesses_note(pcs: list[str], size: int) -> str:
     """Return the sentences on the wide accesses that code for narrower elements can split."""
     return (

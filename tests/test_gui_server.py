@@ -798,3 +798,18 @@ def test_whatif_route_declares_a_padding_of_dynamic_shared_memory_through_a_poin
     assert forms == {form["label"]: form["code"] for form in padding["forms"]}
     assert "reinterpret_cast<T (*)[" in forms["Declaration"]
     assert "__shared__" not in forms["Declaration"]
+
+
+def test_whatif_route_leaves_the_kept_stores_of_a_change_in_place(tmp_path, coarse_bin_mask):
+    coarse_bin_mask.save(tmp_path / "mask.npz")
+    library = gui.Library([tmp_path], background=False)
+    change = {"kind": "columns", "row_bytes": 64, "element_bytes": 4, "rows": 256}
+    body = {"id": "0/mask.npz", "buffer": {"start": 0x400, "size": 16384}, "row": 1}
+    kept = {"kept_pcs": ["0x930", "0x1110"]}
+    data = gui.answer_post(library, "/api/whatif", body | {"change": change | kept})
+    assert data["totals"]["wavefronts"]["excessive"] == {"before": 3840, "after": 0}
+    assert data["access"]["achieved"] == 1
+    moved = gui.answer_post(library, "/api/whatif", body | {"change": change})
+    assert moved["totals"]["wavefronts"]["excessive"] == {"before": 3840, "after": 19200}
+    with pytest.raises(ValueError, match="kept_pcs must be a list"):
+        gui.answer_post(library, "/api/whatif", body | {"change": change | {"kept_pcs": 1}})

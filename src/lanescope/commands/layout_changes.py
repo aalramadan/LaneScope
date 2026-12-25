@@ -43,6 +43,14 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         type=argument_types.columns,
         help="ROW_BYTES:ELEMENT_BYTES, the rows of the buffer stored by columns",
     )
+    change.add_argument(
+        "--keep-order",
+        type=argument_types.prefixed_integer,
+        nargs="+",
+        default=[],
+        metavar="PC",
+        help="stores that clear the buffer with one value and keep their storage order",
+    )
     change.add_argument("--json", action="store_true", help="print JSON for tools and agents")
     change.set_defaults(run=_whatif)
 
@@ -96,6 +104,8 @@ def print_layout_comparison(buffer: layouts.Buffer, data: dict) -> None:
         print(_split_note(data["split_pcs"]))
     if split := data["split_accesses"]:
         print(text_view.split_accesses_note(split["pcs"], split["into_bytes"]))
+    if kept := data["storage_order"]:
+        print(kept["sentence"])
     print(
         f"{'pc':8}{'line':>5}  {'space':7}{'kind':7}{'unit':11}{'before':>8}{'after':>8}"
         f"{'ideal':>7}{'excessive before':>18}{'after':>7}"
@@ -130,7 +140,11 @@ def _whatif(args: argparse.Namespace) -> int:
             trace, trace_reports.worst_shared_pc(trace) if pc is None else pc
         )
     change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(buffer, *args.columns)
-    data = trace_reports.whatif(trace, buffer, change, _launch_resources(path, trace))
+    for kept in args.keep_order:
+        trace_views.require_pc(trace, kept, Space.SHARED)
+    data = trace_reports.whatif(
+        trace, buffer, change, _launch_resources(path, trace), args.keep_order
+    )
     if picked is not None:
         data = {"picked": picked} | data
     if args.json:
@@ -422,6 +436,8 @@ def _fix_lines(number: int, item: dict, element: int) -> list[str]:
     ]
     if split := item["split_accesses"]:
         lines.append(f"{indent}{text_view.split_accesses_note(split['pcs'], split['into_bytes'])}")
+    if kept := item["storage_order"]:
+        lines.append(f"{indent}{kept['sentence']}")
     code = _code_lines(item["forms"], item["element_bytes"] != element)
     lines += [f"{indent}{line}" for line in code]
     if item["launch"] is not None:

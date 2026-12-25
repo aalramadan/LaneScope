@@ -49,6 +49,36 @@ def vector_filled_transpose():
 
 
 @pytest.fixture
+def coarse_bin_mask():
+    """Return the bin mask of the RasterizeCoarse kernel of PyTorch3D in two blocks.
+
+    Two loops of bitmask.cuh:29 clear its 4,096 words in storage order, one once and one before
+    each of four chunks, and each lane reads the 16 words of one of its 256 bins.
+    """
+    start, words = 0x400, 16
+    accesses = []
+    for block in range(2):
+        for pc in (0x930, *[0x1110] * 4):
+            for first in range(0, 256 * words, 32):
+                lanes = tuple(start + 4 * (first + lane) for lane in range(32))
+                warp = first // 32 % 16
+                accesses.append(Access(pc, Space.SHARED, Kind.STORE, 4, lanes, block, warp))
+        for warp in range(8):
+            for word in range(words):
+                lanes = tuple(start + 4 * ((32 * warp + lane) * words + word) for lane in range(32))
+                accesses.append(Access(0x5920, Space.SHARED, Kind.LOAD, 4, lanes, block, warp))
+    metadata = {
+        "arch": "sm_120",
+        "listing": True,
+        "lines": {"0x930": 110, "0x1110": 121, "0x5920": 208},
+        "origins": {"0x930": [0, 29], "0x1110": [0, 29], "0x5920": [0, 62]},
+        "origin_files": ["/src/rasterize_coarse/bitmask.cuh"],
+        "origin_text": [{"29": "      data[i] = 0;", "62": "int bit_idx = _get_bit_idx(d);"}],
+    }
+    return Trace.from_accesses(accesses, metadata)
+
+
+@pytest.fixture
 def vector_row_sums():
     """Return rows of 64 floats that 4-byte stores fill and that 16-byte loads read in turn.
 

@@ -138,6 +138,7 @@ def whatif(
     swizzle_shift: int = 0,
     columns_row_bytes: int = 0,
     columns_element_bytes: int = 0,
+    kept_pcs: list[str] | None = None,
 ) -> dict:
     """Predict the counters after a padding, an XOR swizzle, or a column layout of a shared buffer.
 
@@ -148,7 +149,9 @@ def whatif(
     inside and outside the buffer, of which the change moves only the lanes inside.
     split_accesses gives the pcs of the plain loads and stores whose alignment the change
     breaks, which the compiler then issues as narrower ones, or null; the counters after
-    count them as accesses of into_bytes bytes. launch
+    count them as accesses of into_bytes bytes. kept_pcs names stores that clear the buffer
+    in storage order and keep their index, as storage_order of a change of suggest does, and
+    storage_order gives their lines, or null. launch
     says what the extra bytes do to the launch of the kernel: the outcome (same launch,
     fits, fewer blocks, or over the limit), the shared memory of a block before and after in
     bytes_before and bytes_after, whether it is a lower bound, the blocks per SM in
@@ -186,7 +189,10 @@ def whatif(
         picked = worst_fixable_line(path)
         path = pathlib.Path(picked["trace"])
     trace, resources = _load(path)
-    return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources))
+    kept = [_address(pc) for pc in kept_pcs or []]
+    for pc in kept:
+        trace_views.require_pc(trace, pc, Space.SHARED)
+    return _with_picked(picked, trace_reports.whatif(trace, buffer, change, resources, kept))
 
 
 def suggest(
@@ -227,7 +233,11 @@ def suggest(
     the best estimates that were counted in full and alone are listed; null otherwise.
     Each change gives in launch what its extra bytes do to the launch of the kernel, as
     whatif does, and in split_accesses the plain loads and stores whose alignment it
-    breaks, as whatif does. wide_accesses names the plain accesses of bytes bytes that the
+    breaks, as whatif does. storage_order, null for most changes, names the lines whose
+    stores clear the whole buffer in storage order and keep their index under the change,
+    with their pcs and a sentence to show. Such a change holds only where each of these lines
+    writes one value everywhere, which the trace does not show, therefore check the source or
+    ask the user. wide_accesses names the plain accesses of bytes bytes that the
     compiler can split under the code of a swizzle or a column layout for narrower elements,
     which then removes less than predicted; element_bytes of that size keeps them whole.
     Among changes of equal counts, one that keeps every access aligned ranks first, then one

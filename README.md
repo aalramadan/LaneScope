@@ -176,6 +176,14 @@ Some layouts break the alignment of a wide access, such as a padding of one floa
 
 Each split adds instructions. Therefore, at equal counts, a layout that keeps every access aligned ranks first. The compiler can also split wide accesses that stay aligned, since the printed code of a swizzle or a column layout indexes single floats. In that case, `suggest` names the accesses and the `--element` size whose code keeps them whole. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
 
+A loop that clears a buffer with one value works in any order of the elements. Therefore, it can keep its index when the other accesses of the buffer move to a new layout. LaneScope finds such a loop in the trace as the stores of one source line that write the whole buffer in storage order, and it counts them in place. The fix names the line.
+
+```text
+   Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index and clears the buffer in storage order, which holds only where it writes the same value everywhere. The trace holds no stored values, therefore check this in the source.
+```
+
+At equal counts, a fix that moves every access ranks before such a fix. `lanescope whatif --keep-order 0x930 0x1110` counts any other layout with these stores in place.
+
 A buffer with more than 32,768 distinct accesses, such as the bins of a histogram, would take minutes to count under each of a thousand layouts. Therefore, LaneScope estimates each layout on a sample of 8,192 accesses and counts up to 48 of the best estimates in full. The output names the sample. Every count that it lists is exact. On the histogram kernel of CatBoost, with one million distinct accesses, the search takes 27 seconds in place of eight minutes.
 
 ### ⏺️ Record Your Own Program

@@ -2,7 +2,7 @@ import { getJSON, isAbort } from "./api.js";
 import { showError } from "./banner.js";
 import { renderDiagnosis } from "./diagnosis.js";
 import { $ } from "./dom.js";
-import { readControls, seedOpenKind, writeControls } from "./fix-form.js";
+import { keepStorageOrder, readControls, seedOpenKind, writeControls } from "./fix-form.js";
 import * as format from "./format.js";
 import { fixControlsMatchSelection, latest, state } from "./state.js";
 import { scheduleWhatif } from "./whatif.js";
@@ -52,6 +52,7 @@ export function applySuggestion(item) {
   }
   state.edited.add(item.params.kind);
   state.unseeded = null;
+  keepStorageOrder(item);
   writeControls(item.params);
   state.change = readControls();
   scheduleWhatif(0);
@@ -142,6 +143,12 @@ function renderSuggestions() {
       split.className = "split";
       split.textContent = format.splitNote(item.split_accesses);
       button.append(split);
+    }
+    if (item.storage_order) {
+      const kept = document.createElement("span");
+      kept.className = "split";
+      kept.textContent = item.storage_order.sentence;
+      button.append(kept);
     }
     if (item.launch) {
       const launch = document.createElement("span");

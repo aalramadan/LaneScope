@@ -312,6 +312,7 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
         "split_pcs",
         "split_accesses",
         "wide_accesses",
+        "storage_order",
         "counts_above",
         "dependent_instructions",
         "ranks_dependent",
@@ -322,6 +323,16 @@ def test_the_tool_descriptions_name_every_key_of_the_fix_search():
 
 def test_the_whatif_description_names_the_accesses_that_a_change_needs_split():
     assert "split_accesses" in (mcp_server.whatif.__doc__ or "")
+
+
+@pytest.mark.parametrize(("kept", "excess"), [(["0x930", "0x1110"], 0), (None, 19200)])
+def test_whatif_leaves_the_stores_of_the_kept_pcs_in_place(tmp_path, coarse_bin_mask, kept, excess):
+    coarse_bin_mask.save(tmp_path / "mask.npz")
+    data = mcp_server.whatif(
+        str(tmp_path / "mask.npz"), 0x400, 16384, columns_row_bytes=64, columns_element_bytes=4,
+        kept_pcs=kept,
+    )  # fmt: skip
+    assert sum(item["after"]["excessive"] for item in data["instructions"]) == excess
 
 
 def descriptions():

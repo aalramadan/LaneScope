@@ -529,3 +529,42 @@ def test_suggest_of_a_trace_takes_the_worst_line_that_a_layout_can_fix():
     assert (data["inferred"]["pc"], data["inferred"]["line"]) == ("0x17b0", 163)
     assert data["inferred"]["passed_dependent"] == {"pc": "0xbe0", "line": 145, "excessive": 11196}
     assert data["changes"][0]["excessive_after"] < data["changes"][0]["excessive_before"]
+
+
+def test_suggest_names_the_line_that_keeps_its_storage_order_and_whatif_counts_it_in_place(
+    coarse_bin_mask,
+):
+    changes = trace_reports.suggest(coarse_bin_mask, pc=0x5920, limit=50)["changes"]
+    assert changes[0]["storage_order"] is None
+    item = next(item for item in changes if item["storage_order"])
+    kept = item["storage_order"]
+    assert item["params"] == {"kind": "columns", "row_bytes": 64, "element_bytes": 4, "rows": 256}
+    assert kept["pcs"] == ["0x930", "0x1110"]
+    assert kept["lines"] == [
+        {"file": "bitmask.cuh", "line": 29, "source": "data[i] = 0;", "pcs": ["0x930", "0x1110"]}
+    ]
+    assert kept["sentence"] == (
+        "Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index and clears the buffer in "
+        "storage order, which holds only where it writes the same value everywhere. The trace "
+        "holds no stored values, therefore check this in the source."
+    )
+    buffer, change = layouts.Buffer(0x400, 16384), layouts.ColumnMajor(64, 4, 256)
+    pcs = [0x930, 0x1110]
+    data = trace_reports.whatif(coarse_bin_mask, buffer, change, kept_pcs=pcs)
+    assert data["storage_order"] == kept
+    assert sum(pair["after"]["excessive"] for pair in data["instructions"]) == 0
+    row = int(np.flatnonzero(coarse_bin_mask.pc == 0x930)[1])
+    before = trace_reports.access(coarse_bin_mask, row)
+    assert trace_reports.access_after(coarse_bin_mask, buffer, change, row, pcs) == before
+    assert trace_reports.access_after(coarse_bin_mask, buffer, change, row)["achieved"] == 16
+
+
+def test_suggest_names_a_store_without_a_source_line_by_its_pc(coarse_bin_mask):
+    trace = dataclasses.replace(coarse_bin_mask, metadata={"arch": "sm_120", "listing": True})
+    changes = trace_reports.suggest(trace, pc=0x5920, limit=50)["changes"]
+    kept = next(item["storage_order"] for item in changes if item["storage_order"])
+    assert [line["pcs"] for line in kept["lines"]] == [["0x930"], ["0x1110"]]
+    assert kept["sentence"].startswith(
+        "The store (pc 0x930) and the store (pc 0x1110) keep their index and clear the buffer in "
+        "storage order, which holds only where each writes the same value everywhere."
+    )

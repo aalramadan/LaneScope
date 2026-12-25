@@ -854,3 +854,44 @@ def test_a_search_leaves_the_counts_of_arrays_above_alone_when_no_change_alters_
     found = ranking.search(trace, layouts.Buffer(1024, 32 * 128))
     assert found.suggestions[0].excessive_before == 992
     assert found.suggestions[0].excessive_sectors_before == 0
+
+
+MASK_COLUMNS = layouts.ColumnMajor(64, 4, 256)
+
+
+def test_search_keeps_the_storage_order_of_the_loops_that_clear_a_transposed_bin_mask(
+    coarse_bin_mask,
+):
+    buffer = layouts.Buffer(0x400, 16384)
+    moved = layouts.compare_layout_counters(coarse_bin_mask, buffer, MASK_COLUMNS)
+    assert sum(item.after.excessive for item in moved) == 19200
+    found = ranking.search_instruction(coarse_bin_mask, 0x5920).best
+    assert found.buffer == buffer
+    columns = next(item for item in found.suggestions if item.change == MASK_COLUMNS)
+    assert columns.kept_pcs == (0x930, 0x1110)
+    assert (columns.excessive_before, columns.excessive_after) == (3840, 0)
+    assert (columns.wavefronts_after, columns.extra_bytes) == (1280 + 256, 0)
+    kept = layouts.compare_layout_counters(
+        coarse_bin_mask, buffer, MASK_COLUMNS, kept_pcs=columns.kept_pcs
+    )
+    assert sum(item.after.achieved for item in kept) == columns.wavefronts_after
+
+
+def test_among_equal_counts_a_change_that_keeps_stores_in_place_ranks_last(coarse_bin_mask):
+    found = ranking.search_instruction(coarse_bin_mask, 0x5920).best.suggestions
+    free = [bool(item.kept_pcs) for item in found if item.excessive_after == 0]
+    assert free == sorted(free)
+    assert set(free) == {False, True}
+
+
+def test_search_keeps_stores_in_place_only_where_the_moved_stores_conflict(coarse_bin_mask):
+    found = ranking.search_instruction(coarse_bin_mask, 0x5920).best.suggestions
+    moved = {item.change: item.excessive_after for item in found if not item.kept_pcs}
+    kept = [item for item in found if item.kept_pcs]
+    assert not any(isinstance(item.change, layouts.Padding) for item in kept)
+    assert all(item.excessive_after < moved.get(item.change, 3840) for item in kept)
+
+
+def test_search_keeps_no_store_that_alone_fills_the_buffer():
+    found = ranking.search(demos.transpose_trace(), TILE_BUFFER).suggestions
+    assert not any(item.kept_pcs for item in found)

@@ -423,3 +423,10 @@ def test_column_layout_of_rows_wider_than_the_buffer_names_the_row_size():
     change = layouts.ColumnMajor.of_buffer(TILE_BUFFER, 8192, 4)
     with pytest.raises(ValueError, match="no whole number of 8192-byte rows"):
         change.check(TILE_BUFFER)
+
+
+def test_a_padding_keeps_no_store_in_place():
+    with pytest.raises(ValueError, match="keeps none in place"):
+        layouts.apply_layout_change(
+            demos.transpose_trace(), layouts.Buffer(0, 4096), layouts.Padding(128, 4), [0x100]
+        )

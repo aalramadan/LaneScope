@@ -990,3 +990,24 @@ def test_the_summary_on_a_phone_keeps_room_for_the_line_and_kernel_names(browser
                 box = header.bounding_box()
                 assert box is not None and box["width"] >= 96, (name, box)
         context.close()
+
+
+def test_a_fix_that_keeps_a_clear_loop_in_place_names_its_line_and_counts_it_unmoved(
+    browser, tmp_path, serve, coarse_bin_mask
+):
+    coarse_bin_mask.save(tmp_path / "mask.npz")
+    with serve([tmp_path]) as server:
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        fixes = page.locator("#suggestion-list button")
+        columns = fixes.filter(has_text="store the 256 rows of 64 bytes by columns")
+        note = "Line 29 of bitmask.cuh (pcs 0x930 and 0x1110) keeps its index"
+        expect(columns).to_contain_text(note)
+        columns.click()
+        expect(page.locator("#result .hero .figure")).to_have_text("0")
+        expect(page.locator("#result")).to_contain_text(note)
+        page.locator("#columns-row").select_option("128")
+        expect(page.locator("#result")).not_to_contain_text(note)
+        page.locator("#columns-row").select_option("64")
+        expect(page.locator("#result")).to_contain_text(note)
+        page.close()

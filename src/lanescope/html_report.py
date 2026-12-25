@@ -235,6 +235,7 @@ def _suggestions(
         )
         + f'<td class="num">{item["extra_bytes"]}</td></tr>'
         + _split_row(item["split_accesses"], 5 if sectors else 4)
+        + _storage_order_row(item["storage_order"], 5 if sectors else 4)
         + _launch_row(item["launch"], 5 if sectors else 4)
         for item in data["changes"]
     )
@@ -269,6 +270,13 @@ def _split_row(split: dict | None, columns: int) -> str:
     note = text_view.split_accesses_note(split["pcs"], split["into_bytes"])
     sentence = html.escape(f"{note[0].upper()}{note[1:]}.")
     return f'<tr class="split"><td colspan="{columns}">{sentence}</td></tr>'
+
+
+def _storage_order_row(kept: dict | None, columns: int) -> str:
+    """Return the row under a change that names the stores it leaves in place, or nothing."""
+    if kept is None:
+        return ""
+    return f'<tr class="split"><td colspan="{columns}">{html.escape(kept["sentence"])}</td></tr>'
 
 
 def _launch_row(launch: dict | None, columns: int) -> str:

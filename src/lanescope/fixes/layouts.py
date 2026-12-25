@@ -1,5 +1,6 @@
 import dataclasses
 import functools
+from collections.abc import Collection
 
 import numpy as np
 
@@ -346,15 +347,17 @@ def keeps_aligned(change: Change, width: int) -> bool:
     return change.keeps_whole(width) and pad % width == 0
 
 
-def needed_split(trace: Trace, buffer: Buffer, change: Change) -> AccessSplit | None:
+def needed_split(
+    trace: Trace, buffer: Buffer, change: Change, kept_pcs: Collection[int] = ()
+) -> AccessSplit | None:
     """Return the accesses inside the buffer that the change has issued as narrowest ones.
 
     A change that breaks the alignment of the widest access lets the compiler issue only
     narrower ones, which the counts take as accesses of the narrowest piece. None stands for
     a change that keeps every access aligned, or for one that breaks an access that keeps
-    its width or the alignment of the narrowest piece.
+    its width or the alignment of the narrowest piece. The accesses of `kept_pcs` stay in place.
     """
-    inside = lanes_inside(trace, buffer).any(axis=1)
+    inside = lanes_inside(trace, buffer).any(axis=1) & ~np.isin(trace.pc, list(kept_pcs))
     if not inside.any():
         return None
     piece = smallest_piece(trace, inside)
@@ -394,18 +397,29 @@ def split_accesses(trace: Trace, split: AccessSplit | None) -> tuple[Trace, np.n
     return narrow.with_addresses(addresses, np.where(split_rows, split.piece, narrow.width)), origin
 
 
-def apply_layout_change(trace: Trace, buffer: Buffer, change: Change) -> Trace:
-    """Return the trace with every shared access inside the buffer moved by the change."""
-    return trace.with_addresses(BufferLanes(trace, buffer).moved(change))
+def apply_layout_change(
+    trace: Trace, buffer: Buffer, change: Change, kept_pcs: Collection[int] = ()
+) -> Trace:
+    """Return the trace with every shared access inside the buffer moved by the change.
+
+    The accesses of `kept_pcs`, such as a loop that clears the buffer in storage order, stay
+    in place, which only a change that permutes the buffer allows.
+    """
+    if kept_pcs and isinstance(change, Padding):
+        raise ValueError("a padding moves every access of the buffer and keeps none in place")
+    return trace.with_addresses(BufferLanes(trace, buffer, kept_pcs).moved(change))
 
 
 class BufferLanes:
     """The shared lanes of a trace inside a buffer and above it, found once for many changes."""
 
-    def __init__(self, trace: Trace, buffer: Buffer) -> None:
+    def __init__(self, trace: Trace, buffer: Buffer, kept_pcs: Collection[int] = ()) -> None:
         self.trace = trace
         self.buffer = buffer
-        self.rows, self.lanes = np.nonzero(lanes_inside(trace, buffer))
+        inside = lanes_inside(trace, buffer)
+        if kept_pcs:
+            inside &= ~np.isin(trace.pc, list(kept_pcs))[:, None]
+        self.rows, self.lanes = np.nonzero(inside)
         self.offsets = trace.addr[self.rows, self.lanes] - np.uint64(buffer.start)
         # Every access width is a power of two, and a mask tests alignment faster than a remainder.
         self.width_masks = trace.width[self.rows].astype(np.uint64) - np.uint64(1)
@@ -454,14 +468,19 @@ class BufferLanes:
 
 
 def compare_layout_counters(
-    trace: Trace, buffer: Buffer, change: Change, split: AccessSplit | None = None
+    trace: Trace,
+    buffer: Buffer,
+    change: Change,
+    split: AccessSplit | None = None,
+    kept_pcs: Collection[int] = (),
 ) -> list[Comparison]:
     """Return the counters before and after the change of every instruction it affects.
 
-    After the change, the accesses of a split go as narrower ones in turn.
+    After the change, the accesses of a split go as narrower ones in turn, and those of
+    `kept_pcs` stay in place.
     """
     narrow, origin = split_accesses(trace, split)
-    changed = apply_layout_change(narrow, buffer, change)
+    changed = apply_layout_change(narrow, buffer, change, kept_pcs)
     active = narrow.active()
     shared = (narrow.space == Space.SHARED)[:, None] & active
     moved = ((changed.addr != narrow.addr) & active).any(axis=1) | (

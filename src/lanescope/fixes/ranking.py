@@ -17,16 +17,16 @@ from lanescope.fixes.layouts import (
     lanes_inside,
     later_shift,
     smallest_piece,
-    split_accesses,
     split_pcs,
     splittable,
 )
+from lanescope.fixes.repeated_rows import RepeatedRows
+from lanescope.fixes.storage_sweeps import storage_order_stores
 from lanescope.model import batch_counts, launch_limits
 from lanescope.model.counters import (
     InstructionKey,
     count_instructions,
     pattern_classes,
-    row_classes,
 )
 from lanescope.model.data_dependence import data_dependent, may_follow_input
 from lanescope.model.shared_memory import WAVEFRONT_BYTES
@@ -51,7 +51,7 @@ LAUNCH_ORDER = {
 }
 KEEPS_LAUNCH = (launch_limits.Outcome.SAME_LAUNCH, launch_limits.Outcome.FITS)
 # The metadata of a trace that the counts of its accesses, their splits, and buffers read.
-COUNTED_METADATA = ("arch", "opcodes", "listing", "lines")
+COUNTED_METADATA = ("arch", "opcodes", "listing", "lines", "origins")
 # The most rows that one count of many candidate changes stacks, which bounds its memory.
 STACKED_ROWS = 1 << 15
 # Past this many distinct rows, the instructions that follow the input values count each
@@ -124,6 +124,8 @@ class Suggestion:
     warps: WarpSpread | None = None
     # The accesses that the change splits, or None for a change that keeps every access whole.
     split: AccessSplit | None = None
+    # The stores that keep their storage order, which holds where they write one value.
+    kept_pcs: tuple[int, ...] = ()
 
     @property
     def keeps_launch(self) -> bool:
@@ -260,60 +262,6 @@ class LayoutSearch:
         return self.suggestions[0].excessive_before - self.suggestions[0].excessive_after
 
 
-@dataclasses.dataclass(frozen=True)
-class RepeatedRows:
-    """The distinct accesses of some recorded rows, and the access that each row repeats.
-
-    Recordings repeat each access in many CTAs. A layout change moves equal rows alike,
-    therefore every step of a search runs on the distinct accesses alone. `warps` numbers the
-    warp of each recorded row.
-    """
-
-    accesses: Trace
-    classes: np.ndarray
-    warps: np.ndarray
-
-    @classmethod
-    def of_trace(cls, trace: Trace) -> "RepeatedRows":
-        """Return the distinct accesses of a trace in the order of their first rows."""
-        first, classes = row_classes(trace)
-        warps = trace.cta.astype(np.uint64) << np.uint64(32) | trace.warp
-        return cls(trace.select(first), classes, warps)
-
-    def __len__(self) -> int:
-        """Return the number of recorded rows."""
-        return len(self.classes)
-
-    def select(self, kept: np.ndarray) -> "RepeatedRows":
-        """Return the recorded rows of the accesses that a mask keeps."""
-        if kept.all():
-            return self
-        rows = kept[self.classes]
-        place = np.cumsum(kept) - 1
-        return RepeatedRows(self.accesses.select(kept), place[self.classes[rows]], self.warps[rows])
-
-    def sample(self, rows: np.ndarray) -> "RepeatedRows":
-        """Return the recorded rows at the places given."""
-        used, classes = np.unique(self.classes[rows], return_inverse=True)
-        return RepeatedRows(self.accesses.select(used), classes.reshape(-1), self.warps[rows])
-
-    def split(self, split: AccessSplit) -> tuple["RepeatedRows", np.ndarray]:
-        """Return the rows with the accesses of the split issued as narrower ones in turn.
-
-        The second value gives the access here that each access there comes from.
-        """
-        narrow, origin = split_accesses(self.accesses, split)
-        parts = np.bincount(origin, minlength=len(self.accesses))
-        starts = np.cumsum(parts) - parts
-        repeats = parts[self.classes]
-        part = np.arange(repeats.sum()) - np.repeat(np.cumsum(repeats) - repeats, repeats)
-        pieces = np.repeat(starts[self.classes], repeats) + part
-        # The parts of two wide accesses can repeat each other.
-        first, classes = row_classes(narrow)
-        found = RepeatedRows(narrow.select(first), classes[pieces], np.repeat(self.warps, repeats))
-        return found, origin[first]
-
-
 class SearchCache:
     """The searches of the buffers of one trace, kept for the next call on the same trace.
 
@@ -327,6 +275,7 @@ class SearchCache:
         self._judged: dict[InstructionKey, bool] = {}
         self._instructions: tuple[list[InstructionKey], np.ndarray] | None = None
         self._distinct: RepeatedRows | None = None
+        self._loads: list[int] = []
         self._launch: tuple[list[Mapping[str, Any]], LaunchCheck | None] | None = None
 
     def shared_rows(self, trace: Trace) -> Trace:
@@ -338,6 +287,7 @@ class SearchCache:
         if trace is not self._trace:
             self._trace, self._searches, self._judged = trace, {}, {}
             self._instructions = self._distinct = self._launch = None
+            self._loads = np.unique(trace.pc[trace.kind == Kind.LOAD]).tolist()
             shared = trace.select(trace.space == Space.SHARED)
             self._shared = shared.with_metadata_fields(COUNTED_METADATA)
         return self._shared
@@ -405,6 +355,9 @@ class SearchCache:
                 follows = self.dependent_accesses(on_buffer)
                 found = _search(rows, buffer, launch, values, on_buffer, follows)
                 found = _with_split_layouts(found, rows, buffer, launch, values, on_buffer, follows)
+                found = _with_kept_stores(
+                    found, rows, buffer, launch, on_buffer, follows, self._loads
+                )
                 self._searches[buffer, values] = dataclasses.replace(
                     found, split_pcs=tuple(split_pcs(rows.accesses, buffer))
                 )
@@ -690,21 +643,72 @@ def _with_split_layouts(
             if item.excessive_after < search.excessive_before
         ),
     ]
+    return dataclasses.replace(
+        _ranked_with(search, found, other),
+        tried=search.tried + other.tried,
+        counts_above=search.counts_above or other.counts_above,
+    )
+
+
+def _ranked_with(
+    search: LayoutSearch, found: list[Suggestion], other: LayoutSearch
+) -> LayoutSearch:
+    """Return the search with its suggestions in `found`, some of which come from `other`."""
     better = tuple(sorted(found, key=suggestion_sort_key))
     dependent = {item.pc: item for item in search.dependent}
     # The instructions that follow the input give their excess under the first change.
-    if better and better[0].split is not None:
+    if better and better[0] not in search.suggestions:
         dependent |= {
             item.pc: dataclasses.replace(dependent[item.pc], excessive_after=item.excessive_after)
             for item in other.dependent
         }
-    return dataclasses.replace(
-        search,
-        suggestions=better,
-        tried=search.tried + other.tried,
-        dependent=tuple(dependent.values()),
-        counts_above=search.counts_above or other.counts_above,
+    return dataclasses.replace(search, suggestions=better, dependent=tuple(dependent.values()))
+
+
+def _with_kept_stores(
+    search: LayoutSearch,
+    rows: RepeatedRows,
+    buffer: Buffer,
+    launch: LaunchCheck | None,
+    on_buffer: np.ndarray,
+    follows: np.ndarray,
+    loads: Collection[int],
+) -> LayoutSearch:
+    """Add the changes under which the loops that sweep the buffer keep their storage order.
+
+    A change that permutes the elements moves every access but those of storage_order_stores.
+    It joins the search when it leaves less excess than the buffer has and than the same
+    change with every access moved. A padding grows the buffer past the end of such a loop.
+    """
+    if search.ranks_dependent:
+        return search
+    kept_pcs = storage_order_stores(rows, buffer, on_buffer, loads)
+    moving = ~np.isin(rows.accesses.pc, kept_pcs)
+    if not kept_pcs or not (on_buffer & moving & ~follows).any():
+        return search
+    widest = int(rows.accesses.width[on_buffer & moving].max())
+    permuting = [
+        change for change in layout_candidates(buffer, widest) if not isinstance(change, Padding)
+    ]
+    other = _search(
+        rows.select(moving), buffer, launch, False, on_buffer[moving], follows[moving], permuting
     )
+    wavefronts = search.wavefronts_before - other.wavefronts_before
+    excessive = search.excessive_before - other.excessive_before
+    moved = {item.change: item.excessive_after for item in search.suggestions if not item.split}
+    found = [
+        dataclasses.replace(
+            item,
+            wavefronts_before=search.wavefronts_before,
+            wavefronts_after=item.wavefronts_after + wavefronts,
+            excessive_before=search.excessive_before,
+            excessive_after=item.excessive_after + excessive,
+            kept_pcs=kept_pcs,
+        )
+        for item in other.suggestions
+        if item.excessive_after + excessive < moved.get(item.change, search.excessive_before)
+    ]
+    return _ranked_with(search, [*search.suggestions, *found], other)
 
 
 def _counts_above(
@@ -821,8 +825,9 @@ def search_instruction(
 def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     """Return the order of a suggestion: fewest excess wavefronts and sectors first.
 
-    Among equal counts, a change that keeps every access whole comes before one that splits
-    accesses. Then a change that keeps the launch comes before one that lowers the
+    Among equal counts, a change that moves every access comes before one that holds only
+    where some stores write one value. Then a change that keeps every access whole comes before
+    one that splits accesses. Then a change that keeps the launch comes before one that lowers the
     blocks per SM, and that one before one over a shared memory limit; then fewer bytes
     first. Among equals, a column layout comes before a swizzle, a swizzle with fewer bits
     and a smaller shift first, and a padding or a column layout of a larger row first,
@@ -831,6 +836,7 @@ def suggestion_sort_key(suggestion: Suggestion) -> tuple[int, ...]:
     return (
         suggestion.excessive_after,
         suggestion.excessive_sectors_after,
+        bool(suggestion.kept_pcs),
         suggestion.split is not None,
         LAUNCH_ORDER[suggestion.launch.outcome] if suggestion.launch else 0,
         suggestion.extra_bytes,

@@ -69,7 +69,7 @@ def render_trace_report(
         '<html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>LaneScope report of {kernel}</title>",
-        f"<style>{_css()}</style></head>",
+        f"<style>{style_sheet()}</style></head>",
         '<body><main class="viz-root">',
         f'<h1 title="{full_name}">{kernel}</h1>',
         f'<p class="sub">{arch}, {len(trace)} warp-level accesses, LaneScope {__version__}</p>',
@@ -423,7 +423,8 @@ def _bar_path(x: float, baseline: float, height: float) -> str:
     )
 
 
-def _css() -> str:
+def style_sheet() -> str:
+    """Return the style sheet that the HTML pages of the command line share."""
     ramp = "".join(f".d{step}{{fill:{color}}}" for step, color in enumerate(DARK_RAMP))
     dark = (
         f"body{{background:{DARK['page']};color:{DARK['ink']}}}"

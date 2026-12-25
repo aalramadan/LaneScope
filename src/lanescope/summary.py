@@ -386,16 +386,18 @@ def summarize(
     by_template: bool = True,
     times: Mapping[str, dict] | None = None,
     unreadable_times: Sequence[dict] = (),
+    every_line: bool = False,
 ) -> dict:
     """Return the counts of many traces by kernel template and by source line, worst first.
 
     Each item names a trace by the id that opens it and by its run, with its facts, or
     with None for a file that holds no trace. Each entry of a template lists its kernel
     instances, and without `by_template` each instance stands alone. The lines keep only
-    instructions with extra passes or sectors. `times` holds the kernel times of the runs
-    that lanescope time timed, by run, and `unreadable_times` the files of times that
-    run_times could not read. A line flags with guessed_zero_fill and without_opcode_rules
-    the counts that rest on a guess in any of its launches. `launch_blocks` gives for
+    instructions with extra passes or sectors, the worst MAX_LINES of each unit unless
+    `every_line` asks for all. `times` holds the kernel times of the runs that lanescope
+    time timed, by run, and `unreadable_times` the files of times that run_times could not
+    read. A line flags with guessed_zero_fill and without_opcode_rules the counts that rest
+    on a guess in any of its launches. `launch_blocks` gives for
     each run the pairs of thread blocks and launches, 0 blocks for a trace without a grid.
     """
     times = times or {}
@@ -448,7 +450,7 @@ def summarize(
                 *_shown_place(entry), entry["instruction"],
             )
         )  # fmt: skip
-        for entry in found[:MAX_LINES]:
+        for entry in found[: None if every_line else MAX_LINES]:
             template = templates[owners[(entry["run"], entry["kernel"])]]
             ranked_lines.append(_finished_line(entry, template))
     for template in templates.values():
@@ -498,6 +500,8 @@ def summarize_files(
     by_template: bool = True,
     run: pathlib.Path | None = None,
     kernel: str = "",
+    ids: Sequence[str] | None = None,
+    every_line: bool = False,
 ) -> dict:
     """Return the summary of trace files with the kernel times of their runs.
 
@@ -505,7 +509,8 @@ def summarize_files(
     trace file for all of them. A run takes the kernel times of its folder only when the
     summary holds the whole run, and partial_times names the others. untimed names the
     whole runs without kernel times, and unreadable_files the first files without a trace.
-    `kernel` keeps only the launches of the kernels whose name holds this text.
+    `kernel` keeps only the launches of the kernels whose name holds this text. `ids` names
+    each trace in the answer in place of its path.
     """
     runs = [run or run_of(path) for path in paths]
     names = [str(found_run) for found_run in runs]
@@ -515,13 +520,19 @@ def summarize_files(
     unreadable: list[pathlib.Path] = []
 
     def items() -> Generator[tuple[str, str, TraceFacts | None], None, None]:
-        for path, name, found in zip(paths, names, facts, strict=True):
+        shown = ids or [str(path) for path in paths]
+        for path, trace_id, name, found in zip(paths, shown, names, facts, strict=True):
             if found is None and len(unreadable) < NAMED_UNREADABLE:
                 unreadable.append(path)
-            yield str(path), name, found
+            yield trace_id, name, found
 
-    kept = of_named_kernels(items(), kernel) if kernel else items()
-    data = summarize(kept, by_template=by_template, times=times, unreadable_times=unreadable_times)
+    data = summarize(
+        of_named_kernels(items(), kernel) if kernel else items(),
+        by_template=by_template,
+        times=times,
+        unreadable_times=unreadable_times,
+        every_line=every_line,
+    )
     unread = {entry["run"] for entry in unreadable_times}
     untimed = [
         {

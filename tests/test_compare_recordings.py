@@ -6,9 +6,8 @@ import sys
 
 import pytest
 
-from lanescope import demos, kernel_times
+from lanescope import comparison_text, demos, kernel_times
 from lanescope.cli import main
-from lanescope.commands import compare_recordings
 from lanescope.cuda import toolchain
 from lanescope.cuda.driver import Driver, DriverError
 from lanescope.fixes import layouts
@@ -459,12 +458,12 @@ def test_compare_shortens_a_long_command_in_its_middle(sides, capsys):
     assert main(["compare", str(before), str(after)]) == 0
     shown = capsys.readouterr().out.splitlines()[1]
     assert shown == f"command: {program} … {' '.join(['100000'] * 6)} 32 1"
-    assert len(shown) <= compare_recordings.COMMAND_WIDTH
+    assert len(shown) <= comparison_text.COMMAND_WIDTH
 
 
 def test_a_command_whose_program_fills_the_width_loses_the_middle_of_its_text():
     program = "/opt/builds/" + "nested/" * 20 + "infer_random_forest"
-    shown = compare_recordings.shortened_command([program, "breadth"], 91)
+    shown = comparison_text.shortened_command([program, "breadth"], 91)
     assert len(shown) <= 91
     assert shown.startswith("/opt/builds/nested/")
     assert shown.endswith("infer_random_forest breadth")
@@ -538,3 +537,44 @@ def test_compare_does_not_record_into_a_folder_that_holds_other_traces(tmp_path,
     assert f"--out {shared}" not in out
     assert "lanescope record --out before -- ./my_app" in out
     assert f"lanescope record --out {own}" in out
+
+
+def test_compare_writes_a_page_with_the_totals_and_warnings_and_names_the_file(sides, capsys):
+    before, after = sides
+    out = before.parent / "pages" / "comparison.html"
+    assert main(["compare", str(before), str(after), "-o", str(out)]) == 0
+    printed = capsys.readouterr()
+    assert printed.out == f"wrote {out}\n"
+    page = out.read_text(encoding="utf-8")
+    assert page.startswith("<!doctype html>")
+    assert ">5,925</td>" in page and ">165</td>" in page
+    assert "1 kernel ran on one side alone: row_sums before." in page
+    assert "1 kernel ran on one side alone: row_sums before." in printed.err
+
+
+def test_compare_writes_the_markdown_of_its_markdown_option_into_a_file(sides, capsys):
+    before, after = sides
+    out = before.parent / "comparison.md"
+    assert main(["compare", str(before), str(after), "-o", str(out)]) == 0
+    capsys.readouterr()
+    assert main(["compare", str(before), str(after), "--markdown"]) == 0
+    assert out.read_text(encoding="utf-8") == capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("name", "options", "reason"),
+    [
+        ("comparison.txt", [], "ends in .html"),
+        ("comparison", [], "ends in neither"),
+        ("", [], "is a folder"),
+        ("comparison.html", ["--json"], "--json does not go with -o"),
+        ("comparison.html", ["--markdown"], "--markdown does not go with -o"),
+    ],
+)
+def test_compare_refuses_a_file_it_cannot_write_before_it_reads_the_sides(
+    tmp_path, capsys, name, options, reason
+):
+    out = tmp_path / name
+    assert main(["compare", "no-before", "no-after", "-o", str(out), *options]) == 2
+    assert reason in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []

@@ -28,7 +28,7 @@ def read_side(path: pathlib.Path, processes: bool = False) -> dict:
     if not paths:
         raise ValueError(summary_text.no_trace_files(path))
     facts = summary.read_many(paths, processes=processes)
-    data = summary.summarize_files(paths, facts, run=path)
+    data = summary.summarize_files(paths, facts, run=path, every_line=True)
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
     return data

@@ -1565,7 +1565,7 @@ private:
             // The next launch of the segments reads zeros wherever its warps write nothing.
             u64 used = graph->used;
             for (const Slot& segment : graph->segments) {
-                const u64 records = std::min<u64>(used, segment.capacity);
+                const u64 records = std::min<u64>(used, graph->host()->pool.segment_records);
                 std::memset(segment.records(), 0, records * sizeof(Record));
                 used -= records;
             }

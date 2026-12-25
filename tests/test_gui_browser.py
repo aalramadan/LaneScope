@@ -1039,6 +1039,18 @@ def test_a_ranked_fix_with_an_xor_per_line_runs_its_whatif_and_shows_its_code(
         page.close()
 
 
+@pytest.mark.parametrize("width", [1600, 1361, 1000, 390])
+def test_the_kinds_of_a_change_stand_on_one_line(browser, url, width):
+    page = browser.new_page(viewport={"width": width, "height": 900})
+    page.goto(f"{url}#trace=0/transpose.npz")
+    expect(page.locator("#suggestion-list li").first).to_be_visible()
+    kinds = page.locator('input[name="kind"] + span')
+    boxes = [kind.bounding_box() for kind in kinds.all()]
+    assert len(boxes) == 5
+    assert len({(box["y"], box["height"]) for box in boxes}) == 1, boxes
+    page.close()
+
+
 def test_the_fix_form_has_no_xor_per_line_where_no_ranked_fix_needs_one(page):
     page.locator('input[name="kind"][value="lines"]').check(force=True)
     expect(page.locator("#lines-note")).to_have_text(

@@ -394,6 +394,10 @@ html {
   font-size: 12px;
 }
 
+.segmented.kinds span {
+  padding: 4px 8px;
+}
+
 .segmented input:checked + span {
   background: var(--surface);
   color: var(--ink);

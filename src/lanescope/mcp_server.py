@@ -311,7 +311,9 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     out by memory_limit, allocation_failed, without_patches, graph_not_recorded, and
     unfinished. launch_blocks gives for each run pairs of thread blocks and launches, 0
     blocks for a trace without its grid. dropped counts the accesses that a full record
-    buffer left out. time_modules above 1 marks a kernel name that several modules share,
+    buffer left out, with the launches in traces, those of them whose kernel a later launch
+    recorded whole in recorded_later, and the --capacity that the others need in capacity.
+    time_modules above 1 marks a kernel name that several modules share,
     whose time adds up all of them.
     """
     # A negative limit would slice lines off the end of each unit.

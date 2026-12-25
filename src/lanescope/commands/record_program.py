@@ -18,7 +18,7 @@ from lanescope.cuda.toolchain import cache_folder, find_toolchain
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
 from lanescope.summary_text import quoted
-from lanescope.text_view import plural
+from lanescope.text_view import plural, recorded_later_note
 
 # A recording with more traces than this prints their count in place of their paths.
 LISTED_TRACES = 10
@@ -63,7 +63,9 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         "--capacity",
         type=argument_types.capacity,
         default=1 << 18,
-        help="records kept per launch, 262144 by default, up to 2^26",
+        help="records kept per launch, 262144 by default, up to 2^26. Once a launch fills them, "
+        "later launches of its kernel on the same grid and block get room for all its accesses "
+        "where the memory allows it",
     )
     run.add_argument(
         "--launches",
@@ -371,10 +373,15 @@ def _report_traces(
         )
     lost = [item.dropped for item in facts if item.dropped]
     if lost:
+        later = capture.recorded_later([(item.shape, item.launch, item.dropped) for item in facts])
+        wanting = [
+            item for item, whole in zip(facts, later, strict=True) if item.dropped and not whole
+        ]
+        advice = f" {_overflow_advice(wanting, *settings)}" if wanting else ""
         print(
             f"lanescope: the record buffer filled up in {len(lost)} of {launches} and left out "
-            f"{plural(sum(lost), 'access')}, therefore their counts are low. "
-            f"{_overflow_advice(facts, *settings)}",
+            f"{plural(sum(lost), 'access')}, therefore their counts are low."
+            f"{recorded_later_note(sum(later), len(lost))}{advice}",
             file=sys.stderr,
         )
     shown = quoted(folder)

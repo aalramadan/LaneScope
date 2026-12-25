@@ -100,6 +100,9 @@ class TraceFacts:
     blocks: int = 0
     # The records that the buffer kept, or 0 for a trace older than this count.
     records: int = 0
+    # What the recorder sizes a buffer by, and the number of the launch in its process.
+    shape: tuple = ()
+    launch: int = 0
 
 
 def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
@@ -349,7 +352,32 @@ def trace_facts(trace: Trace) -> TraceFacts:
         instructions=tuple(instructions),
         blocks=math.prod(int(size) for size in grid) if isinstance(grid, list) and grid else 0,
         records=int(metadata.get("records", 0)),
+        shape=capture.launch_shape(metadata),
+        launch=int(metadata.get("launch", 0)),
     )
+
+
+def _dropped_accesses(fills: list[tuple[tuple, int, int]], kept: list[int]) -> dict:
+    """Return what full record buffers left out, from the shape, the number, and the dropped
+    accesses of each launch and the records that it kept.
+
+    `recorded_later` counts the launches that a later one of their shape recorded whole, and
+    `capacity` holds the records that the largest of the others needs, or None if unknown.
+    """
+    later = capture.recorded_later(fills)
+    lost = [dropped for _, _, dropped in fills if dropped]
+    # A launch needs one record for every access it made, kept or left out.
+    needs = [
+        records + dropped
+        for (_, _, dropped), records, whole in zip(fills, kept, later, strict=True)
+        if dropped and records and not whole
+    ]
+    return {
+        "traces": len(lost),
+        "records": sum(lost),
+        "recorded_later": sum(later),
+        "capacity": max(needs, default=None),
+    }
 
 
 def summarize(
@@ -371,9 +399,9 @@ def summarize(
     """
     times = times or {}
     blocks: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
-    traces = unreadable = without_lines = dropped_traces = dropped = 0
-    # A launch needs one record for every access it made, kept or left out.
-    capacity = None
+    traces = unreadable = without_lines = 0
+    fills: list[tuple[tuple, int, int]] = []
+    kept: list[int] = []
     runs: dict[str, None] = {}
     kernels: dict[tuple[str, str], dict] = {}
     lines: dict[tuple, dict] = {}
@@ -385,11 +413,8 @@ def summarize(
         runs[run] = None
         blocks[run][facts.blocks] += 1
         without_lines += not facts.has_lines
-        if facts.dropped:
-            dropped_traces += 1
-            dropped += facts.dropped
-            if facts.records:
-                capacity = max(capacity or 0, facts.records + facts.dropped)
+        fills.append(((run, *facts.shape), facts.launch, facts.dropped))
+        kept.append(facts.records)
         kernel = kernels.setdefault((run, facts.kernel), _kernel_entry(run, facts.kernel))
         kernel["launches"] += 1
         for item in facts.instructions:
@@ -438,7 +463,7 @@ def summarize(
         "runs": list(runs),
         "totals": totals,
         "without_lines": without_lines,
-        "dropped": {"traces": dropped_traces, "records": dropped, "capacity": capacity},
+        "dropped": _dropped_accesses(fills, kept),
         "times": [_run_time(run, times[run]) for run in runs if run in times],
         "unreadable_times": list(unreadable_times),
         "kernels": sorted(templates.values(), key=_kernel_order),

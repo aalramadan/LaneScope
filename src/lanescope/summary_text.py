@@ -13,6 +13,7 @@ from lanescope.text_view import (
     WITHOUT_OPCODE_RULES,
     plural,
     printable,
+    recorded_later_note,
 )
 
 # The memory, the counted unit, and the cause of the extra units of each unit.
@@ -22,8 +23,7 @@ UNITS = {
 }
 MARK = "*"
 DROPPED_REMEDY = (
-    " Their counts are low. Record again with a larger --capacity or with fewer thread blocks, "
-    "such as --ctas 0:8."
+    " Record again with a larger --capacity or with fewer thread blocks, such as --ctas 0:8."
 )
 BLOCKS_TIMED = " The kernel times cover all thread blocks, and the counts only those recorded."
 # Marks the time of a kernel name that lanescope time found in several modules.
@@ -377,7 +377,7 @@ def partial_recording_lines(data: dict) -> list[Sentence]:
                 f"{plural(dropped['traces'], 'launch')}",
             )
         )
-    remedy = (_dropped_remedy(dropped.get("capacity")),) if lost else ()
+    remedy = (_dropped_remedy(dropped),) if lost else ()
     if len(data["runs"]) > 1:
         lines: list[Sentence] = [
             (
@@ -451,12 +451,17 @@ def _scope_clauses(scope: dict) -> list[Sentence]:
     return clauses
 
 
-def _dropped_remedy(capacity: int | None) -> str:
-    """Return the remedy for lost records, with the capacity that every launch needed if known."""
-    if capacity is None:
-        return DROPPED_REMEDY
+def _dropped_remedy(dropped: dict) -> str:
+    """Return the remedy for lost records: a later launch that lost none, or a new recording
+    with the capacity that the other launches need if known."""
+    later = dropped.get("recorded_later", 0)
+    effect = f" Their counts are low.{recorded_later_note(later, dropped['traces'])}"
+    if later == dropped["traces"]:
+        return effect
+    if dropped.get("capacity") is None:
+        return effect + DROPPED_REMEDY
     return (
-        f" Their counts are low. Record again with --capacity {capacity} or with fewer thread "
+        f"{effect} Record again with --capacity {dropped['capacity']} or with fewer thread "
         "blocks, such as --ctas 0:8."
     )
 

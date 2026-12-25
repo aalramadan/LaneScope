@@ -297,7 +297,7 @@ def fake_recorder(monkeypatch, status, launches):
         info = {"format": 1, "kernel": "k", "function_pc": 0x1000, "record_bytes": 280}
         for launch in range(launches):
             (out_dir / f"launch-{launch}.bin").write_bytes(records.tobytes())
-            (out_dir / f"launch-{launch}.json").write_text(json.dumps(info))
+            (out_dir / f"launch-{launch}.json").write_text(json.dumps(info | {"launch": launch}))
         return status
 
     monkeypatch.setattr(record_program, "build_recorder", lambda out, arch, cache: None)
@@ -1184,6 +1184,42 @@ def test_record_with_lost_records_advises_a_larger_capacity(tmp_path, monkeypatc
     err = capsys.readouterr().err
     assert "the record buffer filled up in 2 of 2 launches and left out 14 accesses" in err
     assert "Record again with --capacity 1007, or with fewer CTAs" in err
+
+
+@pytest.mark.parametrize(
+    ("losses", "sentence", "advice"),
+    [
+        (
+            [("a", 1000, 7), ("b", 1000, 9), ("a", 1007, 0)],
+            "For 1 of them, a later launch of the same kernel recorded every access, and none did "
+            "for the rest. Record again with --capacity 1009",
+            True,
+        ),
+        (
+            [("a", 1000, 7), ("a", 1000, 9), ("a", 1009, 0)],
+            "For each of them, a later launch of the same kernel recorded every access.",
+            False,
+        ),
+    ],
+)
+def test_record_advises_a_larger_capacity_only_where_no_later_launch_kept_every_access(
+    tmp_path, monkeypatch, capsys, losses, sentence, advice
+):
+    fake_recorder(monkeypatch, status=0, launches=len(losses))
+    original = capture.to_trace
+
+    def lossy(info, records):
+        kernel, kept, lost = losses[info["launch"]]
+        return original(info | {"kernel": kernel, "records": kept, "dropped": lost}, records)
+
+    monkeypatch.setattr(capture, "to_trace", lossy)
+    assert run_record(tmp_path, "--capacity", "1000") == 0
+    err = capsys.readouterr().err
+    assert (
+        "the record buffer filled up in 2 of 3 launches and left out 16 accesses, therefore "
+        f"their counts are low. {sentence}" in err
+    )
+    assert ("Record again" in err) == advice
 
 
 def test_record_at_the_largest_capacity_advises_fewer_ctas_alone(tmp_path, monkeypatch, capsys):

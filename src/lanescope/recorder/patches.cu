@@ -28,10 +28,22 @@ __device__ u8 kind_of(u32 flags, bool value_known) {
     return writes ? kStore : kLoad;
 }
 
+// The table of a graph launch, or null for a launch outside graphs.
+__device__ __forceinline__ GraphTable* table_of(void* userdata) {
+    const u64 address = reinterpret_cast<u64>(userdata);
+    return address & kGraphTableTag ? reinterpret_cast<GraphTable*>(address - kGraphTableTag) : nullptr;
+}
+
+__device__ __noinline__ GraphNode* find_graph_node(GraphTable* table) {
+    u64 grid;
+    asm("mov.u64 %0, %%gridid;" : "=l"(grid));
+    GraphNode* node = &table->nodes[graph_place(*table, grid)];
+    return node->grid != 0 ? node : nullptr;
+}
+
 template <int Site>
-__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u64 cta, u64 pc,
-                                                       u64 address, u32 width, u8 space,
-                                                       u8 kind);
+__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, GraphTable* table, u64 cta,
+                                                       u64 pc, u64 address, u32 width, u8 space, u8 kind);
 
 // Most calls record nothing. These tests stay inline, while the store runs as a call of its
 // own, since a patch saves every register it uses even where it returns at once. Each call
@@ -40,7 +52,11 @@ __device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u6
 template <int Site>
 __device__ __forceinline__ PatchResult record_in_cta_window(void* userdata, u64 pc, u64 address,
                                                             u32 width, u8 space, u8 kind) {
+    GraphTable* table = table_of(userdata);
     LaunchHeader* buffer = static_cast<LaunchHeader*>(userdata);
+    if (table != nullptr) {
+        buffer = reinterpret_cast<LaunchHeader*>(find_graph_node(table));
+    }
     if (buffer == nullptr) {
         return kPatchSuccess;
     }
@@ -49,13 +65,12 @@ __device__ __forceinline__ PatchResult record_in_cta_window(void* userdata, u64 
     if (cta - buffer->cta_first >= buffer->cta_count) {
         return kPatchSuccess;
     }
-    return store_access_record<Site>(buffer, cta, pc, address, width, space, kind);
+    return store_access_record<Site>(buffer, table, cta, pc, address, width, space, kind);
 }
 
 template <int Site>
-__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u64 cta, u64 pc,
-                                                       u64 address, u32 width, u8 space,
-                                                       u8 kind) {
+__device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, GraphTable* table, u64 cta,
+                                                       u64 pc, u64 address, u32 width, u8 space, u8 kind) {
 #if __CUDA_ARCH__ >= 700
     // Lanes of two instructions that meet in this store split by PC, so a record never holds
     // the lanes of another instruction.
@@ -74,12 +89,27 @@ __device__ __noinline__ PatchResult store_access_record(LaunchHeader* buffer, u6
     if (slot >= buffer->capacity) {
         return kPatchSuccess;
     }
-    Record& out = buffer->records[slot];
+    Record* records = buffer->records;
+    u32 warp = thread / kWarpSize;
+    if (table != nullptr) {
+        if (lane == leader) {
+            slot = atomicAdd(&table->taken, 1ull);
+        }
+        slot = __shfl_sync(mask, slot, leader);
+        const RecordPool& pool = table->pool;
+        if (slot >= static_cast<u64>(pool.segments) * pool.segment_records) {
+            return kPatchSuccess;
+        }
+        records = pool.segment[static_cast<u32>(slot) / pool.segment_records];
+        slot = static_cast<u32>(slot) % pool.segment_records;
+        warp |= static_cast<u32>(reinterpret_cast<GraphNode*>(buffer) - table->nodes) << kWarpBits;
+    }
+    Record& out = records[slot];
     out.addr[lane] = address;
     if (lane == leader) {
         out.pc = pc;
         out.cta = static_cast<u32>(cta);
-        out.warp = thread / kWarpSize;
+        out.warp = warp;
         out.mask = mask;
         out.width = static_cast<u16>(width);
         out.space = space;
@@ -136,7 +166,14 @@ extern "C" __device__ __noinline__ PatchResult LaneScopeMatrixAccess(
 // 64th part of the threads, which tell it that the launch still runs, and the last warp to exit
 // gives it the records taken and then every exit, which tell it that the launch has finished.
 extern "C" __device__ __noinline__ PatchResult LaneScopeBlockExit(void* userdata, u64 /*pc*/) {
+    const u64 threads = static_cast<u64>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x * blockDim.y *
+                        blockDim.z;
     LaunchHeader* buffer = static_cast<LaunchHeader*>(userdata);
+    if (GraphTable* table = table_of(userdata)) {
+        GraphNode* node = find_graph_node(table);
+        // A grid of another size than its node says is no launch of the node.
+        buffer = node != nullptr && node->threads == threads ? &node->header : nullptr;
+    }
     if (buffer == nullptr) {
         return kPatchSuccess;
     }
@@ -144,8 +181,6 @@ extern "C" __device__ __noinline__ PatchResult LaneScopeBlockExit(void* userdata
     __threadfence_system();
     const u32 mask = __activemask();
     if (linear_thread() % kWarpSize == static_cast<u32>(__ffs(mask) - 1)) {
-        const u64 threads = static_cast<u64>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x *
-                            blockDim.y * blockDim.z;
         const u64 part = threads / 64 + 1;
         const u64 lanes = __popc(mask);
         const u64 before = atomicAdd(&buffer->exits, lanes);

@@ -1295,44 +1295,242 @@ def test_recorder_gives_each_of_the_concurrent_launches_of_four_threads_its_own_
     assert sorted(record_counts(traces)) == sorted(expected)
 
 
-# A graph of one kernel and a graph of two, each replayed, then a launch outside the graphs.
-GRAPH_LAUNCH = (
+# launch_grid runs a kernel on some blocks, and end_capture instantiates the graph of a capture.
+GRAPH_PRELUDE = (
     COUNT_PRELUDE
     + r"""
 driver = Driver()
-kernel = count_kernel(driver)
-out = driver.alloc(4 * 64)
-stream = ctypes.c_void_p()
-driver._call_driver_function("cuStreamCreate", ctypes.byref(stream), 1)
+call = driver._call_driver_function
 
 
-def capture(iterations):
-    driver._call_driver_function("cuStreamBeginCapture_v2", stream, 0)
-    for iters in iterations:
-        launch(driver, kernel, out, iters, stream)
+def new_stream():
+    stream = ctypes.c_void_p()
+    call("cuStreamCreate", ctypes.byref(stream), 1)
+    return stream
+
+
+def launch_grid(kernel, blocks, out, iters, stream):
+    arguments = _pointers([ctypes.c_uint64(out), ctypes.c_int32(iters)])
+    call("cuLaunchKernel", kernel, blocks, 1, 1, 64, 1, 1, 0, stream, arguments, None)
+
+
+def end_capture(stream):
     graph, instance = ctypes.c_void_p(), ctypes.c_void_p()
-    driver._call_driver_function("cuStreamEndCapture", stream, ctypes.byref(graph))
-    driver._call_driver_function("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
+    call("cuStreamEndCapture", stream, ctypes.byref(graph))
+    call("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
     return instance
 
 
-one, two = capture([10]), capture([10, 15])
+def capture(stream, launches):
+    call("cuStreamBeginCapture_v2", stream, 0)
+    for kernel, blocks, iters in launches:
+        launch_grid(kernel, blocks, out, iters, stream)
+    return end_capture(stream)
+
+
+kernels = {name: count_kernel(driver, name) for name in ("count_tile", "scale_rows", "add_rows")}
+out = driver.alloc(4 * 64 * 64)
+stream = new_stream()
+"""
+)
+
+# A graph of one kernel and a graph that runs one kernel twice, each replayed without a
+# synchronization, then a launch outside the graphs.
+GRAPH_LAUNCH = (
+    GRAPH_PRELUDE
+    + r"""
+tile = kernels["count_tile"]
+one, two = capture(stream, [(tile, 1, 10)]), capture(stream, [(tile, 1, 10), (tile, 1, 15)])
 for instance in (one, one, one, two, two):
-    driver._call_driver_function("cuGraphLaunch", instance, stream)
-launch(driver, kernel, out, 3, stream)
-driver._call_driver_function("cuStreamSynchronize", stream)
+    call("cuGraphLaunch", instance, stream)
+launch(driver, tile, out, 3, stream)
+call("cuStreamSynchronize", stream)
 driver.close()
 """
 )
 
 
 @needs_gpu
-def test_recorder_records_the_replays_of_a_one_kernel_graph_and_counts_the_others(tmp_path, capfd):
+def test_recorder_records_every_kernel_of_the_replays_of_a_graph(tmp_path):
     traces, out_dir = record_script(tmp_path, GRAPH_LAUNCH)
-    assert record_counts(traces) == [count_records(10)] * 3 + [count_records(3)]
-    assert recording_manifest(out_dir)["graph_not_recorded"] == 4
+    iterations = [10] * 3 + [10, 15] * 2 + [3]
+    assert record_counts(traces) == [count_records(iters) for iters in iterations]
+    assert all(trace.metadata["exited"] == trace.metadata["threads"] == 64 for trace in traces)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["saved"], manifest["graph_not_recorded"]) == (8, 8, 0)
+
+
+# Three branches of a graph that may run at the same time, with kernels that repeat on grids of
+# the same and of other sizes, and then each launch of the graph outside it.
+PARALLEL_GRAPH = (
+    GRAPH_PRELUDE
+    + r"""
+names = ["count_tile", "scale_rows", "add_rows"]
+work = [(names[step % 3], 1 + step // 4, 40 + 7 * step) for step in range(12)]
+work.append(work[0])
+branches = [stream, new_stream(), new_stream()]
+starts = [ctypes.c_void_p() for _ in range(4)]
+for event in starts:
+    call("cuEventCreate", ctypes.byref(event), 2)
+call("cuStreamBeginCapture_v2", stream, 0)
+call("cuEventRecord", starts[0], stream)
+for branch in branches[1:]:
+    call("cuStreamWaitEvent", branch, starts[0], 0)
+for step, (name, blocks, iters) in enumerate(work):
+    launch_grid(kernels[name], blocks, out, iters, branches[step % 3])
+for event, branch in zip(starts[1:], branches[1:]):
+    call("cuEventRecord", event, branch)
+    call("cuStreamWaitEvent", stream, event, 0)
+graph = end_capture(stream)
+for _ in range(3):
+    launch(driver, kernels["add_rows"], out, 20000, stream)
+    call("cuGraphLaunch", graph, stream)
+call("cuStreamSynchronize", stream)
+for name, blocks, iters in work:
+    launch_grid(kernels[name], blocks, out, iters, stream)
+call("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+def launch_content(trace):
+    """Return the kernel, the grid, and the sorted records of a launch."""
+    columns = [trace.pc, trace.space, trace.kind, trace.width, trace.mask, trace.cta, trace.warp]
+    rows = np.column_stack([*(column.astype(np.uint64) for column in columns), trace.addr])
+    order = np.lexsort(rows.T[::-1])
+    grid = tuple(trace.metadata["grid"])
+    return trace.metadata["kernel"], grid, len(trace), rows[order].tobytes()
+
+
+@needs_gpu
+def test_the_kernels_of_a_graph_with_parallel_branches_record_as_they_do_outside_it(tmp_path):
+    traces, out_dir = record_script(tmp_path, PARALLEL_GRAPH)
+    assert recording_manifest(out_dir)["graph_not_recorded"] == 0
+    launches = [trace for trace in traces if len(trace) != count_records(20000)]
+    assert len(launches) == 4 * 13
+    outside = sorted(launch_content(trace) for trace in launches[-13:])
+    for replay in range(3):
+        inside = launches[13 * replay : 13 * (replay + 1)]
+        assert sorted(launch_content(trace) for trace in inside) == outside
+    assert all(trace.metadata["dropped"] == 0 for trace in traces)
+
+
+# The last kernel of the graph sets the launch data of the others.
+MIXED_GRAPH = (
+    GRAPH_PRELUDE
+    + r"""
+work = [("scale_rows", 1, 5), ("count_tile", 4, 6), ("scale_rows", 4, 7), ("add_rows", 1, 8)]
+graph = capture(stream, [(kernels[name], blocks, iters) for name, blocks, iters in work])
+for _ in range(2):
+    call("cuGraphLaunch", graph, stream)
+    call("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    ("settings", "sizes", "left_out"),
+    [
+        ({"kernel": "scale_rows"}, [14, 4 * 18] * 2, {"filtered": 4}),
+        ({"ctas": (2, 1)}, [16, 18] * 2, {"outside_ctas": 4}),
+        ({"launches": 1}, [14, 4 * 16, 20], {"beyond_limit": 5}),
+    ],
+)
+def test_the_kernels_of_a_graph_keep_the_limits_of_the_recording(
+    tmp_path, settings, sizes, left_out
+):
+    traces, out_dir = record_script(tmp_path, MIXED_GRAPH, **settings)
+    assert record_counts(traces) == sizes
+    manifest = recording_manifest(out_dir)
+    assert {name: manifest[name] for name in left_out} == left_out
+    assert manifest["seen"] == manifest["saved"] + sum(left_out.values()) == 8
+
+
+@needs_gpu
+def test_the_kernels_of_a_graph_drop_only_their_own_accesses_past_the_capacity(tmp_path):
+    traces, out_dir = record_script(tmp_path, MIXED_GRAPH, capacity=20)
+    assert buffer_uses(out_dir) == [
+        (20, 14, 0),
+        (20, 20, 44),
+        (20, 20, 52),
+        (20, 20, 0),
+        (20, 14, 0),
+        (64, 64, 0),
+        (72, 72, 0),
+        (20, 20, 0),
+    ]
+    assert [set(trace.warp.tolist()) for trace in traces] == [{0, 1}] * 8
+
+
+# A while node runs its body three times, and an if node leaves its body out. The body of each
+# holds a kernel that sets the condition and another one.
+CONDITIONAL_GRAPHS = (
+    GRAPH_PRELUDE
+    + r"""
+CONDITION = '''
+extern "C" __device__ __cudart_builtin__ void cudaGraphSetConditional(unsigned long long, unsigned);
+extern "C" __global__ void count_down(unsigned long long handle, int* left) {
+    cudaGraphSetConditional(handle, --*left > 0);
+}
+'''
+IF, WHILE, CONDITIONAL_NODE = 0, 1, 13
+options = [f"--gpu-architecture={driver.arch()}"]
+program = nvrtc.compile_cuda(CONDITION, "count_down.cu", options, find_toolchain().nvrtc)
+count_down = driver.function(driver.load(program.cubin), "count_down")
+
+
+class ConditionalNode(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("reserved", ctypes.c_int * 3), ("handle", ctypes.c_uint64),
+        ("condition", ctypes.c_int), ("size", ctypes.c_uint),
+        ("bodies", ctypes.POINTER(ctypes.c_void_p)), ("context", ctypes.c_void_p),
+        ("rest", ctypes.c_uint64 * 27),
+    ]
+
+
+def conditional(condition, start):
+    graph, node, instance = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    handle, left = ctypes.c_uint64(), driver.alloc(4)
+    driver.upload(left, (3).to_bytes(4, "little"))
+    call("cuGraphCreate", ctypes.byref(graph), 0)
+    context = driver._context
+    call("cuGraphConditionalHandleCreate", ctypes.byref(handle), graph, context, start, 1)
+    parameters = ConditionalNode(
+        type=CONDITIONAL_NODE, handle=handle.value, condition=condition, size=1, context=context
+    )
+    call("cuGraphAddNode_v2", ctypes.byref(node), graph, None, None, 0, ctypes.byref(parameters))
+    body = ctypes.c_void_p(parameters.bodies[0])
+    call("cuStreamBeginCaptureToGraph", stream, body, None, None, 0, 0)
+    launch_grid(kernels["scale_rows"], 1, out, 9, stream)
+    arguments = _pointers([handle, ctypes.c_uint64(left)])
+    call("cuLaunchKernel", count_down, 1, 1, 1, 1, 1, 1, 0, stream, arguments, None)
+    call("cuStreamEndCapture", stream, ctypes.byref(ctypes.c_void_p()))
+    call("cuGraphInstantiateWithFlags", ctypes.byref(instance), graph, 0)
+    return instance
+
+
+for condition, start in ((WHILE, 1), (IF, 0), (IF, 1)):
+    call("cuGraphLaunch", conditional(condition, start), stream)
+launch(driver, kernels["count_tile"], out, 3, stream)
+call("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_a_kernel_that_a_graph_ran_several_times_or_never_gets_no_launch_file(tmp_path, capfd):
+    traces, out_dir = record_script(tmp_path, CONDITIONAL_GRAPHS)
+    kernels = [trace.metadata["kernel"] for trace in traces]
+    assert kernels == ["scale_rows", "count_down", "count_tile"]
+    assert len(traces[0]) == count_records(9)
+    manifest = recording_manifest(out_dir)
+    assert (manifest["seen"], manifest["saved"], manifest["graph_not_recorded"]) == (5, 3, 2)
     err = capfd.readouterr().err
-    assert "4 launches have no launch files, since they ran in CUDA graphs" in err
+    assert "2 launches have no launch files, since they ran in CUDA graphs" in err
     assert "Turn the graphs off in the program to record their kernels" in err
 
 

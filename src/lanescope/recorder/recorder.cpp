@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -29,8 +30,11 @@
 namespace {
 
 using lanescope::Counters;
+using lanescope::GraphNode;
+using lanescope::GraphTable;
 using lanescope::LaunchHeader;
 using lanescope::Record;
+using lanescope::RecordPool;
 using lanescope::u32;
 using lanescope::u64;
 
@@ -51,6 +55,10 @@ constexpr size_t kImportCopies = 5;
 // Once a launch of a kernel had room for every access, further ones take larger buffers only
 // within this part of the bytes that all of them may write, which keeps a long run fast.
 constexpr u64 kRepeatPart = 8;
+// The fewest records of one segment of the buffer that the kernels of a graph launch share.
+constexpr u32 kLeastSegment = 1u << 14;
+// The most kernels that one graph launch records on one stream, which keeps its table half empty.
+constexpr size_t kMostGraphKernels = lanescope::kGraphNodes / 2;
 // The manifest names at most this many of the kernels that the program launched.
 constexpr size_t kListedKernels = 100;
 // Without a launch limit, a process that has saved this many launches gets a warning.
@@ -201,6 +209,59 @@ struct Slot {
     Record* records() const { return reinterpret_cast<Record*>(counters() + 1); }
 };
 
+// The table and the records that the kernels of one graph launch on one stream share.
+struct GraphBuffer {
+    struct Node {
+        u32 place = 0;
+        u32 capacity = 0;
+        u64 threads = 0;
+    };
+
+    CUcontext context = nullptr;
+    CUdevice device = 0;
+    size_t pinned_limit = 0;
+    // The host and the device copy of the table.
+    Slot table;
+    bool on_device = false;
+    std::vector<Slot> segments;
+    std::vector<Node> nodes;
+    // The records that the nodes may take together.
+    u64 wanted = 0;
+    // Set until the graph launch has given its last node.
+    bool open = true;
+    // Set where a conditional node runs others any number of times, which their exits alone
+    // cannot tell before a synchronization.
+    bool runs_vary = false;
+    // The first nodes, which have finished.
+    mutable size_t finished = 0;
+    // The launches of the nodes that wait for their files, and those that have them.
+    size_t unsaved = 0;
+    size_t written = 0;
+    // The records in use, and those of each node by its place, known once the launch is saved.
+    u64 used = 0;
+    bool split = false;
+    std::map<u32, std::vector<u32>> node_records;
+
+    GraphTable* host() const { return static_cast<GraphTable*>(table.host); }
+    GraphTable* on_gpu() const { return static_cast<GraphTable*>(table.device_header); }
+    u64 capacity() const { return static_cast<u64>(host()->pool.segments) * host()->pool.segment_records; }
+    size_t bytes() const {
+        size_t total = table.bytes;
+        for (const Slot& segment : segments) {
+            total += segment.bytes;
+        }
+        return total;
+    }
+    bool Finished() const {
+        while (finished < nodes.size() &&
+               __atomic_load_n(&host()->nodes[nodes[finished].place].counters.exited, __ATOMIC_ACQUIRE) >=
+                   nodes[finished].threads) {
+            ++finished;
+        }
+        return !open && !runs_vary && finished == nodes.size();
+    }
+};
+
 // The module, the kernel, the grid, and the block that launches with alike accesses share.
 using LaunchShape = std::tuple<CUmodule, std::string, std::array<u32, 6>>;
 
@@ -236,9 +297,14 @@ struct PendingLaunch {
     Sanitizer_StreamHandle stream = nullptr;
     CUstream driver_stream = nullptr;
     std::thread::id thread;
+    // The slot of the launch, or for a kernel of a graph its part of the table, without bytes.
     Slot slot;
+    std::shared_ptr<GraphBuffer> graph;
+    u32 graph_place = 0;
     size_t pinned_limit = 0;
     u64 threads = 0;
+    // Set where the files of the launch hold it alone, known once it is saved.
+    bool recorded = false;
     // The accesses that the launch made, known once its files are written.
     u64 accesses = 0;
 
@@ -247,12 +313,10 @@ struct PendingLaunch {
     }
 };
 
-// The kernel nodes that one thread has launched since the start of its latest graph launch.
+// The graph launch that one thread is in, with a buffer for each stream that its nodes run on.
 struct GraphLaunch {
-    int kernel_nodes = 0;
-    bool first_admitted = false;
-    std::pair<CUcontext, Sanitizer_StreamHandle> first{nullptr, nullptr};
-    u64 first_index = 0;
+    bool runs_vary = false;
+    std::map<Sanitizer_StreamHandle, std::shared_ptr<GraphBuffer>> buffers;
 };
 
 // The fate of every launch of the process, which the manifest gives.
@@ -297,9 +361,11 @@ public:
     RecorderScope& operator=(const RecorderScope&) = delete;
 };
 
-// The buffer that one launch got, with the number of its launch file.
+// The pointer that the patches of one launch get, and the number of its launch file where it
+// records.
 struct Admission {
-    void* header = nullptr;
+    void* data = nullptr;
+    bool admitted = false;
     u64 index = 0;
 };
 
@@ -469,8 +535,28 @@ public:
     }
 
     void OnGraphLaunchBegin() {
+        FreedSlots freed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            CloseGraph(freed);
+            graph_launches_[std::this_thread::get_id()] = GraphLaunch{};
+        }
+        FreeSlots(freed);
+    }
+
+    // The nodes of one graph launch come on one thread in turn, before this call.
+    void OnGraphLaunchEnd() {
+        FreedSlots freed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            CloseGraph(freed);
+        }
+        FreeSlots(freed);
+    }
+
+    void OnConditionalNode() {
         std::lock_guard<std::mutex> lock(mutex_);
-        graph_launches_[std::this_thread::get_id()] = GraphLaunch{};
+        graph_launches_[std::this_thread::get_id()].runs_vary = true;
     }
 
     void OnLaunchBegin(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
@@ -479,13 +565,16 @@ public:
             return;
         }
         const size_t limit = PinnedLimit(data.device);
-        const Admission admission = graph_node ? AdmitGraphNode(data, queue_context, queue_stream, limit)
-                                               : Admit(data, queue_context, queue_stream, limit);
+        Admission admission = Admit(data, queue_context, queue_stream, limit, graph_node);
+        if (graph_node && !admission.admitted) {
+            // The last node on a stream gives its data to the others, recorded or not.
+            admission.data = GraphData(data.hStream);
+        }
         // Every launch gets its own buffer or none, since a launch without one reads whatever
         // pointer the patches of its kernel held before.
         const SanitizerResult result =
-            sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, admission.header);
-        if (result == SANITIZER_SUCCESS || admission.header == nullptr) {
+            sanitizerSetLaunchCallbackData(data.hLaunch, data.function, data.hStream, admission.data);
+        if (result == SANITIZER_SUCCESS || !admission.admitted) {
             return;
         }
         FreedSlots freed;
@@ -493,6 +582,10 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             auto found = launches_.find(admission.index);
             if (found != launches_.end() && !found->second.claimed) {
+                if (found->second.graph != nullptr) {
+                    // The node may never count its exits.
+                    found->second.graph->runs_vary = true;
+                }
                 GiveBack(found->second, freed);
                 launches_.erase(found);
             }
@@ -598,6 +691,11 @@ public:
                 }
                 free_slots_.erase(found);
             }
+            for (const Slot& table : free_tables_[context]) {
+                free_bytes_ -= table.bytes;
+                freed.emplace_back(context, table);
+            }
+            free_tables_.erase(context);
             context_patches_.erase(context);
             // The functions of the context end, and later ones may take their handles.
             ended_functions_.clear();
@@ -637,8 +735,7 @@ public:
         for (size_t at = 0; at < candidates.size(); ++at) {
             PendingLaunch& launch = *candidates[at];
             if (query != nullptr && query(launch.driver_stream) == CUDA_SUCCESS) {
-                ReadDeviceCounts(launch);
-                WriteLaunchFiles(launch);
+                SaveLaunch(launch, true);
                 saved[at] = true;
             }
         }
@@ -647,7 +744,7 @@ public:
         for (size_t at = 0; at < candidates.size(); ++at) {
             PendingLaunch& launch = *candidates[at];
             if (saved[at]) {
-                ++counts_.saved;
+                CountSaved(launch);
                 GiveBack(launch, freed);
                 launches_.erase(launch.index);
             } else {
@@ -845,45 +942,34 @@ private:
         return result == SANITIZER_SUCCESS;
     }
 
-    // The kernel nodes of one graph launch all take the buffer that the last of them gets, so
-    // only a graph with one kernel node can be recorded. The others go without a buffer, which
-    // their last node sets for all. The nodes of one graph launch come on one thread in turn.
-    Admission AdmitGraphNode(const Sanitizer_LaunchData& data, CUcontext queue_context,
-                             Sanitizer_StreamHandle queue_stream, size_t limit) {
-        const std::thread::id thread = std::this_thread::get_id();
-        {
-            FreedSlots freed;
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (ended_) {
-                return {};
-            }
-            GraphLaunch& graph = graph_launches_[thread];
-            if (++graph.kernel_nodes > 1) {
-                if (graph.first_admitted) {
-                    graph.first_admitted = false;
-                    auto first = launches_.find(graph.first_index);
-                    if (first != launches_.end() && !first->second.claimed) {
-                        GiveBack(first->second, freed);
-                        launches_.erase(first);
-                        ++counts_.graph_not_recorded;
-                    }
-                }
-                const std::string kernel = data.functionName ? data.functionName : "";
-                ++counts_.seen;
-                ++(FilterMatches(kernel) ? counts_.graph_not_recorded : counts_.filtered);
-                lock.unlock();
-                FreeSlots(freed);
-                return {};
+    // Ends the graph launch of this thread, whose recorded launches may now finish. The caller
+    // holds mutex_ and frees the slots without it.
+    void CloseGraph(FreedSlots& freed) {
+        auto graph = graph_launches_.find(std::this_thread::get_id());
+        if (graph == graph_launches_.end()) {
+            return;
+        }
+        for (auto& [stream, buffer] : graph->second.buffers) {
+            buffer->open = false;
+            buffer->runs_vary |= graph->second.runs_vary;
+            if (buffer->unsaved == 0) {
+                ReleaseGraph(*buffer, freed);
             }
         }
-        const Admission admission = Admit(data, queue_context, queue_stream, limit);
-        if (admission.header != nullptr) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            GraphLaunch& graph = graph_launches_[thread];
-            graph.first_admitted = true;
-            graph.first_index = admission.index;
-        }
-        return admission;
+        graph_launches_.erase(graph);
+    }
+
+    static void* TaggedTable(const GraphBuffer& buffer) {
+        return static_cast<char*>(buffer.table.device_header) + lanescope::kGraphTableTag;
+    }
+
+    // Returns what the patches get for a node that does not record, which is the table of the
+    // nodes before it on its stream, or null.
+    void* GraphData(Sanitizer_StreamHandle stream) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto& buffers = graph_launches_[std::this_thread::get_id()].buffers;
+        const auto found = buffers.find(stream);
+        return found != buffers.end() && found->second->on_device ? TaggedTable(*found->second) : nullptr;
     }
 
     bool FilterMatches(const std::string& kernel) {
@@ -902,7 +988,7 @@ private:
     // under the lock, pins a new slot and reads its facts without it, and joins the queue
     // under the lock again.
     Admission Admit(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
-                    size_t limit) {
+                    size_t limit, bool graph_node) {
         PendingLaunch launch;
         launch.kernel = data.functionName ? data.functionName : "";
         launch.module = data.module;
@@ -914,6 +1000,7 @@ private:
         launch.block[2] = data.blockDim_z;
         const std::string& kernel = launch.kernel;
         const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
+        launch.threads = ctas * data.blockDim_x * data.blockDim_y * data.blockDim_z;
         Slot& slot = launch.slot;
         std::string device_facts;
         {
@@ -954,10 +1041,18 @@ private:
             const u32 capacity = WantedCapacity(launch.Shape());
             const u64 larger_bytes = capacity > settings_.capacity ? capacity * sizeof(Record) : 0;
             larger_bytes_ += larger_bytes;
-            SlotResult result = TakeSlot(lock, data, capacity, limit, &slot);
+            const auto take = [&](u32 records) {
+                return graph_node ? TakeGraphPlace(lock, data, records, limit, &launch)
+                                  : TakeSlot(lock, data, records, limit, &slot);
+            };
+            SlotResult result = take(capacity);
             if (result != SlotResult::kTaken && larger_bytes > 0) {
                 larger_bytes_ -= larger_bytes;
-                result = TakeSlot(lock, data, settings_.capacity, limit, &slot);
+                result = take(settings_.capacity);
+            }
+            if (result == SlotResult::kNoPlace) {
+                ++counts_.graph_not_recorded;
+                return {};
             }
             if (result != SlotResult::kTaken) {
                 ++(result == SlotResult::kNoRoom ? counts_.memory_limit : counts_.allocation_failed);
@@ -973,12 +1068,13 @@ private:
             }
         }
         // The copy runs before the launch on its stream, and the pinned source never changes.
-        if (!SanitizerSucceeded(sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
-                                                                 data.hStream),
-                                "copying the buffer header")) {
+        const SanitizerResult copied =
+            graph_node ? CopyGraphPlace(launch, data.hStream)
+                       : sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
+                                                          data.hStream);
+        if (!SanitizerSucceeded(copied, "copying the buffer header")) {
             std::lock_guard<std::mutex> lock(mutex_);
-            pending_bytes_[data.device] -= slot.bytes;
-            KeepSlot(data.context, slot);
+            GiveUp(launch, data);
             return {};
         }
         SanitizerSucceeded(sanitizerGetFunctionPcAndSize(data.module, data.functionName, &launch.function_pc,
@@ -999,29 +1095,155 @@ private:
         launch.context = data.context;
         launch.device = data.device;
         launch.queue = {queue_context, queue_stream};
-        launch.stream = data.hStream;
-        launch.driver_stream = data.stream;
+        // The stream of the graph launch waits for its nodes, whose own streams the driver holds.
+        launch.stream = graph_node ? data.hApiStream : data.hStream;
+        launch.driver_stream = graph_node ? data.apiStream : data.stream;
         launch.thread = std::this_thread::get_id();
         launch.pinned_limit = limit;
-        launch.threads = ctas * data.blockDim_x * data.blockDim_y * data.blockDim_z;
         std::lock_guard<std::mutex> lock(mutex_);
         if (new_device) {
             device_facts_.emplace(data.device, device_facts);
         }
         if (ended_) {
-            pending_bytes_[data.device] -= slot.bytes;
-            KeepSlot(data.context, slot);
+            GiveUp(launch, data);
             return {};
         }
         auto module = modules_.find(data.module);
         launch.module_index = module != modules_.end() ? module->second : -1;
         launch.index = next_launch_++;
-        const Admission admission{slot.device_header, launch.index};
+        Admission admission{slot.device_header, true, launch.index};
+        if (graph_node) {
+            admission.data = TaggedTable(*launch.graph);
+            ++launch.graph->unsaved;
+        }
         launches_.emplace(admission.index, std::move(launch));
         return admission;
     }
 
-    enum class SlotResult { kTaken, kNoRoom, kNoMemory };
+    // Takes back the buffer of a launch that never joined the queue. The caller holds mutex_.
+    void GiveUp(const PendingLaunch& launch, const Sanitizer_LaunchData& data) {
+        if (launch.graph != nullptr) {
+            launch.graph->runs_vary = true;
+            return;
+        }
+        pending_bytes_[data.device] -= launch.slot.bytes;
+        KeepSlot(data.context, launch.slot);
+    }
+
+    enum class SlotResult { kTaken, kNoRoom, kNoMemory, kNoPlace };
+
+    // Gives a node of the graph launch of this thread a place in the table of its stream, and the
+    // records of the table room for `records` more where the pinned limit allows it. The nodes
+    // share the records past that, and each file says how many accesses of its launch had none.
+    // The lock opens as in TakeSlot.
+    SlotResult TakeGraphPlace(std::unique_lock<std::mutex>& lock, const Sanitizer_LaunchData& data, u32 records,
+                              size_t limit, PendingLaunch* launch) {
+        GraphLaunch& graph = graph_launches_[std::this_thread::get_id()];
+        std::shared_ptr<GraphBuffer>& buffer = graph.buffers[data.hStream];
+        if (buffer == nullptr) {
+            auto taken = std::make_shared<GraphBuffer>();
+            taken->context = data.context;
+            taken->device = data.device;
+            taken->pinned_limit = limit;
+            if (!TakeTable(lock, *taken)) {
+                graph.buffers.erase(data.hStream);
+                return SlotResult::kNoMemory;
+            }
+            buffer = std::move(taken);
+        }
+        GraphTable& table = *buffer->host();
+        const u32 place = lanescope::graph_place(table, data.gridId);
+        if (table.nodes[place].grid != 0) {
+            buffer->runs_vary = true;
+            return SlotResult::kNoPlace;
+        }
+        if (buffer->nodes.size() >= kMostGraphKernels) {
+            return SlotResult::kNoPlace;
+        }
+        const u32 segment_records = table.pool.segment_records;
+        while (buffer->capacity() < buffer->wanted + records && MayGrow(graph, *buffer, segment_records)) {
+            Slot segment;
+            const SlotResult result = TakeSlot(lock, data, segment_records, limit, &segment);
+            if (result != SlotResult::kTaken) {
+                if (buffer->segments.empty()) {
+                    return result;
+                }
+                break;
+            }
+            buffer->segments.push_back(segment);
+            table.pool.segment[table.pool.segments++] = segment.records();
+        }
+        buffer->wanted += records;
+        GraphNode& node = table.nodes[place];
+        node.header = LaunchHeader{settings_.cta_first, settings_.cta_count, &node.counters, nullptr, 0, 0, records, 0};
+        node.threads = launch->threads;
+        node.grid = data.gridId + 1;
+        buffer->nodes.push_back({place, records, launch->threads});
+        launch->graph = buffer;
+        launch->graph_place = place;
+        launch->slot.host = &node;
+        launch->slot.device_header = &buffer->on_gpu()->nodes[place];
+        launch->slot.capacity = records;
+        return SlotResult::kTaken;
+    }
+
+    // Each stream of a graph launch takes at most half of the room that the others leave, which
+    // keeps some for the streams after it.
+    static bool MayGrow(const GraphLaunch& graph, const GraphBuffer& buffer, u32 segment_records) {
+        if (buffer.segments.empty()) {
+            return true;
+        }
+        size_t others = 0;
+        for (const auto& [stream, other] : graph.buffers) {
+            others += other.get() != &buffer ? other->bytes() : 0;
+        }
+        return buffer.segments.size() < lanescope::kPoolSegments && others < buffer.pinned_limit &&
+               buffer.bytes() + SlotBytes(segment_records) <= (buffer.pinned_limit - others) / 2;
+    }
+
+    // Gives a buffer a kept table or a new one. The lock opens while it pins one.
+    bool TakeTable(std::unique_lock<std::mutex>& lock, GraphBuffer& buffer) {
+        std::vector<Slot>& kept = free_tables_[buffer.context];
+        buffer.table.bytes = sizeof(GraphTable);
+        pending_bytes_[buffer.device] += buffer.table.bytes;
+        if (!kept.empty()) {
+            buffer.table = kept.back();
+            kept.pop_back();
+            free_bytes_ -= buffer.table.bytes;
+        } else {
+            lock.unlock();
+            std::string error;
+            const bool pinned = Pin(buffer.context, sizeof(GraphTable), sizeof(GraphTable), &buffer.table, &error);
+            lock.lock();
+            if (!pinned) {
+                pending_bytes_[buffer.device] -= buffer.table.bytes;
+                allocation_error_ = allocation_error_.empty() ? error : allocation_error_;
+                return false;
+            }
+        }
+        buffer.host()->pool.segment_records = std::max(settings_.capacity, kLeastSegment);
+        return true;
+    }
+
+    // Copies the place of a node to the device before the node runs. Its stream runs the copies
+    // and the nodes in turn, and a stream of its own may run ahead of the others. Therefore,
+    // each stream has its own table. The first copy clears the table of an earlier launch.
+    static SanitizerResult CopyGraphPlace(const PendingLaunch& launch, Sanitizer_StreamHandle stream) {
+        GraphBuffer& buffer = *launch.graph;
+        GraphTable* host = buffer.host();
+        if (!buffer.on_device) {
+            const SanitizerResult result =
+                sanitizerMemcpyHostToDeviceAsync(buffer.on_gpu(), host, sizeof(GraphTable), stream);
+            buffer.on_device = result == SANITIZER_SUCCESS;
+            return result;
+        }
+        const SanitizerResult result =
+            sanitizerMemcpyHostToDeviceAsync(&buffer.on_gpu()->pool, &host->pool, sizeof(RecordPool), stream);
+        return result != SANITIZER_SUCCESS
+                   ? result
+                   : sanitizerMemcpyHostToDeviceAsync(launch.slot.device_header, launch.slot.host, sizeof(GraphNode),
+                                                      stream);
+    }
 
     // Returns the records that a launch needs once an earlier one of its shape has overflowed, or
     // the first size, also where the records would pass the bytes left for larger buffers. The
@@ -1140,8 +1362,11 @@ private:
         if (stalled_exits_.count(device) && stalled_exits_[device] == ExitedOn(device)) {
             return false;
         }
-        WaitForLaunches(lock, [device](const PendingLaunch& launch) { return launch.device == device; }, kRoomWait,
-                        false, [&] { return !full(); });
+        // The launches of a graph start only after the last of its nodes has its buffer.
+        const auto started = [device](const PendingLaunch& launch) {
+            return launch.device == device && (launch.graph == nullptr || !launch.graph->open);
+        };
+        WaitForLaunches(lock, started, kRoomWait, false, [&] { return !full(); });
         if (full()) {
             stalled_exits_[device] = ExitedOn(device);
             return false;
@@ -1192,16 +1417,13 @@ private:
         const std::vector<PendingLaunch*> saving = Launches(claimed);
         lock.unlock();
         for (PendingLaunch* launch : saving) {
-            if (read_device) {
-                ReadDeviceCounts(*launch);
-            }
-            WriteLaunchFiles(*launch);
+            SaveLaunch(*launch, read_device);
         }
         lock.lock();
         FreedSlots freed;
         bool many = false;
         for (PendingLaunch* launch : saving) {
-            many |= ++counts_.saved == kManyLaunches && settings_.launch_limit == 0;
+            many |= CountSaved(*launch) && counts_.saved == kManyLaunches && settings_.launch_limit == 0;
             if (launch->accesses > launch->slot.capacity) {
                 Overflow& overflow = overflows_[launch->Shape()];
                 if (launch->accesses > overflow.accesses) {
@@ -1268,6 +1490,10 @@ private:
             }
             pending_bytes_[launch.device] -= launch.slot.bytes;
             pinned_bytes_ -= launch.slot.bytes;
+            if (launch.graph != nullptr && --launch.graph->unsaved == 0) {
+                pending_bytes_[launch.device] -= launch.graph->bytes();
+                pinned_bytes_ -= launch.graph->bytes();
+            }
             unfinished_.push_back("{\"kernel\": " + JsonText(launch.kernel) +
                                   ", \"exited\": " + std::to_string(ExitedThreads(launch)) +
                                   ", \"threads\": " + std::to_string(launch.threads) + ", \"cause\": \"" + cause +
@@ -1304,7 +1530,101 @@ private:
 
     // The last warp of a launch gives the host its count of records before every exit, so a
     // launch whose every thread has exited holds its complete records.
-    static bool Finished(const PendingLaunch& launch) { return ExitedThreads(launch) >= launch.threads; }
+    // The kernels of a graph share their records and finish together.
+    static bool Finished(const PendingLaunch& launch) {
+        return launch.graph != nullptr ? launch.graph->Finished() : ExitedThreads(launch) >= launch.threads;
+    }
+
+    // The records of a kernel that a graph launch ran more than once are mixed.
+    static bool RanOnce(const PendingLaunch& launch) {
+        const u64 exited = ExitedThreads(launch);
+        return launch.graph == nullptr || (exited > 0 && exited <= launch.threads);
+    }
+
+    // Writes the files of a claimed launch, after reading its counts from the device where
+    // `read_device` holds. The launches of one graph buffer are claimed together. Called without
+    // the lock.
+    void SaveLaunch(PendingLaunch& launch, bool read_device) const {
+        GraphBuffer* graph = launch.graph.get();
+        if (graph == nullptr && read_device) {
+            ReadDeviceCounts(launch);
+        } else if (graph != nullptr && !graph->split) {
+            CountGraphRecords(*graph, launch.stream);
+            SplitGraphRecords(*graph);
+        }
+        launch.recorded = RanOnce(launch);
+        if (launch.recorded) {
+            WriteLaunchFiles(launch);
+        }
+        if (graph != nullptr && ++graph->written == graph->unsaved) {
+            // The next launch of the segments reads zeros wherever its warps write nothing.
+            u64 used = graph->used;
+            for (const Slot& segment : graph->segments) {
+                const u64 records = std::min<u64>(used, segment.capacity);
+                std::memset(segment.records(), 0, records * sizeof(Record));
+                used -= records;
+            }
+        }
+    }
+
+    // Notes the fate of a saved launch and returns whether it has files. The caller holds the lock.
+    bool CountSaved(const PendingLaunch& launch) {
+        if (launch.recorded) {
+            ++counts_.saved;
+        } else if (launch.graph->runs_vary && ExitedThreads(launch) == 0) {
+            // The body of a conditional node that did not run launched nothing.
+            --counts_.seen;
+        } else {
+            ++counts_.graph_not_recorded;
+        }
+        return launch.recorded;
+    }
+
+    // Sets the records that the nodes of a graph launch have taken. Counts that the last exits
+    // did not give come from the device, once the stream of the graph launch is idle.
+    static void CountGraphRecords(GraphBuffer& graph, Sanitizer_StreamHandle stream) {
+        GraphTable* host = graph.host();
+        if (graph.Finished()) {
+            for (const GraphBuffer::Node& node : graph.nodes) {
+                graph.used += std::min<u64>(host->nodes[node.place].counters.count, node.capacity);
+            }
+        } else {
+            const auto device = std::make_unique<GraphTable>();
+            if (SanitizerSucceeded(sanitizerMemcpyDeviceToHost(device.get(), graph.on_gpu(), sizeof(GraphTable), stream),
+                                   "reading the counts of a graph launch")) {
+                graph.used = device->taken;
+                for (const GraphBuffer::Node& node : graph.nodes) {
+                    const LaunchHeader& header = device->nodes[node.place].header;
+                    host->nodes[node.place].counters = Counters{header.taken, header.exits};
+                }
+            }
+        }
+        graph.used = std::min(graph.used, graph.capacity());
+    }
+
+    static Record& GraphRecord(const GraphBuffer& graph, u64 at) {
+        const u32 segment_records = graph.host()->pool.segment_records;
+        return graph.host()->pool.segment[at / segment_records][at % segment_records];
+    }
+
+    static void SplitGraphRecords(GraphBuffer& graph) {
+        for (u64 at = 0; at < graph.used; ++at) {
+            graph.node_records[GraphRecord(graph, at).warp >> lanescope::kWarpBits].push_back(static_cast<u32>(at));
+        }
+        graph.split = true;
+    }
+
+    // Returns the records of one kernel of a graph launch in the order of a launch outside graphs.
+    static std::vector<Record> NodeRecords(const PendingLaunch& launch) {
+        std::vector<Record> records;
+        const std::vector<u32>& taken = launch.graph->node_records[launch.graph_place];
+        records.reserve(taken.size());
+        for (const u32 at : taken) {
+            records.push_back(GraphRecord(*launch.graph, at));
+            records.back().warp &= (1u << lanescope::kWarpBits) - 1;
+        }
+        return records;
+    }
 
     // A launch that has run but never gave its counts, such as one whose CTAs end the grid
     // early, has them in its device header. Its stream is idle, which makes the copy prompt.
@@ -1343,28 +1663,39 @@ private:
         SaveClaimed(lock, claimed, true);
     }
 
-    // Pins a new slot. Called without the lock.
-    bool PinSlot(CUcontext context, u32 capacity, Slot* pinned, std::string* error) {
+    // Pins cleared host memory and allocates device memory beside it. Called without the lock.
+    bool Pin(CUcontext context, size_t bytes, size_t device_bytes, Slot* pinned, std::string* error) {
         Slot slot;
-        slot.capacity = capacity;
-        slot.bytes = SlotBytes(capacity);
+        slot.bytes = bytes;
         SanitizerResult result = sanitizerAllocHost(context, &slot.host, slot.bytes);
         if (result != SANITIZER_SUCCESS) {
             *error = ResultText(result);
             return false;
         }
-        result = sanitizerAlloc(context, &slot.device_header, sizeof(LaunchHeader));
+        result = sanitizerAlloc(context, &slot.device_header, device_bytes);
         if (result != SANITIZER_SUCCESS) {
             *error = ResultText(result);
             sanitizerFreeHost(context, slot.host);
             return false;
         }
         std::memset(slot.host, 0, slot.bytes);
+        std::lock_guard<std::mutex> lock(mutex_);
+        pinned_bytes_ += slot.bytes;
+        most_pinned_bytes_ = std::max(most_pinned_bytes_, pinned_bytes_);
+        *pinned = slot;
+        return true;
+    }
+
+    // Pins a new slot. Called without the lock.
+    bool PinSlot(CUcontext context, u32 capacity, Slot* pinned, std::string* error) {
+        Slot slot;
+        if (!Pin(context, SlotBytes(capacity), sizeof(LaunchHeader), &slot, error)) {
+            return false;
+        }
+        slot.capacity = capacity;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++pinned_slots_;
-            pinned_bytes_ += slot.bytes;
-            most_pinned_bytes_ = std::max(most_pinned_bytes_, pinned_bytes_);
         }
         auto* header = static_cast<LaunchHeader*>(slot.host);
         *header = LaunchHeader{settings_.cta_first, settings_.cta_count, slot.counters(), slot.records(), 0, 0,
@@ -1386,17 +1717,36 @@ private:
     // A slot past the limit goes to `freed`, except for one per context, without which each
     // launch would pin and clear a slot larger than the limit anew. A slot larger than the first
     // size stays past the limit only alone. The caller holds the lock.
-    void GiveBack(const PendingLaunch& launch, FreedSlots& freed) {
-        pending_bytes_[launch.device] -= launch.slot.bytes;
-        const bool fits =
-            free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= launch.pinned_limit;
-        const bool alone = launch.slot.capacity > settings_.capacity ? free_bytes_ == 0
-                                                                     : free_slots_[launch.context].empty();
+    void GiveBackSlot(CUcontext context, CUdevice device, size_t limit, const Slot& slot, FreedSlots& freed) {
+        pending_bytes_[device] -= slot.bytes;
+        const bool fits = free_bytes_ + pending_bytes_[device] + slot.bytes <= limit;
+        const bool alone = slot.capacity > settings_.capacity ? free_bytes_ == 0 : free_slots_[context].empty();
         if (fits || alone) {
-            KeepSlot(launch.context, launch.slot);
+            KeepSlot(context, slot);
         } else {
-            freed.emplace_back(launch.context, launch.slot);
+            freed.emplace_back(context, slot);
         }
+    }
+
+    // Gives back the slot of a launch, or the buffer of a graph launch with its last kernel. The
+    // caller holds the lock.
+    void GiveBack(const PendingLaunch& launch, FreedSlots& freed) {
+        if (launch.graph == nullptr) {
+            GiveBackSlot(launch.context, launch.device, launch.pinned_limit, launch.slot, freed);
+        } else if (--launch.graph->unsaved == 0 && !launch.graph->open) {
+            ReleaseGraph(*launch.graph, freed);
+        }
+    }
+
+    // The caller holds the lock.
+    void ReleaseGraph(GraphBuffer& buffer, FreedSlots& freed) {
+        for (const Slot& segment : buffer.segments) {
+            GiveBackSlot(buffer.context, buffer.device, buffer.pinned_limit, segment, freed);
+        }
+        std::memset(buffer.table.host, 0, buffer.table.bytes);
+        pending_bytes_[buffer.device] -= buffer.table.bytes;
+        free_bytes_ += buffer.table.bytes;
+        free_tables_[buffer.context].push_back(buffer.table);
     }
 
     void KeepSlot(CUcontext context, const Slot& slot) {
@@ -1409,9 +1759,12 @@ private:
     void WriteLaunchFiles(PendingLaunch& launch) const {
         Counters* counters = launch.slot.counters();
         launch.accesses = counters->count;
-        const u64 count = std::min<u64>(launch.accesses, launch.slot.capacity);
+        const bool in_graph = launch.graph != nullptr;
+        const std::vector<Record> split = in_graph ? NodeRecords(launch) : std::vector<Record>{};
+        const Record* records = in_graph ? split.data() : launch.slot.records();
+        const u64 count = in_graph ? split.size() : std::min<u64>(launch.accesses, launch.slot.capacity);
         const std::string stem = "launch-" + std::to_string(launch.index);
-        WriteFile(Path(stem + ".bin"), launch.slot.records(), count * sizeof(Record));
+        WriteFile(Path(stem + ".bin"), records, count * sizeof(Record));
         const std::string json =
             "{\"format\": " + std::to_string(kFormatVersion) +
             ", \"pid\": " + std::to_string(pid_.load(std::memory_order_acquire)) +
@@ -1428,8 +1781,10 @@ private:
             ", \"threads\": " + std::to_string(launch.threads) +
             ", \"record_bytes\": " + std::to_string(sizeof(Record)) + "}\n";
         WriteFile(Path(stem + ".json"), json.data(), json.size());
-        // The next launch of the slot reads zeros wherever its warps write nothing.
-        std::memset(counters, 0, sizeof(Counters) + count * sizeof(Record));
+        if (!in_graph) {
+            // The next launch of the slot reads zeros wherever its warps write nothing.
+            std::memset(counters, 0, sizeof(Counters) + count * sizeof(Record));
+        }
     }
 
     // The caller holds the lock.
@@ -1510,8 +1865,9 @@ private:
         }
         if (report.counts.graph_not_recorded > 0) {
             Warn(launches(report.counts.graph_not_recorded) +
-                 " no launch files, since they ran in CUDA graphs with more than one kernel, which the recorder "
-                 "cannot tell apart. It records graphs of one kernel and kernels launched outside graphs. Turn the "
+                 " no launch files, since they ran in CUDA graphs that ran their kernel more than once in one graph "
+                 "launch, as a while node does, or that hold more than " +
+                 std::to_string(kMostGraphKernels) + " kernels on one stream. Turn the "
                  "graphs off in the program to record their kernels, such as with MLX_USE_CUDA_GRAPHS=0 for MLX, "
                  "XLA_FLAGS=\"--xla_gpu_enable_command_buffer=''\" for JAX, or torch.compile without "
                  "mode=\"reduce-overhead\" for PyTorch");
@@ -1562,6 +1918,8 @@ private:
     std::map<CUevent, EventMark> events_;
     // The kept slots of each context by their capacities.
     std::map<CUcontext, std::multimap<u32, Slot>> free_slots_;
+    // The kept tables of each context for the kernels of graph launches.
+    std::map<CUcontext, std::vector<Slot>> free_tables_;
     size_t free_bytes_ = 0;
     std::map<CUdevice, size_t> pending_bytes_;
     std::map<CUdevice, size_t> pinned_limits_;
@@ -1690,11 +2048,17 @@ void OnSanitizerEvent(void* userdata, Sanitizer_CallbackDomain domain, Sanitizer
         if (!static_cast<const Sanitizer_GraphLaunchData*>(cbdata)->isGraphUpload) {
             recorder->OnGraphLaunchBegin();
         }
+    } else if (domain == SANITIZER_CB_DOMAIN_GRAPHS && cbid == SANITIZER_CBID_GRAPHS_LAUNCH_END) {
+        if (!static_cast<const Sanitizer_GraphLaunchData*>(cbdata)->isGraphUpload) {
+            recorder->OnGraphLaunchEnd();
+        }
     } else if (domain == SANITIZER_CB_DOMAIN_GRAPHS && cbid == SANITIZER_CBID_GRAPHS_NODE_LAUNCH_BEGIN) {
         const auto& node = *static_cast<const Sanitizer_GraphNodeLaunchData*>(cbdata);
         // A sync of the stream that launched the graph waits for its kernels.
         if (node.nodeType == CU_GRAPH_NODE_TYPE_KERNEL && !node.isGraphUpload) {
             recorder->OnLaunchBegin(node.launchData, node.launchData.apiContext, node.launchData.hApiStream, true);
+        } else if (node.nodeType == CU_GRAPH_NODE_TYPE_CONDITIONAL && !node.isGraphUpload) {
+            recorder->OnConditionalNode();
         }
     } else if (domain == SANITIZER_CB_DOMAIN_MEMCPY && cbid == SANITIZER_CBID_MEMCPY_STARTING) {
         const auto& data = *static_cast<const Sanitizer_MemcpyData*>(cbdata);

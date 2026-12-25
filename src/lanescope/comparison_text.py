@@ -250,9 +250,8 @@ def _timing_steps(
     if folders[0] == folders[1] and before != after:
         return [
             (
-                "Next step: ",
-                Code(str(folders[0])),
-                " holds both sides, and its kernel times would not tell them apart. ",
+                "Next step: one folder holds the two sides, and its kernel times would not tell "
+                "them apart. ",
                 Code("lanescope record --out before -- ./my_app"),
                 " and ",
                 Code("lanescope record --out after -- ./my_app"),

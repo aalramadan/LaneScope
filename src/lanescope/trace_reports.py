@@ -11,6 +11,7 @@ from lanescope.fixes.layouts import (
     Buffer,
     Change,
     ColumnMajor,
+    LineXor,
     Padding,
     XorSwizzle,
     apply_layout_change,
@@ -537,10 +538,10 @@ def _nothing_lowers(search: ranking.LayoutSearch) -> str:
     """Return the sentence for a search in which no candidate change lowers the excess."""
     if not search.tried:
         size = f"{search.buffer.size:,} bytes"
-        return f"no padding, swizzle, or column layout fits a buffer of {size}"
+        return f"no padding, swizzle, column layout, or packing of rows fits a buffer of {size}"
     found = (
-        f"none of the {search.tried} paddings, swizzles, and column layouts tried lowers the "
-        "excess wavefronts of this buffer"
+        f"none of the {search.tried} paddings, swizzles, column layouts, and packings of rows "
+        "tried lowers the excess wavefronts of this buffer"
     )
     if search.ranks_dependent:
         found += " on the recorded input in more warps than luck does"
@@ -611,18 +612,21 @@ CHANGE_FIELDS = {
     "padding": ("row_bytes", "pad_bytes"),
     "swizzle": ("bits", "base", "shift"),
     "columns": ("row_bytes", "element_bytes", "rows"),
+    "lines": ("row_bytes", "element_bytes", "rows", "columns", "by_columns", "masks"),
+}
+CHANGE_KINDS = {
+    "padding": Padding,
+    "swizzle": XorSwizzle,
+    "columns": ColumnMajor,
+    "lines": LineXor,
 }
 
 
 def change_params(change: Change) -> dict:
     """Return the parameters of a layout change as JSON-ready data."""
-    if isinstance(change, Padding):
-        kind = "padding"
-    elif isinstance(change, ColumnMajor):
-        kind = "columns"
-    else:
-        kind = "swizzle"
-    return {"kind": kind} | {name: getattr(change, name) for name in CHANGE_FIELDS[kind]}
+    kind = next(name for name, found in CHANGE_KINDS.items() if isinstance(change, found))
+    params = {name: getattr(change, name) for name in CHANGE_FIELDS[kind]}
+    return {"kind": kind} | params | ({"masks": list(change.masks)} if kind == "lines" else {})
 
 
 def change_from_params(params: object) -> Change:
@@ -631,18 +635,23 @@ def change_from_params(params: object) -> Change:
         raise ValueError("a change needs its parameters as an object")
     kind = params.get("kind")
     if not isinstance(kind, str) or kind not in CHANGE_FIELDS:
-        raise ValueError("a change needs the kind padding, swizzle, or columns")
-    values: list[int] = []
-    for name in CHANGE_FIELDS[kind]:
-        value = params.get(name)
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise ValueError(f"a {kind} change needs the integers {', '.join(CHANGE_FIELDS[kind])}")
-        values.append(value)
-    if kind == "padding":
-        return Padding(*values)
-    if kind == "columns":
-        return ColumnMajor(*values)
-    return XorSwizzle(*values)
+        raise ValueError("a change needs the kind padding, swizzle, columns, or lines")
+    values = {name: params.get(name) for name in CHANGE_FIELDS[kind]}
+    if kind == "lines":
+        masks = values.pop("masks")
+        if not isinstance(values.pop("by_columns"), bool):
+            raise ValueError("a lines change needs by_columns as true or false")
+        if not isinstance(masks, list) or not all(_is_integer(mask) for mask in masks):
+            raise ValueError("a lines change needs masks as a list of integers")
+    if not all(_is_integer(value) for value in values.values()):
+        raise ValueError(f"a {kind} change needs the integers {', '.join(values)}")
+    if kind == "lines":
+        values |= {"by_columns": params["by_columns"], "masks": tuple(params["masks"])}
+    return CHANGE_KINDS[kind](**values)
+
+
+def _is_integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _most_used_width(rows: ranking.RepeatedRows, buffer: Buffer) -> int:

@@ -430,3 +430,57 @@ def test_a_padding_keeps_no_store_in_place():
         layouts.apply_layout_change(
             demos.transpose_trace(), layouts.Buffer(0, 4096), layouts.Padding(128, 4), [0x100]
         )
+
+
+SHORT_BUFFER = layouts.Buffer(0x600, 1148)
+PACKED = layouts.LineXor(36, 4, 32, 8, True, (2, 4, 16))
+
+
+@pytest.mark.parametrize("columns", [1, 4, 8, 9, 12])
+@pytest.mark.parametrize("by_columns", [True, False])
+def test_packed_rows_move_the_whole_buffer_one_to_one(columns, by_columns):
+    row = 12 if columns == 12 else columns + 1
+    change = layouts.LineXor(4 * row, 4, 32, columns, by_columns, (3, 30, 9, 17))
+    buffer = layouts.Buffer(0, 128 * row - 4 * (row - columns))
+    change.check(buffer)
+    offsets = np.arange(buffer.size, dtype=np.uint64)
+    assert sorted(change.move(offsets).tolist()) == offsets.tolist()
+    used = change.move(offsets[~change.leaves_out(offsets)])
+    assert sorted(used.tolist()) == list(range(128 * columns))
+
+
+def test_packed_rows_describe_the_columns_they_leave_out_and_the_bits_of_the_xor():
+    assert PACKED.describe() == (
+        "store the 32 rows of 36 bytes by columns of 4-byte elements without the last column, "
+        "which no recorded access uses, with the place in each line k of 32 elements XORed with "
+        "((k & 0x3) << 1) ^ ((k & 0x4) << 2)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (layouts.LineXor(36, 2, 32, 8, True, ()), "elements of 4, 8, 16, 32, or 64 bytes"),
+        (layouts.LineXor(38, 4, 32, 8, True, ()), "rows of whole elements"),
+        (layouts.LineXor(36, 4, 32, 10, True, ()), "needs 1 or more used columns"),
+        (layouts.LineXor(36, 4, 30, 8, True, ()), "do not fill a buffer of 1148 bytes"),
+        (layouts.LineXor(36, 4, 32, 9, True, ()), "do not fill a buffer of 1148 bytes"),
+        (layouts.LineXor(164, 4, 7, 40, True, ()), "fill whole 128-byte lines"),
+        (layouts.LineXor(36, 4, 32, 8, True, (32,)), "must stay below 32"),
+        (layouts.LineXor(36, 4, 32, 8, True, (1,) * 100), "a line number has at most"),
+    ],
+)
+def test_packed_rows_that_do_not_fit_the_buffer_are_rejected(change, message):
+    with pytest.raises(ValueError, match=message):
+        change.check(SHORT_BUFFER)
+
+
+def test_packed_rows_refuse_to_leave_out_a_column_that_an_access_uses():
+    lanes = tuple(0x600 + 36 * lane for lane in range(32))
+    last = tuple(address + 32 for address in lanes[:31]) + (None,)
+    rows = [Access(pc, Space.SHARED, Kind.LOAD, 4, row) for pc, row in ((1, lanes), (2, last))]
+    layouts.apply_layout_change(Trace.from_accesses(rows[:1]), SHORT_BUFFER, PACKED)
+    with pytest.raises(ValueError, match="uses more than the first 8 columns"):
+        layouts.apply_layout_change(Trace.from_accesses(rows), SHORT_BUFFER, PACKED)
+    with pytest.raises(ValueError, match="cannot stay in place"):
+        layouts.apply_layout_change(Trace.from_accesses(rows[:1]), SHORT_BUFFER, PACKED, {1})

@@ -11,6 +11,7 @@ from lanescope.fixes.layouts import (
     BufferLanes,
     Change,
     ColumnMajor,
+    LineXor,
     Padding,
     XorSwizzle,
     buffer_choices,
@@ -20,6 +21,7 @@ from lanescope.fixes.layouts import (
     split_pcs,
     splittable,
 )
+from lanescope.fixes.line_xor_search import line_xor_candidates
 from lanescope.fixes.repeated_rows import RepeatedRows
 from lanescope.fixes.storage_sweeps import storage_order_stores
 from lanescope.model import batch_counts, launch_limits
@@ -29,7 +31,7 @@ from lanescope.model.counters import (
     pattern_classes,
 )
 from lanescope.model.data_dependence import data_dependent, may_follow_input
-from lanescope.model.shared_memory import WAVEFRONT_BYTES
+from lanescope.model.shared_memory import WAVEFRONT_BYTES, WORD_BYTES
 from lanescope.trace import Kind, Space, Trace
 
 # A pad of p bytes and one of p + 128 bytes put every word in the same bank.
@@ -40,7 +42,7 @@ MAX_SHIFT = 10
 MIN_ROW = 16
 MAX_ELEMENT = 16
 # Among changes of equal counts and bytes, a column layout needs no arithmetic per access.
-KIND_ORDER = {ColumnMajor: 0, XorSwizzle: 1, Padding: 2}
+KIND_ORDER = {ColumnMajor: 0, XorSwizzle: 1, Padding: 2, LineXor: 3}
 # Among changes of equal counts, one that keeps the launch comes first and one that passes a
 # shared memory limit last.
 LAUNCH_ORDER = {
@@ -355,6 +357,7 @@ class SearchCache:
                 follows = self.dependent_accesses(on_buffer)
                 found = _search(rows, buffer, launch, values, on_buffer, follows)
                 found = _with_split_layouts(found, rows, buffer, launch, values, on_buffer, follows)
+                found = _with_line_xors(found, rows, buffer, launch, on_buffer, follows)
                 found = _with_kept_stores(
                     found, rows, buffer, launch, on_buffer, follows, self._loads
                 )
@@ -587,6 +590,45 @@ def _search(
     )
 
 
+def _leaves_nothing(search: LayoutSearch) -> bool:
+    """Return whether the best change leaves no excess wavefronts and no excess sectors."""
+    best = search.suggestions[0] if search.suggestions else None
+    return best is not None and best.excessive_after == best.excessive_sectors_after == 0
+
+
+def _with_line_xors(
+    search: LayoutSearch,
+    rows: RepeatedRows,
+    buffer: Buffer,
+    launch: LaunchCheck | None,
+    on_buffer: np.ndarray,
+    follows: np.ndarray,
+) -> LayoutSearch:
+    """Add the packings of the rows with an XOR per line that at least halve the excess left.
+
+    The excess left is that of the best other change. The index of a packing takes more
+    arithmetic, and masks fitted to addresses without a pattern gain a few percent by luck. A
+    search ranked on the recorded values gets no packing for the same reason.
+    """
+    left = min(
+        (item.excessive_after for item in search.suggestions), default=search.excessive_before
+    )
+    if search.ranks_dependent or not left:
+        return search
+    fixed = rows.select(on_buffer & ~follows)
+    repeats = np.bincount(fixed.classes, minlength=len(fixed.accesses))
+    element = max(int(rows.accesses.width[on_buffer].max()), WORD_BYTES)
+    rival = next((item.change for item in search.suggestions if item.split is None), None)
+    used = rows.accesses.addr[lanes_inside(rows.accesses, buffer)] - np.uint64(buffer.start)
+    fitted = line_xor_candidates(fixed.accesses, repeats, buffer, element, rival, used)
+    if not fitted:
+        return search
+    other = _search(rows, buffer, launch, False, on_buffer, follows, fitted)
+    better = [item for item in other.suggestions if 2 * item.excessive_after <= left]
+    found = _ranked_with(search, [*search.suggestions, *better], other)
+    return dataclasses.replace(found, tried=search.tried + other.tried)
+
+
 def _with_split_layouts(
     search: LayoutSearch,
     rows: RepeatedRows,
@@ -607,10 +649,7 @@ def _with_split_layouts(
     whose best change leaves no excess wavefronts and no excess sectors gets none either,
     since no split ranks above it.
     """
-    best = search.suggestions[0] if search.suggestions else None
-    if search.ranks_dependent or (
-        best is not None and best.excessive_after == 0 and best.excessive_sectors_after == 0
-    ):
+    if search.ranks_dependent or _leaves_nothing(search):
         return search
     trace = rows.accesses
     widest = int(trace.width[on_buffer].max())
@@ -850,6 +889,9 @@ def _change_order(change: Change) -> tuple[int, ...]:
         detail = (change.bits, change.shift, change.base)
     elif isinstance(change, ColumnMajor):
         detail = (change.element_bytes, -change.row_bytes, 0)
+    elif isinstance(change, LineXor):
+        bits = sum(mask.bit_count() for mask in change.masks)
+        detail = (bits, not change.by_columns, -change.row_bytes, *change.masks)
     else:
         detail = (-change.row_bytes, change.pad_bytes, 0)
     return (KIND_ORDER[type(change)], *detail)

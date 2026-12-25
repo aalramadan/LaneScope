@@ -4,6 +4,7 @@ import pathlib
 
 import numpy as np
 import pytest
+from conftest import lane_exchange
 
 from lanescope import demos, trace_reports
 from lanescope.fixes import layouts, ranking
@@ -130,11 +131,18 @@ def test_access_rejects_a_row_outside_the_trace():
         trace_reports.access(TRANSPOSE, len(TRANSPOSE))
 
 
+LINES_PARAMS = {
+    "kind": "lines", "row_bytes": 36, "element_bytes": 4, "rows": 32, "columns": 8,
+    "by_columns": True, "masks": [2, 4, 16],
+}  # fmt: skip
+
+
 def test_change_params_round_trip_through_json():
     for change in (
         layouts.Padding(128, 4),
         layouts.XorSwizzle(5, 2, 5),
         layouts.ColumnMajor(128, 4, 32),
+        layouts.LineXor(36, 4, 32, 8, True, (2, 4, 16)),
     ):
         params = json.loads(json.dumps(trace_reports.change_params(change)))
         assert trace_reports.change_from_params(params) == change
@@ -150,6 +158,10 @@ def test_change_params_round_trip_through_json():
         {"kind": "padding", "row_bytes": True, "pad_bytes": 4},
         {"kind": []},
         {"kind": "columns", "row_bytes": 128, "element_bytes": 4},
+        LINES_PARAMS | {"masks": 3},
+        LINES_PARAMS | {"masks": [1, "2"]},
+        LINES_PARAMS | {"by_columns": 1},
+        LINES_PARAMS | {"columns": None},
     ],
 )
 def test_change_from_params_rejects_malformed_parameters(params):
@@ -331,8 +343,8 @@ def test_suggest_says_how_many_changes_it_tried_when_none_helps():
     assert (data["found"], data["changes"]) == (0, [])
     assert data["tried"] > 0
     assert data["note"] == (
-        f"none of the {data['tried']} paddings, swizzles, and column layouts tried lowers the "
-        "excess wavefronts of this buffer"
+        f"none of the {data['tried']} paddings, swizzles, column layouts, and packings of rows "
+        "tried lowers the excess wavefronts of this buffer"
     )
 
 
@@ -568,3 +580,14 @@ def test_suggest_names_a_store_without_a_source_line_by_its_pc(coarse_bin_mask):
         "The store (pc 0x930) and the store (pc 0x1110) keep their index and clear the buffer in "
         "storage order, which holds only where each writes the same value everywhere."
     )
+
+
+def test_suggest_and_whatif_agree_on_the_packed_rows_of_a_lane_exchange():
+    trace = lane_exchange(3, 0b10110)
+    best = trace_reports.suggest(trace, pc=0x20, limit=1)["changes"][0]
+    assert best["params"]["kind"] == "lines" and best["excessive_after"] == 0
+    change = trace_reports.change_from_params(json.loads(json.dumps(best["params"])))
+    data = trace_reports.whatif(trace, layouts.Buffer(0x600, 1148), change)
+    assert data["params"] == best["params"]
+    assert sum(item["before"]["excessive"] for item in data["instructions"]) > 0
+    assert sum(item["after"]["excessive"] for item in data["instructions"]) == 0

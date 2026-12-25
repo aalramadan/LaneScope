@@ -68,7 +68,7 @@ function fixLine(advice) {
   if (!item) {
     what.textContent = state.selected?.data_dependent
       ? format.DATA_DEPENDENT
-      : "No padding, swizzle, or column layout of this buffer lowers its extra passes.";
+      : "No padding, swizzle, column layout, or packing of rows of this buffer lowers its extra passes.";
     return line;
   }
   const recorded = format.recordedValues(item);

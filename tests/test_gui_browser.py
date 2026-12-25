@@ -2,6 +2,7 @@ import json
 import re
 
 import pytest
+from conftest import lane_exchange
 
 from lanescope import demos, trace_reports
 from lanescope.fixes import layouts
@@ -851,7 +852,10 @@ def test_a_search_without_a_fix_says_how_many_changes_it_tried(page):
     page.locator("#trace-select").select_option("0/bytes.npz")
     note = page.locator("#suggestions-note")
     expect(note).to_have_text(
-        re.compile(r"^None of the [\d,]+ paddings, swizzles, and column layouts tried lowers")
+        re.compile(
+            r"^None of the [\d,]+ paddings, swizzles, column layouts, and packings of rows "
+            r"tried lowers"
+        )
     )
 
 
@@ -1011,3 +1015,33 @@ def test_a_fix_that_keeps_a_clear_loop_in_place_names_its_line_and_counts_it_unm
         page.locator("#columns-row").select_option("64")
         expect(page.locator("#result")).to_contain_text(note)
         page.close()
+
+
+def test_a_ranked_fix_with_an_xor_per_line_runs_its_whatif_and_shows_its_code(
+    browser, tmp_path, serve
+):
+    lane_exchange(3, 0b10110).save(tmp_path / "exchange.npz")
+    with serve([tmp_path]) as server:
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        page.goto(f"http://localhost:{server.server_address[1]}/")
+        fix = page.locator("#suggestion-list button").first
+        expect(fix).to_contain_text("without the last column, which no recorded access uses")
+        expect(page.locator("#diagnosis .fix-line")).to_contain_text(
+            "Fix by storing the 32 rows of 36 bytes by columns of 4-byte elements without the last "
+            "column, which no recorded access uses, and an XOR of the place in each 128-byte line"
+        )
+        fix.click()
+        expect(page.locator("#result .hero .figure")).to_have_text("0")
+        expect(page.locator('input[name="kind"][value="lines"]')).to_be_checked()
+        expect(page.locator("#lines-note")).to_contain_text("The bits of the XOR come from")
+        expect(page.locator("#code-forms")).to_contain_text("__shared__ T tile[8][32];")
+        expect(page.locator("#diagnosis .primary-button")).to_have_text("Hide the fix")
+        page.close()
+
+
+def test_the_fix_form_has_no_xor_per_line_where_no_ranked_fix_needs_one(page):
+    page.locator('input[name="kind"][value="lines"]').check(force=True)
+    expect(page.locator("#lines-note")).to_have_text(
+        "No ranked fix of this buffer needs an XOR per line."
+    )
+    expect(page.locator("#result")).to_be_hidden()

@@ -21,6 +21,8 @@ export const state = {
   edited: new Set(),
   // The kind opened before its ranked fixes arrived, which takes the best one on arrival.
   unseeded: null,
+  // The parameters of the last ranked fix with an XOR per line, which has no controls to set.
+  lines: null,
   // The ranked fix whose stores keep their storage order, while the controls show it.
   kept: null,
   result: null,

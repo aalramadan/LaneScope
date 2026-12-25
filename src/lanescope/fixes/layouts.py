@@ -1,6 +1,6 @@
 import dataclasses
 import functools
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 
 import numpy as np
 
@@ -18,6 +18,8 @@ _MASK_BITS = 4
 # The bytes of one bank, which is the narrowest access that a split of a wider one issues.
 WORD_BYTES = 4
 MIN_PIECE = WORD_BYTES
+# One word of each of the 32 banks.
+LINE_BYTES = 128
 
 
 @dataclasses.dataclass(frozen=True)
@@ -183,7 +185,131 @@ class ColumnMajor:
         )
 
 
-Change = Padding | XorSwizzle | ColumnMajor
+def line_xor_code(masks: Sequence[int], line: str) -> str:
+    """Return the C++ expression of the XOR of the masks of the set bits of a line number.
+
+    The bits that move by one shift share a term, such as ((k & 0x3) << 1), and the expression
+    is empty without a mask.
+    """
+    shifted: dict[int, int] = {}
+    for bit, mask in enumerate(masks):
+        for target in range(mask.bit_length()):
+            if mask >> target & 1:
+                shifted[target - bit] = shifted.get(target - bit, 0) | 1 << bit
+    terms = []
+    for shift, bits in sorted(shifted.items()):
+        term = f"({line} & {bits:#x})"
+        terms.append(f"({term} {'<<' if shift > 0 else '>>'} {abs(shift)})" if shift else term)
+    return " ^ ".join(terms)
+
+
+@dataclasses.dataclass(frozen=True)
+class LineXor:
+    """Rows without their unused last columns, packed into 128-byte lines with an XOR per line.
+
+    The first `columns` elements of each row go row after row, or column after column with
+    `by_columns`. The place of an element in line k of the packed elements is XORed with
+    masks[b] for each set bit b of k. The unused columns follow the packed elements, and the
+    buffer may end before those of its last row.
+    """
+
+    row_bytes: int
+    element_bytes: int
+    rows: int
+    columns: int
+    by_columns: bool
+    masks: tuple[int, ...]
+
+    @classmethod
+    def of_buffer(
+        cls,
+        buffer: Buffer,
+        row_bytes: int,
+        element_bytes: int,
+        columns: int,
+        by_columns: bool,
+        masks: tuple[int, ...],
+    ) -> "LineXor":
+        """Return the packing of a buffer cut into rows, the last of which may end early."""
+        rows = -(-buffer.size // row_bytes) if row_bytes > 0 else 0
+        return cls(row_bytes, element_bytes, rows, columns, by_columns, masks)
+
+    @property
+    def row_elements(self) -> int:
+        """Return the elements of a row, the unused ones included."""
+        return self.row_bytes // self.element_bytes
+
+    @property
+    def line_elements(self) -> int:
+        """Return the elements of a 128-byte line."""
+        return LINE_BYTES // self.element_bytes
+
+    def check(self, buffer: Buffer) -> None:
+        """Raise ValueError when the rows and the lines do not fit the buffer."""
+        size = self.element_bytes
+        if size < WORD_BYTES or LINE_BYTES % size:
+            raise ValueError("an XOR per line needs elements of 4, 8, 16, 32, or 64 bytes")
+        if self.row_bytes <= 0 or self.row_bytes % size or self.rows <= 0:
+            raise ValueError("an XOR per line needs rows of whole elements")
+        if not 0 < self.columns <= self.row_elements:
+            raise ValueError(f"a row of {self.row_elements} elements needs 1 or more used columns")
+        if self.rows * self.row_bytes > MAX_OFFSET:
+            raise ValueError(f"the rows must end at or below {MAX_OFFSET:#x}")
+        missing = self.rows * self.row_bytes - buffer.size
+        if buffer.size % size or not 0 <= missing <= self.row_bytes - self.columns * size:
+            raise ValueError(
+                f"{self.rows} rows of {self.row_bytes} bytes do not fill a buffer of "
+                f"{buffer.size} bytes"
+            )
+        if self.rows * self.columns % self.line_elements:
+            raise ValueError("an XOR per line needs used elements that fill whole 128-byte lines")
+        if len(self.masks) > MAX_OFFSET_BITS:
+            raise ValueError(f"a line number has at most {MAX_OFFSET_BITS} bits")
+        if any(not 0 <= mask < self.line_elements for mask in self.masks):
+            raise ValueError(f"the XOR of a line must stay below {self.line_elements}")
+
+    def keeps_whole(self, width: int) -> bool:
+        """Return whether every aligned access of this width lies inside one element."""
+        return self.element_bytes % width == 0
+
+    def move(self, offsets: np.ndarray) -> np.ndarray:
+        """Return the new byte offsets inside the buffer."""
+        element, inner = np.divmod(offsets, np.uint64(self.element_bytes))
+        row, column = np.divmod(element, np.uint64(self.row_elements))
+        rows, columns = np.uint64(self.rows), np.uint64(self.columns)
+        packed = column * rows + row if self.by_columns else row * columns + column
+        line = packed // np.uint64(self.line_elements)
+        for bit, mask in enumerate(self.masks):
+            packed ^= (line >> np.uint64(bit) & np.uint64(1)) * np.uint64(mask)
+        unused = rows * columns + row * (np.uint64(self.row_elements) - columns) + column - columns
+        return np.where(column < columns, packed, unused) * np.uint64(self.element_bytes) + inner
+
+    def leaves_out(self, offsets: np.ndarray) -> np.ndarray:
+        """Return which byte offsets lie in the columns that the packed rows leave out."""
+        used_bytes = np.uint64(self.columns * self.element_bytes)
+        return offsets % np.uint64(self.row_bytes) >= used_bytes
+
+    def extra_bytes(self, buffer: Buffer) -> int:
+        """Return the bytes the buffer gains, which is none."""
+        return 0
+
+    def describe(self) -> str:
+        """Return a short description of the change."""
+        unused = self.row_elements - self.columns
+        order = f"columns of {self.element_bytes}-byte elements" if self.by_columns else "rows"
+        text = f"store the {self.rows} rows of {self.row_bytes} bytes by {order}"
+        if unused:
+            columns = "column" if unused == 1 else f"{unused} columns"
+            text += f" without the last {columns}, which no recorded access uses"
+        if any(self.masks):
+            text += (
+                f"{',' if unused else ''} with the place in each line k of "
+                f"{self.line_elements} elements XORed with {line_xor_code(self.masks, 'k')}"
+            )
+        return text
+
+
+Change = Padding | XorSwizzle | ColumnMajor | LineXor
 
 
 @dataclasses.dataclass(frozen=True)
@@ -407,6 +533,8 @@ def apply_layout_change(
     """
     if kept_pcs and isinstance(change, Padding):
         raise ValueError("a padding moves every access of the buffer and keeps none in place")
+    if kept_pcs and isinstance(change, LineXor) and change.columns < change.row_elements:
+        raise ValueError("a loop over the whole buffer cannot stay in place in packed rows")
     return trace.with_addresses(BufferLanes(trace, buffer, kept_pcs).moved(change))
 
 
@@ -439,6 +567,10 @@ class BufferLanes:
             self._refuse(np.isin(self.trace.width[self.rows], split), change, "splits")
         # Lanes of many rows share an offset, which moves once.
         offsets, masks, inverse = self._distinct_offsets
+        if isinstance(change, LineXor) and change.leaves_out(offsets).any():
+            raise ValueError(
+                f"an access of the trace uses more than the first {change.columns} columns"
+            )
         moved = np.uint64(self.buffer.start) + change.move(offsets)
         misaligned = moved & masks != 0
         if misaligned.any():

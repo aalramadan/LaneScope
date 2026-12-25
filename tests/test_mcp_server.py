@@ -9,6 +9,7 @@ import sys
 import threading
 
 import pytest
+from conftest import lane_exchange
 
 import lanescope
 from lanescope import demos, mcp_server
@@ -161,7 +162,7 @@ def test_whatif_tool_needs_the_swizzle_base():
 
 
 def test_whatif_tool_rejects_a_padding_and_a_swizzle_together():
-    with pytest.raises(ValueError, match="only one of a padding, a swizzle, and a column layout"):
+    with pytest.raises(ValueError, match="only one of a padding, a swizzle, a column layout"):
         mcp_server.whatif("unused.npz", 0, 4096, pad_row_bytes=128, pad_bytes=4, swizzle_bits=5)
 
 
@@ -878,3 +879,12 @@ def test_tpu_tools_name_their_gaps(tmp_path):
         mcp_server.tpu_suggest("kernels.py", str(tmp_path), tries=[])
     with pytest.raises(ValueError, match="chip takes one of"):
         mcp_server.tpu_check("kernels.py", str(tmp_path), chip="v99")
+
+
+def test_whatif_tool_takes_the_params_of_a_suggested_change(tmp_path):
+    path = tmp_path / "exchange.npz"
+    lane_exchange(3, 0b10110).save(path)
+    best = mcp_server.suggest(str(path), pc="0x20")["changes"][0]
+    data = mcp_server.whatif(str(path), 0x600, 1148, params=best["params"])
+    assert data["params"] == best["params"]
+    assert all(item["after"]["excessive"] == 0 for item in data["instructions"])

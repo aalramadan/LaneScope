@@ -43,6 +43,13 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         type=argument_types.columns,
         help="ROW_BYTES:ELEMENT_BYTES, the rows of the buffer stored by columns",
     )
+    kinds.add_argument(
+        "--line-xor",
+        type=argument_types.line_xor,
+        help="ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, the first COLUMNS elements of each "
+        "row packed by rows or columns, with the place in each 128-byte line XORed with the "
+        "masks of the set bits of the line number",
+    )
     change.add_argument(
         "--keep-order",
         type=argument_types.prefixed_integer,
@@ -139,7 +146,11 @@ def _whatif(args: argparse.Namespace) -> int:
         buffer = layouts.infer_buffer(
             trace, trace_reports.worst_shared_pc(trace) if pc is None else pc
         )
-    change = args.pad or args.swizzle or layouts.ColumnMajor.of_buffer(buffer, *args.columns)
+    change = args.pad or args.swizzle
+    if args.columns:
+        change = layouts.ColumnMajor.of_buffer(buffer, *args.columns)
+    elif args.line_xor:
+        change = layouts.LineXor.of_buffer(buffer, *args.line_xor)
     for kept in args.keep_order:
         trace_views.require_pc(trace, kept, Space.SHARED)
     data = trace_reports.whatif(

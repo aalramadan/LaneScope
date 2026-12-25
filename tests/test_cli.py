@@ -14,6 +14,7 @@ import warnings
 
 import numpy as np
 import pytest
+from conftest import lane_exchange
 
 import lanescope
 from lanescope import demos, mcp_server, summary, trace_reports
@@ -1137,8 +1138,8 @@ def test_suggest_finds_no_change_that_lowers_a_histogram_in_more_warps_than_luck
     assert main(["suggest", str(path)]) == 0
     out = capsys.readouterr().out
     assert (
-        "paddings, swizzles, and column layouts tried lowers the excess wavefronts of this "
-        "buffer on the recorded input in more warps than luck does" in out
+        "paddings, swizzles, column layouts, and packings of rows tried lowers the "
+        "excess wavefronts of this buffer on the recorded input in more warps than luck does" in out
     )
     assert "They fall only when each lane, or each group of lanes" in out
 
@@ -1459,7 +1460,9 @@ def test_suggest_says_that_its_counts_take_in_the_arrays_above_the_buffer(
 def test_suggest_of_a_buffer_that_no_change_fits_says_so(trace_path, capsys):
     assert main(["suggest", str(trace_path), "--buffer", "0x400:4097"]) == 0
     out = capsys.readouterr().out
-    assert "no padding, swizzle, or column layout fits a buffer of 4,097 bytes" in out
+    assert (
+        "no padding, swizzle, column layout, or packing of rows fits a buffer of 4,097 bytes" in out
+    )
 
 
 def test_a_buffer_of_one_number_names_both_forms_that_it_takes(trace_path, capsys):
@@ -2143,3 +2146,23 @@ def test_suggest_and_whatif_name_the_line_that_keeps_its_storage_order(
     assert main(command) == 0
     data = json.loads(capsys.readouterr().out)
     assert sum(item["after"]["excessive"] for item in data["instructions"]) == 19200
+
+
+def test_whatif_packs_the_rows_of_a_buffer_with_an_xor_per_line(tmp_path, capsys):
+    path = tmp_path / "exchange.npz"
+    lane_exchange(3, 0b10110).save(path)
+    assert main(["suggest", str(path), "--pc", "0x20", "--json"]) == 0
+    params = json.loads(capsys.readouterr().out)["changes"][0]["params"]
+    masks = ",".join(map(str, params["masks"]))
+    command = ["whatif", str(path), "--pc", "0x20", "--line-xor", f"36:4:8:columns:{masks}"]
+    assert main([*command, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["params"] == params
+    assert all(item["after"]["excessive"] == 0 for item in data["instructions"])
+
+
+@pytest.mark.parametrize("text", ["36:4:8", "36:4:8:both:1", "36:4:8:rows:x", "a:4:8:rows:1"])
+def test_whatif_names_the_form_of_an_xor_per_line(trace_path, text, capsys):
+    with pytest.raises(SystemExit):
+        main(["whatif", str(trace_path), "--buffer", "0:4096", "--line-xor", text])
+    assert "expected ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS" in capsys.readouterr().err

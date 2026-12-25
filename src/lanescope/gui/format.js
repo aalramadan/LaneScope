@@ -257,6 +257,13 @@ export function fixName(params) {
   if (params.kind === "columns") {
     return `storing the ${plural(params.rows, "row")} of ${count(params.row_bytes)} bytes by columns of ${params.element_bytes}-byte elements`;
   }
+  if (params.kind === "lines") {
+    const unused = params.row_bytes / params.element_bytes - params.columns;
+    const order = params.by_columns ? `columns of ${params.element_bytes}-byte elements` : "rows";
+    const without = unused ? ` without the last ${unused === 1 ? "column" : `${unused} columns`}, which no recorded access uses,` : "";
+    const xor = params.masks.some(Boolean) ? " and an XOR of the place in each 128-byte line with bits of the line number" : "";
+    return `storing the ${plural(params.rows, "row")} of ${count(params.row_bytes)} bytes by ${order}${without}${xor}`;
+  }
   return `swizzling the byte offsets with Swizzle<${params.bits},${params.base},${params.shift}>`;
 }
 

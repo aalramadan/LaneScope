@@ -60,7 +60,7 @@ export function applySuggestion(item) {
 
 function showSearching() {
   $("suggestions").hidden = false;
-  $("suggestions-note").textContent = "Searching paddings, swizzles, and column layouts on the recorded addresses...";
+  $("suggestions-note").textContent = "Searching paddings, swizzles, column layouts, and packings of rows on the recorded addresses...";
   $("suggestion-facts").replaceChildren();
   $("suggestion-list").replaceChildren();
 }

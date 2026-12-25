@@ -43,7 +43,7 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | 📊 Run summary | Every kernel and source line of a recording, ranked by the extra passes it causes, with one row per kernel template |
 | 🔬 Thread view | Every shared and global memory access, thread by thread, beside its source line, with its cost and its best fix in plain words |
 | 📊 Nsight-matching counts | The wavefronts and sectors that Nsight Compute reports, computed from the recorded addresses |
-| 🛠️ Fix search | Paddings, swizzles, and column layouts ranked by the conflicts each removes, each written as code, also for conflicts that follow the input values |
+| 🛠️ Fix search | Paddings, swizzles, column layouts, and packings of rows ranked by the conflicts each removes, each written as code, also for conflicts that follow the input values |
 | 🚦 Launch check | For each fix, whether the kernel still launches with as many thread blocks per streaming multiprocessor (SM), from its shared memory, threads, registers, and block barriers |
 | ⚖️ Before and after | Two recordings side by side, with the passes and the time of each kernel before and after a fix |
 | ⏱️ Kernel times | The time of each kernel in a run without the recorder, beside its conflicts |
@@ -58,7 +58,7 @@ Shared memory is split into 32 banks. Threads of a warp that need the same bank 
 
 1. **Record.** `lanescope record` runs your program under Compute Sanitizer and saves the address that each thread touches in memory.
 2. **Count.** LaneScope maps each address to its bank and counts the extra passes of each line of your code.
-3. **Fix.** `lanescope suggest` tries paddings, swizzles, and column layouts on the recorded addresses and ranks them by the passes they remove.
+3. **Fix.** `lanescope suggest` tries paddings, swizzles, column layouts, and packings of rows on the recorded addresses and ranks them by the passes they remove.
 4. **Check.** `lanescope time` and `lanescope compare` measure the kernel before and after your fix.
 
 ## 📦 Installation
@@ -175,6 +175,13 @@ Some layouts break the alignment of a wide access, such as a padding of one floa
 ```
 
 Each split adds instructions. Therefore, at equal counts, a layout that keeps every access aligned ranks first. The compiler can also split wide accesses that stay aligned, since the printed code of a swizzle or a column layout indexes single floats. In that case, `suggest` names the accesses and the `--element` size whose code keeps them whole. LaneScope never splits an ldmatrix, a cp.async, or an atomic. It also keeps the width of every access in a kernel whose instruction listing it could not read.
+
+Some conflicts need more than one of these steps, such as those of an array with one extra column that the kernel never reads. For them, LaneScope packs the rows without the last columns that no recorded access uses, by rows or by columns, and XORs the place in each 128-byte line with bits of the line number. The recorded accesses decide which bits. The index of such a packing takes more arithmetic, therefore the list holds one only where it leaves at most half of the extra passes that the best other fix leaves. The trace covers only the recorded blocks, therefore check in the source that nothing uses the columns that the packing drops.
+
+```text
+1. store the 32 rows of 36 bytes by columns of 4-byte elements without the last column, which no recorded access uses, with the place in each line k of 32 elements XORed with ((k & 0x3) << 1) ^ ((k & 0x4) << 2)
+   excessive wavefronts 16 -> 0, 0 extra bytes
+```
 
 A loop that clears a buffer with one value works in any order of the elements. Therefore, it can keep its index when the other accesses of the buffer move to a new layout. LaneScope finds such a loop in the trace as the stores of one source line that write the whole buffer in storage order, and it counts them in place. The fix names the line.
 
@@ -376,7 +383,7 @@ Two projects merged a fix for conflicts that LaneScope found in their kernels.
 | `compare` | Compares the passes and the kernel times of two recordings |
 | `explain` | Lists the memory instructions of a trace, worst first |
 | `lanes` | Shows where each thread of a warp lands |
-| `suggest` | Ranks the paddings, swizzles, and column layouts of a buffer |
+| `suggest` | Ranks the paddings, swizzles, column layouts, and packings of rows of a buffer |
 | `whatif` | Counts one layout change of a buffer |
 | `report` | Writes an HTML report of a trace |
 | `validate` | Compares the counts with Nsight Compute |
@@ -431,7 +438,7 @@ These modules carry out the steps of How It Works.
 | 1 | `recorder/` | Records the address of each thread at every memory access, through Compute Sanitizer, and times the kernels of a run without the recorder, through CUPTI |
 | 2 | `model/` | Counts wavefronts and sectors from the addresses and marks the conflicts that the input values decide |
 | 3 | `summary.py`, `recording_comparison.py` | Add up the counts of every launch by kernel and by source line, and compare two recordings |
-| 4 | `fixes/` | Tries paddings, swizzles, and column layouts on the recorded addresses, ranks them, and checks each against the launch limits |
+| 4 | `fixes/` | Tries paddings, swizzles, column layouts, and packings of rows on the recorded addresses, ranks them, and checks each against the launch limits |
 | 5 | `gui/`, `commands/`, `mcp_server.py` | Show the results |
 | 6 | `nsight/` | Checks the counts against Nsight Compute |
 | TPU | `tpu/` | Compiles Pallas kernels for a TPU without the chip, reads the cycles, spills, VMEM buffers, and source lines from the compiler files, and times the settings on a TPU |

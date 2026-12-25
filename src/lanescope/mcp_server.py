@@ -56,8 +56,8 @@ server offers it when it runs as lanescope mcp --allow-run; otherwise run lanesc
 record --out FOLDER -- ./my_app in a shell.
 2. summary ranks the kernels and source lines of a recording by their extra wavefronts \
 and sectors. Use it first on every recording; each line names its trace and pc.
-3. suggest ranks paddings, swizzles, and column layouts of the shared buffer of the worst \
-line, or of a trace and pc that summary names, with the C++ of each change.
+3. suggest ranks paddings, swizzles, column layouts, and packings of rows of the shared \
+buffer of the worst line, or of a trace and pc that summary names, with the C++ of each change.
 4. whatif predicts the counts of one chosen change before the code changes, such as a \
 padding that the code can take more easily than the best change.
 5. After the change, record the new build into a second folder. time runs the stored \
@@ -139,14 +139,17 @@ def whatif(
     columns_row_bytes: int = 0,
     columns_element_bytes: int = 0,
     kept_pcs: list[str] | None = None,
+    params: dict | None = None,
 ) -> dict:
-    """Predict the counters after a padding, an XOR swizzle, or a column layout of a shared buffer.
+    """Predict the counters after a layout change of a shared buffer.
 
     Give pad_row_bytes and pad_bytes for a padding of each row, swizzle_bits, swizzle_base,
     and swizzle_shift for the CuTe Swizzle<bits, base, shift> on byte offsets, or
     columns_row_bytes and columns_element_bytes to store the rows of the buffer by columns
-    of elements. Give exactly one of the three. split_pcs names the instructions with lanes
-    inside and outside the buffer, of which the change moves only the lanes inside.
+    of elements. Or give in params the params of a change that suggest lists, which also covers
+    its packed rows with an XOR per 128-byte line. Give exactly one of the four. split_pcs
+    names the instructions with lanes inside and outside the buffer, of which the change moves
+    only the lanes inside.
     split_accesses gives the pcs of the plain loads and stores whose alignment the change
     breaks, which the compiler then issues as narrower ones, or null; the counters after
     count them as accesses of into_bytes bytes. kept_pcs names stores that clear the buffer
@@ -163,10 +166,13 @@ def whatif(
     of its worst line that a layout change can fix, which picked names with its pc.
     """
     change: Change
-    if sum(bool(first) for first in (pad_row_bytes, swizzle_bits, columns_row_bytes)) > 1:
-        raise ValueError("give only one of a padding, a swizzle, and a column layout")
+    given = (pad_row_bytes, swizzle_bits, columns_row_bytes, params)
+    if sum(bool(first) for first in given) > 1:
+        raise ValueError("give only one of a padding, a swizzle, a column layout, and params")
     buffer = Buffer(buffer_start, buffer_size)
-    if pad_row_bytes:
+    if params:
+        change = trace_reports.change_from_params(params)
+    elif pad_row_bytes:
         # A missing pad_bytes takes its default of zero, a padding that changes nothing.
         if pad_bytes <= 0:
             raise ValueError("a padding needs pad_bytes above zero, such as 4")
@@ -182,7 +188,7 @@ def whatif(
     else:
         raise ValueError(
             "give pad_row_bytes for a padding, swizzle_bits for a swizzle, or columns_row_bytes "
-            "for a column layout"
+            "for a column layout, or the params of a change that suggest lists"
         )
     path, picked = pathlib.Path(trace_path), None
     if path.is_dir():
@@ -204,7 +210,7 @@ def suggest(
     element_bytes: int = 0,
     same_launch: bool = False,
 ) -> dict:
-    """Rank paddings, swizzles, and column layouts of a shared buffer.
+    """Rank paddings, swizzles, column layouts, and packings of rows of a shared buffer.
 
     Each change gives the excess wavefronts of the buffer, and with counts_above true also
     those of the shared arrays above it, which some padding alters, and the excess global sectors of

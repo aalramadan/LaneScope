@@ -11,7 +11,7 @@ from lanescope import trace_reports
 from lanescope.cuda.driver import Driver, DriverError
 from lanescope.cuda.toolchain import find_toolchain
 from lanescope.fixes import codegen
-from lanescope.fixes.layouts import Buffer, ColumnMajor, Padding, XorSwizzle
+from lanescope.fixes.layouts import Buffer, ColumnMajor, LineXor, Padding, XorSwizzle
 from lanescope.model.counters import count_instructions
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_recorder
@@ -102,6 +102,84 @@ def test_column_index_expression_gives_the_move_of_every_element(row_bytes, elem
         assert evaluate(index, "i", i) * element == moved[i * element]
     byte = codes["Byte offset o inside the buffer"]
     assert [evaluate(byte, "o", o) for o in range(buffer.size)] == moved
+
+
+PACKINGS = [
+    (Buffer(0, 1148), LineXor(36, 4, 32, 8, True, (2, 4, 16))),
+    (Buffer(0, 1152), LineXor(36, 4, 32, 8, False, (3, 12, 0, 17, 9))),
+    (Buffer(0, 1148), LineXor(36, 4, 32, 8, True, ())),
+    (Buffer(0, 640), LineXor(40, 8, 16, 4, True, (5, 10))),
+    (Buffer(0, 4096), LineXor(128, 4, 32, 32, False, (1, 2, 4, 8, 16))),
+    (Buffer(0, 3072), LineXor(96, 4, 32, 24, True, (1, 6, 20))),
+    (Buffer(0, 4608), LineXor(144, 16, 32, 8, True, (1, 2, 4, 3))),
+]
+
+
+@pytest.mark.parametrize(("buffer", "change"), PACKINGS)
+def test_packed_index_expressions_give_the_move_of_every_used_element(buffer, change):
+    size, row = change.element_bytes, change.row_elements
+    codes = _codes(codegen.layout_change_code(buffer, change, size))
+    used = [i for i in range(buffer.size // size) if i % row < change.columns]
+    moved = change.move(np.arange(buffer.size, dtype=np.uint64)).tolist()
+    index, byte = (
+        codes[f"Index i of {size}-byte elements"],
+        codes["Byte offset o inside the buffer"],
+    )
+    placed = [evaluate(index, "i", i) for i in used]
+    assert [place * size for place in placed] == [moved[i * size] for i in used]
+    assert sorted(placed) == list(range(change.rows * change.columns))
+    offsets = [i * size + inner for i in used for inner in range(size)]
+    assert [evaluate(byte, "o", o) for o in offsets] == [moved[o] for o in offsets]
+
+
+def test_packed_rows_of_other_elements_keep_only_the_byte_form():
+    found = codegen.layout_change_code(*PACKINGS[0], 2)
+    assert [form["label"] for form in found] == ["Byte offset o inside the buffer"]
+
+
+def test_packed_declaration_drops_the_unused_column():
+    code = _codes(codegen.layout_change_code(*PACKINGS[0], 4))["Declaration"].splitlines()
+    assert code[1].startswith("__shared__ T tile[8][32];  // 32 rows cover this 1148-byte buffer")
+    assert code[2] == (
+        "tile[c][r ^ ((c & 0x3) << 1) ^ ((c & 0x4) << 2)]  // in place of tile[r][c]"
+    )
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host C++ compiler")
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(("buffer", "change"), PACKINGS)
+def test_printed_packing_compiles_and_gives_every_used_element_its_own_place(
+    tmp_path, buffer, change, dynamic
+):
+    size = change.element_bytes
+    code = _codes(codegen.layout_change_code(buffer, change, size, dynamic=dynamic))
+    declaration, access = code["Declaration"].splitlines()[1:]
+    program = f"""
+#include <cstdio>
+struct alignas({size}) T {{ char bytes[{size}]; }};
+alignas(16) static T storage[{change.rows * change.columns}];
+T *base = storage;
+static {declaration.removeprefix("__shared__ ")}
+int main() {{
+    std::printf("%zu\\n", {"sizeof(storage)" if dynamic else "sizeof(tile)"});
+    for (unsigned r = 0; r < {change.rows}; ++r)
+        for (unsigned c = 0; c < {change.columns}; ++c)
+            std::printf("%td\\n", (char *) &{access.split("  //")[0]} - (char *) tile);
+}}
+"""
+    binary = tmp_path / "placement"
+    subprocess.run(
+        ["g++", "-std=c++17", "-Wall", "-Werror", "-x", "c++", "-", "-o", str(binary)],
+        input=program,
+        text=True,
+        check=True,
+    )
+    output = subprocess.run([binary], capture_output=True, text=True, check=True).stdout.split()
+    held, *placed = map(int, output)
+    offsets = np.arange(buffer.size // size, dtype=np.uint64)
+    used = offsets[offsets % np.uint64(change.row_elements) < change.columns] * np.uint64(size)
+    assert placed == change.move(used).tolist()
+    assert sorted(placed) == list(range(0, held, size))
 
 
 def test_column_declaration_swaps_the_sizes_and_the_indices():

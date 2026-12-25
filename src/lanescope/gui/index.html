@@ -168,7 +168,7 @@
           <h2 id="fix-title">Try a fix</h2>
         </header>
         <div class="panel-body">
-          <p id="fix-note" class="note">Select a shared memory instruction to try a padding, a swizzle, or a column layout on its buffer.</p>
+          <p id="fix-note" class="note">Select a shared memory instruction to try a padding, a swizzle, a column layout, or a packing of rows on its buffer.</p>
           <form id="fix-form" class="fix-form" hidden>
             <fieldset class="buffer">
               <legend>Buffer</legend>
@@ -183,6 +183,7 @@
               <label><input type="radio" name="kind" value="padding" /><span>Padding</span></label>
               <label><input type="radio" name="kind" value="swizzle" /><span>Swizzle</span></label>
               <label><input type="radio" name="kind" value="columns" /><span>Columns</span></label>
+              <label><input type="radio" name="kind" value="lines" /><span>Line XOR</span></label>
             </div>
 
             <fieldset id="padding-controls" class="controls" hidden>
@@ -228,6 +229,11 @@
                 <select id="columns-element"></select>
               </label>
               <p id="columns-note" class="note"></p>
+            </fieldset>
+
+            <fieldset id="lines-controls" class="controls" hidden>
+              <legend class="visually-hidden">Packed rows with an XOR per line</legend>
+              <p id="lines-note" class="note"></p>
             </fieldset>
           </form>
 

@@ -48,6 +48,41 @@ def vector_filled_transpose():
     return Trace.from_accesses(accesses, {"arch": "sm_89", "opcodes": opcodes})
 
 
+def lane_exchange(gate_qubits, qubit_mask):
+    """Return one warp of ApplyGateL_Kernel of qsim that exchanges amplitudes between lanes.
+
+    The array is float rs0[32][gsize + 1]. The tables qis and tis spread the entry of the gate
+    and the lane over the bits of an index that the mask of the gate qubits divides, as
+    GetIndicesL does. Lane m fills row m, and the entries go back and forth as rs0[m][n].
+    """
+    size = 1 << gate_qubits
+
+    def spread(value, mask):
+        found = 0
+        for bit in range(5 + gate_qubits):
+            if mask >> bit & 1:
+                found |= (value & 1) << bit
+                value >>= 1
+        return found
+
+    def access(pc, kind, places):
+        lanes = tuple(0x600 + 4 * (place % 32 * (size + 1) + place // 32) for place in places)
+        return Access(pc, Space.SHARED, kind, 4, lanes)
+
+    tis = [spread(lane, 32 * size - 1 - qubit_mask) for lane in range(32)]
+    own = [[32 * k + lane for lane in range(32)] for k in range(size)]
+    exchanged = [[place | spread(k, qubit_mask) for place in tis] for k in range(size)]
+    return Trace.from_accesses(
+        [
+            *(access(0x10, Kind.STORE, places) for places in own),
+            *(access(0x20, Kind.LOAD, places) for places in exchanged),
+            *(access(0x30, Kind.STORE, places) for places in exchanged),
+            *(access(0x40, Kind.LOAD, places) for places in own),
+        ],
+        {"arch": "sm_120", "opcodes": {}, "listing": True},
+    )
+
+
 @pytest.fixture
 def coarse_bin_mask():
     """Return the bin mask of the RasterizeCoarse kernel of PyTorch3D in two blocks.

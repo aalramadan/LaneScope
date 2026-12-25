@@ -92,6 +92,23 @@ def padding(text: str) -> layouts.Padding:
     return layouts.Padding(row_bytes, pad_bytes)
 
 
+def line_xor(text: str) -> tuple[int, int, int, bool, tuple[int, ...]]:
+    """Parse ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, such as 36:4:8:columns:0,0,0x1."""
+    parts = text.split(":")
+    try:
+        row_bytes, element_bytes, columns = (int(part, 0) for part in parts[:3])
+        order, masks = parts[3:]
+        found = tuple(int(mask, 0) for mask in masks.split(",") if mask)
+    except ValueError:
+        order = ""
+    if order not in ("rows", "columns"):
+        raise argparse.ArgumentTypeError(
+            "expected ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, such as "
+            f"36:4:8:columns:0,0,0x1, with the order rows or columns, got {text!r}"
+        )
+    return row_bytes, element_bytes, columns, order == "columns", found
+
+
 def swizzle(text: str) -> layouts.XorSwizzle:
     """Parse BITS,BASE,SHIFT into an XOR swizzle."""
     parts = text.split(",")

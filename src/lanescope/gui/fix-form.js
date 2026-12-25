@@ -151,7 +151,7 @@ function controlValues() {
       rows: state.buffer ? Math.floor(state.buffer.size / rowBytes) : 0,
     };
   }
-  return { kind: "none" };
+  return kind === "lines" && state.lines ? state.lines : { kind: "none" };
 }
 
 export function writeControls(change) {
@@ -176,6 +176,9 @@ export function writeControls(change) {
     chooseSize($("columns-row"), change.row_bytes);
     chooseSize($("columns-element"), change.element_bytes);
   }
+  if (change.kind === "lines") {
+    state.lines = change;
+  }
   syncControlLabels();
 }
 
@@ -187,6 +190,13 @@ function syncControlLabels() {
   if (kind === "columns") {
     const { rows, row_bytes, element_bytes } = readControls();
     $("columns-note").textContent = `Stores the ${format.plural(rows, "row")} of ${format.bytes(row_bytes)} column by column in ${element_bytes}-byte elements, as tile[c][r] in place of tile[r][c].`;
+  }
+  $("lines-controls").hidden = kind !== "lines";
+  if (kind === "lines") {
+    const name = state.lines ? format.fixName(state.lines) : "";
+    $("lines-note").textContent = name
+      ? `Changes the buffer by ${name}. The bits of the XOR come from the ranked fix.`
+      : "No ranked fix of this buffer needs an XOR per line.";
   }
   $("pad-bytes-value").textContent = format.bytes(Number($("pad-bytes").value));
   const bits = Number($("swizzle-bits").value);
@@ -233,6 +243,9 @@ export function onKindChanged() {
   // A kind starts from its best ranked fix until the user sets its controls.
   if (kind !== "none" && !state.edited.has(kind)) {
     const best = bestOfKind(kind);
+    if (kind === "lines") {
+      state.lines = null;
+    }
     if (best) {
       keepStorageOrder(best);
       writeControls(best.params);

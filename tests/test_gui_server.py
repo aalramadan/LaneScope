@@ -220,7 +220,7 @@ def test_whatif_route_counts_the_padding_of_wide_accesses_by_their_width(server)
                 "change": {"kind": "x"},
             },
             None,
-            "padding, swizzle, or columns",
+            "padding, swizzle, columns, or lines",
         ),
         (
             {

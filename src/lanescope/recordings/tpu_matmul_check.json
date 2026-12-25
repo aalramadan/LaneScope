@@ -1,0 +1,187 @@
+{
+ "target": {
+  "path": "examples/tpu_matmul.py",
+  "function": "kernel",
+  "inputs": "inputs"
+ },
+ "chip": {
+  "name": "v5e",
+  "topology": "v5e:1x1",
+  "vmem_limit": 16777216,
+  "physical_vmem": 134217728,
+  "tensor_cores": 1,
+  "megacore": false
+ },
+ "defaults": {
+  "bm": 256,
+  "bk": 512,
+  "bn": 256
+ },
+ "current": {
+  "params": {
+   "bm": 256,
+   "bk": 512,
+   "bn": 256
+  },
+  "seconds": 2.5813091240015638,
+  "error": "",
+  "vmem_limit": 16777216,
+  "kernels": [
+   {
+    "name": "kernel.1",
+    "cycles": 320042,
+    "bundles": 799,
+    "units": {
+     "MATMUL": [
+      1592,
+      3196
+     ],
+     "MATPUSH": [
+      256,
+      3196
+     ],
+     "XLU": [
+      0,
+      2397
+     ],
+     "VALU": [
+      481,
+      3196
+     ],
+     "VPOP": [
+      320,
+      1598
+     ],
+     "EUP": [
+      64,
+      799
+     ],
+     "VLOAD": [
+      421,
+      2397
+     ],
+     "VLOAD:FILL": [
+      19,
+      2397
+     ],
+     "VSTORE": [
+      179,
+      799
+     ],
+     "VSTORE:SPILL": [
+      19,
+      799
+     ],
+     "SALU": [
+      189,
+      1598
+     ]
+    },
+    "spill_stores": 19,
+    "fills": 19,
+    "vector_registers": 70,
+    "vmem": [
+     {
+      "role": "internal scratch",
+      "shape": "",
+      "size": 36864
+     },
+     {
+      "role": "scratch",
+      "shape": "f32[256,256]",
+      "size": 262144
+     },
+     {
+      "role": "input 0",
+      "shape": "bf16[256,512]",
+      "size": 524288
+     },
+     {
+      "role": "input 1",
+      "shape": "bf16[512,256]",
+      "size": 524288
+     },
+     {
+      "role": "output 0",
+      "shape": "bf16[256,256]",
+      "size": 262144
+     }
+    ],
+    "lines": [
+     {
+      "path": "examples/tpu_matmul.py",
+      "line": 14,
+      "instructions": 1104,
+      "bundles": 524,
+      "opcodes": {
+       "vld": 208,
+       "vor": 128,
+       "vmatpush": 64,
+       "vmatmul": 128,
+       "vpop": 256,
+       "vadd": 256,
+       "vst": 64
+      },
+      "text": "total_ref[...] += jnp.dot(x_ref[...], y_ref[...], preferred_element_type=jnp.float32)"
+     },
+     {
+      "path": "examples/tpu_matmul.py",
+      "line": 18,
+      "instructions": 192,
+      "bundles": 73,
+      "opcodes": {
+       "vld": 64,
+       "vpop": 64,
+       "vpack": 32,
+       "vst": 32
+      },
+      "text": "out_ref[...] = jnp.tanh(total_ref[...]).astype(out_ref.dtype)"
+     },
+     {
+      "path": "examples/tpu_matmul.py",
+      "line": 12,
+      "instructions": 64,
+      "bundles": 64,
+      "opcodes": {
+       "vst": 64
+      },
+      "text": "total_ref[...] = jnp.zeros_like(total_ref)"
+     },
+     {
+      "path": "examples/tpu_matmul.py",
+      "line": 10,
+      "instructions": 2,
+      "bundles": 2,
+      "opcodes": {
+       "scmp": 1,
+       "sbr": 1
+      },
+      "text": "@pl.when(pl.program_id(2) == 0)"
+     },
+     {
+      "path": "examples/tpu_matmul.py",
+      "line": 16,
+      "instructions": 2,
+      "bundles": 2,
+      "opcodes": {
+       "scmp": 1,
+       "sbr": 1
+      },
+      "text": "@pl.when(pl.program_id(2) == pl.num_programs(2) - 1)"
+     }
+    ],
+    "unplaced_instructions": 416
+   }
+  ],
+  "grid_gaps": [],
+  "loaded_decisions": []
+ },
+ "others": [],
+ "seconds": 4.002835875999153,
+ "jobs": 1,
+ "versions": {
+  "jax": "0.12.2",
+  "jaxlib": "0.12.2",
+  "libtpu": "0.0.55"
+ }
+}

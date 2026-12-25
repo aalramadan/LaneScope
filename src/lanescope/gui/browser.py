@@ -13,6 +13,7 @@ class BrowserApi:
         root.mkdir(parents=True, exist_ok=True)
         for name, trace in demos.gallery_traces().items():
             trace.save(root / name)
+        (root / "tpu_matmul_check.json").write_text(demos.tpu_check_result())
         # Pyodide runs no threads, therefore the summary reads every trace during its call.
         self.library = Library([root], background=False)
 

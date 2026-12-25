@@ -38,6 +38,18 @@ def test_browser_api_lists_the_demo_traces_and_the_llama_cpp_recordings(api):
     ]
 
 
+def test_browser_api_shows_the_shipped_tpu_check_with_its_source_lines(api):
+    answer = ask(api, "GET", "/api/tpu", {})
+    assert answer["status"] == 200
+    [result] = answer["data"]["results"]
+    assert (result["kind"], result["target"]) == ("check", "examples/tpu_matmul.py:kernel")
+    [kernel] = result["kernels"]
+    assert kernel["cycles"] == 320_042
+    assert kernel["lines"][0]["place"] == "examples/tpu_matmul.py:14"
+    assert "jnp.dot(x_ref[...], y_ref[...]" in kernel["lines"][0]["text"]
+    assert answer["data"]["skipped"] == []
+
+
 def test_browser_api_answers_the_overview_and_the_whatif_of_a_trace(api):
     listing = ask(api, "GET", "/api/traces", {})["data"]["traces"]
     transpose = next(trace["id"] for trace in listing if trace["name"] == "1_transpose.npz")

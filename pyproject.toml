@@ -70,7 +70,7 @@ lanescope = "lanescope.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"lanescope" = ["recordings/*.npz", "recordings/LICENSE-*"]
+"lanescope" = ["recordings/*.npz", "recordings/*.json", "recordings/LICENSE-*"]
 "lanescope.recorder" = ["*.h", "*.cu", "*.cpp"]
 "lanescope.gui" = ["*.html", "*.js", "*.css", "*.svg"]
 

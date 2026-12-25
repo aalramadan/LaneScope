@@ -459,6 +459,12 @@ def recorded_traces() -> dict[str, Trace]:
     return traces
 
 
+def tpu_check_result() -> str:
+    """Return the JSON that lanescope tpu check wrote for examples/tpu_matmul.py."""
+    folder = importlib.resources.files("lanescope") / "recordings"
+    return (folder / "tpu_matmul_check.json").read_text()
+
+
 def gallery_traces() -> dict[str, Trace]:
     """Return the demo traces and the shipped recordings that the demo of the GUI shows."""
     return demo_traces() | recorded_traces()

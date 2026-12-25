@@ -2,6 +2,7 @@ import pathlib
 import re
 
 import pytest
+from conftest import padded_transpose
 
 from lanescope import (
     comparison_text,
@@ -32,12 +33,6 @@ def side(*traces, kernel=None, rounds=None):
     }
     times = {"run": {"format": 1, "rounds": len(rounds), "kernels": kernels}}
     return summary.summarize(items, times=times, every_line=True)
-
-
-def padded_transpose():
-    """Return the transpose with each row of its tile padded by one float, free of conflicts."""
-    trace = demos.transpose_trace()
-    return layouts.apply_layout_change(trace, layouts.infer_buffer(trace), layouts.Padding(128, 4))
 
 
 def render(before, after, unit="wavefronts", limit=10, notes=()):

@@ -5,22 +5,16 @@ import shutil
 import sys
 
 import pytest
+from conftest import padded_transpose
 
 from lanescope import comparison_text, demos, kernel_times
 from lanescope.cli import main
 from lanescope.cuda import toolchain
 from lanescope.cuda.driver import Driver, DriverError
-from lanescope.fixes import layouts
 from lanescope.recorder import capture
 from lanescope.recorder.build import build_kernel_timer, build_recorder
 
 CONFLICT_KINDS = pathlib.Path(__file__).parent.parent / "examples" / "conflict_kinds.py"
-
-
-def padded_transpose():
-    """Return the transpose with each row of its tile padded by one float, free of conflicts."""
-    trace = demos.transpose_trace()
-    return layouts.apply_layout_change(trace, layouts.infer_buffer(trace), layouts.Padding(128, 4))
 
 
 def write_times(folder, **kernels):

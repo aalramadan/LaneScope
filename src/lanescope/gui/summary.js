@@ -1,5 +1,6 @@
 import * as format from "./format.js";
 import { $, cellSubline, estimateTag, meter, stat, tableCell } from "./dom.js";
+import { renderRecordingTotals } from "./recording-totals.js";
 
 // The rows that the table of lines shows, worst first. The summary keeps more.
 export const SHOWN_LINES = 50;
@@ -37,10 +38,14 @@ export function renderSummary(data, unit, open) {
   $("summary-subtitle").textContent =
     `${where}: ${launchCountText(data.traces)} of ${format.plural(instances, "kernel")}${grouped}`;
   const total = data.totals[unit];
-  $("summary-stats").replaceChildren(
+  const totals = [
     stat(`${memory}, whole run`, `${format.count(total.achieved)} / ${format.count(total.ideal)}`,
       "The second number is the fewest that the same accesses could take."),
     stat(`Extra ${noun}`, `${format.count(total.excessive)} (${format.percent(total.excessive, total.achieved)})`),
+  ];
+  const separate = renderRecordingTotals(data.recordings, unit);
+  $("summary-stats").replaceChildren(
+    ...(separate ? [] : totals),
     stat("Launches", format.count(data.traces)),
     stat("Kernels", format.count(instances)),
   );

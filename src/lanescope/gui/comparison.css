@@ -1,0 +1,130 @@
+/* The recordings of the start page */
+
+.recordings {
+  margin-top: 12px;
+}
+
+.recordings .ghost-button {
+  margin-top: 10px;
+}
+
+.ranking .passes-col {
+  width: 120px;
+}
+
+.ranking .recording-name {
+  overflow-wrap: anywhere;
+}
+
+/* The comparison of two recordings */
+
+.pair-pickers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.pair-pickers label {
+  flex: 1 1 240px;
+  min-width: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.pair-pickers select {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.pair-totals {
+  flex-wrap: wrap;
+  margin: 16px 0 8px;
+}
+
+.pair-totals > div {
+  flex: 1 1 140px;
+}
+
+.pair-totals dd {
+  font-size: 22px;
+}
+
+.pair-totals .meter {
+  height: 8px;
+  border-radius: 4px;
+}
+
+.comparison-view .better {
+  color: var(--good-ink);
+}
+
+.comparison-view .worse {
+  color: var(--warning-ink);
+}
+
+.comparison-view .note {
+  overflow-wrap: anywhere;
+}
+
+.pair-table th.num {
+  width: 112px;
+}
+
+.pair-table th.change-col {
+  width: 144px;
+}
+
+.pair-table a {
+  color: var(--accent-ink);
+}
+
+.pair-table .instance .pair-name {
+  padding-left: 28px;
+}
+
+/* A phone has no room for the columns. Each row therefore puts its name above its numbers. */
+@media (max-width: 600px) {
+  .ranking .passes-col {
+    display: none;
+  }
+
+  .pair-table thead {
+    display: none;
+  }
+
+  .pair-table tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-bottom: 1px solid var(--grid);
+    padding: 6px 0;
+  }
+
+  .pair-table td {
+    border-bottom: 0;
+    padding: 4px 8px;
+  }
+
+  .pair-table td.pair-name {
+    grid-column: 1 / -1;
+  }
+
+  .pair-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+
+  .pair-table td.num {
+    text-align: left;
+    white-space: normal;
+  }
+}

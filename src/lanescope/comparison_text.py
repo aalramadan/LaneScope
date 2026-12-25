@@ -110,10 +110,10 @@ def comparison_view(
         [
             ("before: ", Code(str(before)), _rounds_suffix(timed["before"])),
             *_command_line(data, "before"),
-            *_partial_lines(data, "before"),
+            *partial_lines(data, "before"),
             ("after: ", Code(str(after)), _rounds_suffix(timed["after"])),
             *_command_line(data, "after"),
-            *_partial_lines(data, "after"),
+            *partial_lines(data, "after"),
             (
                 f"{memory}: {first['achieved']:,} {noun} before and {second['achieved']:,} after. "
                 f"{cause} add {first['excessive']:,} before and {second['excessive']:,} after.",
@@ -184,7 +184,7 @@ def shortened_command(command: list[str], width: int) -> str:
     return f"{text[:kept]} … {text[-kept:]}"
 
 
-def _partial_lines(data: dict, side: str) -> list[Sentence]:
+def partial_lines(data: dict, side: str) -> list[Sentence]:
     """Return the line that says what the recording of one side left out, if anything."""
     scopes, dropped = data["partial_recordings"][side], data["dropped"][side]
     times = [{"run": scope["run"]} for scope in scopes] if data["timed"][side] else []

@@ -20,6 +20,12 @@ const SUMMARY_POLL = 400;
 let traceRequests = 0;
 // Each showing of the summary polls on its own, and a newer one ends the older loop.
 let summaryRequests = 0;
+let showPair = null;
+
+// The view of a pair of recordings builds on this module, and app.js hands it over here.
+export function setPairView(show) {
+  showPair = show;
+}
 
 export async function loadTraces() {
   const listing = await getJSON("/api/traces");
@@ -55,9 +61,9 @@ export async function loadTraces() {
     }
   }
   listed.catch(showError);
-  if (wanted.trace) {
+  if (wanted.trace || wanted.before) {
     try {
-      await openTrace(wanted.trace, wanted);
+      await (wanted.trace ? openTrace(wanted.trace, wanted) : showPair(wanted));
       return;
     } catch (error) {
       showError(error);
@@ -95,25 +101,27 @@ export function showTpuResults({ id = null, push = false } = {}) {
   leaveTrace("Choose a CUDA trace");
   $("trace-select").closest("label").hidden = state.traces.length === 0;
   latest.summary.abort();
-  state.view = "tpu";
-  $("summary-view").hidden = true;
-  $("summary-button").setAttribute("aria-pressed", "false");
-  $("tpu-view").hidden = false;
-  $("tpu-button").setAttribute("aria-pressed", "true");
+  showView("tpu");
   const chosen = state.tpu.results.find((result) => result.id === id) ?? state.tpu.results[0];
   document.title = `${chosen.name} - LaneScope`;
   writeTpuHash(chosen.id, { push: push && !readHash().tpu });
   renderTpuResults(state.tpu, chosen.id, (other) => showTpuResults({ id: other }));
 }
 
-function hideTpuResults() {
-  $("tpu-view").hidden = true;
-  $("tpu-button").setAttribute("aria-pressed", "false");
+// Show one view of many launches and hide the others, or hide them all for a trace.
+export function showView(name) {
+  state.view = name;
+  for (const view of ["summary", "comparison", "tpu"]) {
+    $(`${view}-view`).hidden = view !== name;
+  }
+  for (const view of ["summary", "tpu"]) {
+    $(`${view}-button`).setAttribute("aria-pressed", String(view === name));
+  }
 }
 
 // End the requests of the trace on screen and clear what the page shows of it. The picker
 // then names no trace and shows the given text.
-function leaveTrace(pickerText) {
+export function leaveTrace(pickerText) {
   newSelection();
   latest.trace.abort();
   abortSuggestions();
@@ -138,10 +146,7 @@ export async function showSummary({ push = false, keepError = false } = {}) {
     hideError();
   }
   leaveTrace("Summary of every launch");
-  hideTpuResults();
-  state.view = "summary";
-  $("summary-view").hidden = false;
-  $("summary-button").setAttribute("aria-pressed", "true");
+  showView("summary");
   document.title = "Summary - LaneScope";
   clearHash({ push });
   if (state.summary) {
@@ -195,19 +200,16 @@ export async function openTrace(id, wanted = {}) {
   if (request !== traceRequests) {
     return;
   }
-  // A launch opened from the summary or the TPU results gets an entry of its own in the
-  // history, and Back returns there. A launch that Back or Forward reaches keeps its entry.
-  if (["summary", "tpu"].includes(state.view) && !readHash().trace) {
+  // A launch opened from a view of many launches gets an entry of its own in the history, and
+  // Back returns to that view. A launch that Back or Forward reaches keeps its entry.
+  if (["summary", "comparison", "tpu"].includes(state.view) && !readHash().trace) {
     writeTraceHash(id, { push: true });
   }
   // Only a trace that loaded ends the selection of the trace on screen.
   newSelection();
   abortSuggestions();
   latest.summary.abort();
-  hideTpuResults();
-  state.view = "trace";
-  $("summary-view").hidden = true;
-  $("summary-button").setAttribute("aria-pressed", "false");
+  showView("trace");
   for (const section of ["result", "code", "suggestions"]) {
     $(section).hidden = true;
   }

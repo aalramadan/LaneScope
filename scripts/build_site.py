@@ -20,6 +20,9 @@ ASSETS = (
     "instructions.js",
     "lanes.js",
     "navigation.js",
+    "pair-comparison.js",
+    "pair-navigation.js",
+    "recording-totals.js",
     "selection.js",
     "source.js",
     "state.js",
@@ -31,6 +34,7 @@ ASSETS = (
     "tpu-results.js",
     "whatif.js",
     "style.css",
+    "comparison.css",
     "tpu-results.css",
     "icon.svg",
 )

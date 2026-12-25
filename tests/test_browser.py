@@ -107,6 +107,15 @@ def test_browser_api_sums_the_demo_in_one_call_without_threads(api):
     assert histogram["data_dependent"] is True
 
 
+def test_browser_api_compares_the_llama_cpp_kernel_with_its_fix_first(api):
+    data = ask(api, "GET", "/api/comparison", {})["data"]
+    assert (data["before"], data["after"]) == (
+        "0/6_llama_cpp_indexer.npz",
+        "0/7_llama_cpp_indexer_fixed.npz",
+    )
+    assert data["comparison"]["total"]["after"]["wavefronts"]["excessive"] == 0
+
+
 def test_built_page_that_cannot_load_python_says_so_in_place_of_loading(tmp_path, browser):
     build_site = runpy.run_path(str(ROOT / "scripts" / "build_site.py"))
     build_site["assemble"](tmp_path, "lanescope-1.0.0-py3-none-any.whl")

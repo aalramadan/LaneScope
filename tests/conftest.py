@@ -12,6 +12,7 @@ import pytest
 
 from lanescope import demos
 from lanescope.cuda.driver import Driver, DriverError
+from lanescope.fixes import layouts
 from lanescope.gui import server as gui
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
@@ -79,6 +80,12 @@ def vector_filled_transpose():
         accesses.append(Access(0x20, Space.SHARED, Kind.LOAD, 4, lanes, 0, column))
     opcodes = {"0x10": "STS.128", "0x20": "LDS"}
     return Trace.from_accesses(accesses, {"arch": "sm_89", "opcodes": opcodes})
+
+
+def padded_transpose():
+    """Return the transpose with each row of its tile padded by one float, free of conflicts."""
+    trace = demos.transpose_trace()
+    return layouts.apply_layout_change(trace, layouts.infer_buffer(trace), layouts.Padding(128, 4))
 
 
 def lane_exchange(gate_qubits, qubit_mask):

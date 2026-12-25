@@ -9,6 +9,8 @@ export function readHash() {
     pc: params.get("pc"),
     space: params.get("space"),
     row: row === null ? null : Number(row),
+    before: params.get("before"),
+    after: params.get("after"),
   };
 }
 
@@ -22,8 +24,20 @@ export function writeHash() {
   history.replaceState(null, "", `#${params}`);
 }
 
-export function writeTraceHash(id, { push = false } = {}) {
-  const hash = `#${new URLSearchParams({ trace: id })}`;
+// The address that opens an access: the id of its trace, its PC, and its space.
+export function placeHash(place) {
+  return `#${new URLSearchParams({ trace: place.id, pc: place.pc, space: place.space })}`;
+}
+
+export function writePairHash({ before, after }, options) {
+  writeEntry(`#${new URLSearchParams({ before, after })}`, options);
+}
+
+export function writeTraceHash(id, options) {
+  writeEntry(`#${new URLSearchParams({ trace: id })}`, options);
+}
+
+function writeEntry(hash, { push = false } = {}) {
   if (push) {
     history.pushState(null, "", hash);
   } else {

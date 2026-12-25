@@ -6,6 +6,7 @@
     <title>LaneScope</title>
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/comparison.css" />
     <link rel="stylesheet" href="/static/tpu-results.css" />
     <script type="module" src="/static/app.js"></script>
   </head>
@@ -83,6 +84,25 @@
           </div>
           <div id="summary-content" hidden>
             <dl id="summary-stats" class="stats summary-stats"></dl>
+            <div id="recordings" class="recordings" hidden>
+              <div id="recording-totals" hidden>
+                <h3 id="recordings-title">Recordings</h3>
+                <p class="note">Each row adds up one recording on its own. The tables below rank the lines and the kernels of all recordings.</p>
+                <table class="ranking" aria-labelledby="recordings-title">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="num extra-col" data-term="excess">Extra</th>
+                      <th scope="col" class="num share-col">Of its total</th>
+                      <th scope="col">Recording</th>
+                      <th scope="col" class="num passes-col" data-term="achieved">Total</th>
+                      <th scope="col" class="num launches-col">Launches</th>
+                    </tr>
+                  </thead>
+                  <tbody id="recording-rows"></tbody>
+                </table>
+              </div>
+              <button id="compare-button" class="ghost-button" type="button">Compare two recordings</button>
+            </div>
             <ul id="summary-notes" class="summary-notes"></ul>
             <h3 id="summary-lines-title">Lines with the most extra passes</h3>
             <p class="note">Each line adds up its accesses over every launch of its kernel and the other instances of its template. Select a line to open its worst launch.</p>
@@ -114,6 +134,65 @@
               </thead>
               <tbody id="summary-kernels"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <main id="comparison-view" class="summary-view comparison-view" hidden>
+      <section class="panel" aria-labelledby="comparison-title">
+        <header class="panel-head">
+          <div>
+            <h2 id="comparison-title">Comparison of two recordings</h2>
+            <p class="subtitle">Pick the recording before a change and the one after it.</p>
+          </div>
+          <div class="segmented small" role="radiogroup" aria-label="Memory to compare">
+            <label><input type="radio" name="comparison-unit" value="wavefronts" checked /><span>Shared memory</span></label>
+            <label><input type="radio" name="comparison-unit" value="sectors" /><span>Global memory</span></label>
+          </div>
+        </header>
+        <div class="panel-body">
+          <p id="comparison-progress" class="note" role="status" hidden></p>
+          <div id="comparison-content" hidden>
+            <div class="pair-pickers">
+              <label>Before<select id="comparison-before"></select></label>
+              <label>After<select id="comparison-after"></select></label>
+              <button id="comparison-swap" class="ghost-button" type="button">Swap</button>
+            </div>
+            <dl id="comparison-totals" class="stats pair-totals"></dl>
+            <p id="comparison-verdict"></p>
+            <div id="comparison-steps"></div>
+            <ul id="comparison-notes" class="summary-notes"></ul>
+            <h3 id="comparison-kernels-title">Extra passes by kernel</h3>
+            <p class="note">Select a count to open the worst launch of the kernel in that recording.</p>
+            <table class="ranking pair-table" aria-labelledby="comparison-kernels-title">
+              <thead>
+                <tr>
+                  <th scope="col">Kernel</th>
+                  <th scope="col" class="num" data-term="excess">Extra before</th>
+                  <th scope="col" class="num" data-term="excess">Extra after</th>
+                  <th scope="col" class="num change-col">Change</th>
+                  <th scope="col" class="num" data-term="time" data-pair-time hidden>Time before</th>
+                  <th scope="col" class="num" data-term="time" data-pair-time hidden>Time after</th>
+                  <th scope="col" class="num" data-pair-time hidden>Speedup</th>
+                </tr>
+              </thead>
+              <tbody id="comparison-kernels"></tbody>
+            </table>
+            <div id="comparison-kernel-notes"></div>
+            <h3 id="comparison-lines-title">Extra passes by source line</h3>
+            <table class="ranking pair-table" aria-labelledby="comparison-lines-title">
+              <thead>
+                <tr>
+                  <th scope="col">Line</th>
+                  <th scope="col" class="num" data-term="excess">Extra before</th>
+                  <th scope="col" class="num" data-term="excess">Extra after</th>
+                  <th scope="col" class="num change-col">Change</th>
+                </tr>
+              </thead>
+              <tbody id="comparison-lines"></tbody>
+            </table>
+            <p id="comparison-lines-note" class="note"></p>
           </div>
         </div>
       </section>

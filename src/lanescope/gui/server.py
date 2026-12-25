@@ -21,7 +21,7 @@ import numpy as np
 from lanescope import __version__, kernel_names, kernel_times, summary, summary_text, trace_reports
 from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import Buffer, infer_buffer, lanes_inside
-from lanescope.gui import tpu_results
+from lanescope.gui import recording_pairs, tpu_results
 from lanescope.nsight import validate
 from lanescope.text_view import plural, printable
 from lanescope.trace import Space, Trace, read_metadata
@@ -111,6 +111,15 @@ class SummaryFile:
     path: pathlib.Path
     run: str
     stamp: tuple[str, int, int]
+
+
+@dataclasses.dataclass(frozen=True)
+class Progress:
+    """How many trace files the summary has read, which the page shows while it waits."""
+
+    done: int
+    total: int
+    state: str = "summing"
 
 
 class Library:
@@ -219,6 +228,39 @@ class Library:
     def summary(self) -> dict:
         """Return the summary of every trace under the roots, or its progress while it runs."""
         files = self._summed_files()
+        facts = self._facts_or_progress(files)
+        if isinstance(facts, Progress):
+            return dataclasses.asdict(facts)
+        items = [(file.id, file.run, facts[file.id]) for file in files]
+        runs = {file.run: summary.run_of(file.path) for file in files}
+        times, unreadable_times = summary.run_times(runs)
+        data = summary.summarize(items, times=times, unreadable_times=unreadable_times)
+        data["partial_recordings"] = summary.run_scopes(
+            {name: runs[name] for name in data["runs"]}, data["launch_blocks"]
+        )
+        # The page shows the lines of a partial recording as the summary command words them.
+        data["partial_notes"] = summary_text.partial_recording_notes(data)
+        data["recordings"] = recording_pairs.recording_totals(self._recordings(files), facts)
+        return {"state": "done", "truncated": len(files) == summary.MAX_TRACES} | data
+
+    def comparison(self, before: str | None, after: str | None) -> dict:
+        """Return the comparison of two recordings by their ids, or the progress of the summary."""
+        files = self._summed_files()
+        facts = self._facts_or_progress(files)
+        if isinstance(facts, Progress):
+            return dataclasses.asdict(facts)
+        recordings = self._recordings(files)
+        return {"state": "done"} | recording_pairs.compare_pair(recordings, facts, before, after)
+
+    def _recordings(self, files: Sequence[SummaryFile]) -> list[recording_pairs.Recording]:
+        labels = _root_labels([_base(root) for root in self.roots])
+        members = [(file.id, file.path, file.run) for file in files]
+        return recording_pairs.find_recordings(members, self.roots, labels)
+
+    def _facts_or_progress(
+        self, files: Sequence[SummaryFile]
+    ) -> recording_pairs.KnownFacts | Progress:
+        """Return the facts of each file by its id, or the progress while a thread reads them."""
         if not self._background:
             self._read_pending_facts(files)
         with self._lock:
@@ -230,21 +272,12 @@ class Library:
                         target=self._read_pending_facts, args=(missing,), daemon=True
                     )
                     self._summing.start()
-                return {"state": "summing", "done": len(files) - len(missing), "total": len(files)}
-            items = [(file.id, file.run, self._facts[file.stamp]) for file in files]
+                return Progress(done=len(files) - len(missing), total=len(files))
             # The facts of files that changed or went leave the memory.
             current = {file.stamp for file in files}
             for stamp in [stamp for stamp in self._facts if stamp not in current]:
                 del self._facts[stamp]
-        runs = {file.run: summary.run_of(file.path) for file in files}
-        times, unreadable_times = summary.run_times(runs)
-        data = summary.summarize(items, times=times, unreadable_times=unreadable_times)
-        data["partial_recordings"] = summary.run_scopes(
-            {name: runs[name] for name in data["runs"]}, data["launch_blocks"]
-        )
-        # The page shows the lines of a partial recording as the summary command words them.
-        data["partial_notes"] = summary_text.partial_recording_notes(data)
-        return {"state": "done", "truncated": len(files) == summary.MAX_TRACES} | data
+            return {file.id: self._facts[file.stamp] for file in files}
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop the summary thread before its next trace and wait for it, as a stopping server does.
@@ -495,6 +528,8 @@ def answer_get(library: Library, path: str, query: dict[str, str]) -> dict:
         return library.listing()
     if path == "/api/summary":
         return library.summary()
+    if path == "/api/comparison":
+        return library.comparison(query.get("before"), query.get("after"))
     if path == "/api/tpu":
         return library.tpu_results()
     route = TRACE_ROUTES.get(path)

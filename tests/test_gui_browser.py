@@ -987,8 +987,8 @@ def test_the_summary_on_a_phone_keeps_room_for_the_line_and_kernel_names(browser
         page = context.new_page()
         page.goto(f"http://localhost:{server.server_address[1]}/")
         page.wait_for_selector("#summary-lines tr")
-        tables = page.locator("table.ranking")
-        for table, names in ((tables.nth(0), ("Line", "Kernel")), (tables.nth(1), ("Kernel",))):
+        for rows, names in (("lines", ("Line", "Kernel")), ("kernels", ("Kernel",))):
+            table = page.locator(f"table:has(#summary-{rows})")
             for name in names:
                 header = table.locator("th", has_text=re.compile(f"^{name}$"))
                 box = header.bounding_box()

@@ -5,7 +5,7 @@ import { state } from "./state.js";
 // Each folder in `cut` lists only its first files, and the picker says this under them.
 export function renderTraceSelect(cut) {
   const select = $("trace-select");
-  // The picker names no trace while the summary is on screen.
+  // The picker names no trace while the summary or a comparison is on screen.
   const placeholder = document.createElement("option");
   placeholder.value = "";
   placeholder.textContent = "Summary of every launch";

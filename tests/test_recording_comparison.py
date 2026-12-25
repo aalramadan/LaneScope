@@ -2,19 +2,13 @@ import dataclasses
 import json
 
 import pytest
+from conftest import padded_transpose
 
 from lanescope import demos, recording_comparison, summary
-from lanescope.fixes import layouts
 
 TILE_4 = "void ns::tile<4>(float*)"
 TILE_8 = "void ns::tile<8>(float*)"
 TILE_16 = "void ns::tile<16>(float*)"
-
-
-def padded_transpose():
-    """Return the transpose with each row of its tile padded by one float, free of conflicts."""
-    trace = demos.transpose_trace()
-    return layouts.apply_layout_change(trace, layouts.infer_buffer(trace), layouts.Padding(128, 4))
 
 
 def timing(**kernels):

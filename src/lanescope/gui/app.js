@@ -7,7 +7,10 @@ import { hideFix, onControlsChanged, onKindChanged, typing } from "./fix-form.js
 import * as format from "./format.js";
 import { onTableKey, renderInstructions, setInstructionSelect } from "./instructions.js";
 import { setPatternSelect } from "./lanes.js";
-import { loadTraces, openPlace, openStart, openTrace, showSummary, showTpuResults } from "./navigation.js";
+import {
+  loadTraces, openPlace, openStart, openTrace, setPairView, showSummary, showTpuResults,
+} from "./navigation.js";
+import { bindComparison, showComparison } from "./pair-navigation.js";
 import { selectInstruction, selectRow } from "./selection.js";
 import { setLineSelect } from "./source.js";
 import { selectionToken, state } from "./state.js";
@@ -32,6 +35,7 @@ function connectViews() {
   setInstructionSelect(selectInstruction);
   setLineSelect(selectInstruction);
   setPatternSelect(selectRow);
+  setPairView(showComparison);
   setFixActions({ apply: applySuggestion, hide: hideFix });
 }
 
@@ -84,6 +88,7 @@ function bindEvents() {
     prepareBuffer(state.selected, selectionToken()).catch(showError);
   });
   $("fix-form").addEventListener("submit", (event) => event.preventDefault());
+  bindComparison();
   bindTooltip();
   // Back from a launch opened in the summary returns to the summary, whose address has no hash.
   const follow = () => {
@@ -92,6 +97,8 @@ function bindEvents() {
       openTrace(wanted.trace, wanted).catch(showError);
     } else if (wanted.tpu && state.tpu?.results.length) {
       showTpuResults({ id: wanted.tpu });
+    } else if (wanted.before) {
+      showComparison(wanted).catch(showError);
     } else if (!wanted.trace && state.traces.length > 1 && state.view !== "summary") {
       showSummary().catch(showError);
     }

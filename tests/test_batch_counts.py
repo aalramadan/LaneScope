@@ -31,6 +31,8 @@ COPY_OPCODES = {
     0xD0: ("LDGSTS.E.64", 8),
     0xE0: ("LDGSTS.E", 4),
     0xF0: ("LDGSTS.E.BYPASS.LTC128B.128", 16),
+    0xF8: ("LDGSTS.E.BYPASS.128.ZFILL", 16),
+    0xFC: ("LDGSTS.E.128.ZFILL", 16),
 }
 GLOBAL_BASE = 0x7F00_0000_0000
 # A base above 2**63 that leaves room for every pattern and line below 2**64.

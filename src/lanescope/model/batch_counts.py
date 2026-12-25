@@ -101,6 +101,7 @@ class RowShapes:
         atomic_code = flags(lambda code: _opcode_base(code) == shared_memory._ATOMIC_OPCODE)
         copy_code = flags(lambda code: _opcode_base(code) == shared_memory._ASYNC_COPY_OPCODE)
         self.bypass = flags(lambda code: _BYPASS in code)
+        self.zero_fill = flags(lambda code: shared_memory._ZERO_FILL_SUFFIX in code)
         self.swap = flags(lambda code: shared_memory._SWAP_SUFFIX in code)
         self.increment = flags(lambda code: shared_memory._INCREMENT_SUFFIX in code)
         self.spin = flags(lambda code: shared_memory._SPIN_SUFFIX in code)
@@ -435,7 +436,12 @@ class RowShapes:
         bypass = np.flatnonzero(rows)
         if bypass.size:
             counts, unknown = _bypass_copy_counts(
-                lanes[bypass], active[bypass], sources[bypass], sourced[bypass], zero_pass
+                lanes[bypass],
+                active[bypass],
+                sources[bypass],
+                sourced[bypass],
+                self.zero_fill[at[bypass]],
+                zero_pass,
             )
             found[:, bypass] = counts
             scalar = bypass[unknown]
@@ -777,13 +783,15 @@ def _bypass_copy_counts(
     active: np.ndarray,
     sources: np.ndarray,
     sourced: np.ndarray,
+    zero_fill: np.ndarray,
     zero_pass: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the counts of 16-byte copies that bypass L1, and the rows left to the scalar model.
 
     As shared_memory._async_copy_rows, a GPU with a zero pass writes every active lane of a
     copy with a lane that fills zeros before the data, by global lines. Without one, such a
-    lane takes the address of the stride of the lanes with data.
+    lane takes the address of the stride of the lanes with data, and a copy that may fill part
+    of its rows with zeros adds the counts of the same copy through L1.
     """
     left = np.zeros(len(addresses), dtype=bool)
     if zero_pass:
@@ -820,6 +828,12 @@ def _bypass_copy_counts(
     every_row = (active & (first == _LANES)).sum(axis=1)
     found[1] = -(-rows // async_copy.ROWS_PER_LINE)
     found[1] += np.where(with_zeros, -(-every_row // async_copy.ROWS_PER_LINE), 0)
+    fills = np.flatnonzero(zero_fill & (not zero_pass))
+    if fills.size:
+        width = np.full(fills.size, async_copy.ROW_BYTES)
+        found[:, fills] += _through_l1_counts(
+            addresses[fills], active[fills], width, sources[fills], sourced[fills], zero_pass
+        )
     found[2] = np.maximum(found[0] - found[1], 0)
     return found, left
 

@@ -399,7 +399,7 @@ Run `lanescope <command> --help` for the options of each command.
 
 ## 🎯 Accuracy
 
-On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. The RTX 5070 Laptop GPU gives a match in **all 916 counts** of the test kernels and in **3,120 of the 3,128 counts** (99.7%) of the examples. The other eight counts belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton.
+On an RTX 4060 Laptop GPU, the counts of LaneScope match those of Nsight Compute in **all 2,710 counts** of its built-in test kernels and in **2,027 of the 2,040 counts** (99.4%) of the PyTorch and Triton examples. The RTX 5070 Laptop GPU gives a match in **all 988 counts** of the test kernels and in **3,120 of the 3,128 counts** (99.7%) of the examples. The other eight counts belong to asynchronous copies into shared memory that run under a predicate, as in the pipelined loops of Triton.
 
 Randomly generated kernels are a harder test. They mix loads, stores, atomic operations, asynchronous copies, and branches, and their builds range from `-O0` to `-O3` with and without debug code (`-G`). Over 998 such kernels on the RTX 5070 Laptop GPU, **52,085 of the 53,256 counts** (97.8%) match. The other 1,171 counts fall into four cases.
 

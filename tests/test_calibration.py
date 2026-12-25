@@ -194,6 +194,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         + calibration.half_line_copy_cases()
         + calibration.atomic_increment_cases()
         + calibration.spin_atomic_cases()
+        + calibration.partial_copy_cases()
     )
     random = (
         calibration.random_cases(3, 4)
@@ -210,6 +211,7 @@ def test_launches_put_the_random_cases_after_the_fixed_ones():
         len(calibration.half_line_copy_cases()),
         len(calibration.atomic_increment_cases()),
         len(calibration.spin_atomic_cases()),
+        len(calibration.partial_copy_cases()),
         3,
         3,
         3,
@@ -350,9 +352,30 @@ def test_half_line_copies_cover_each_offset_with_every_lane_on_distinct_rows():
         assert sorted(case.offsets) == [16 * row for row in range(32)], case.name
 
 
-def test_only_half_line_copies_take_a_line_offset():
+def test_only_half_line_and_partial_copies_take_a_line_offset():
     others = [case for case in calibration.launch_order_cases(300, 5) if case.line_offset]
-    assert {case.kernel for case in others} == {calibration.HALF_LINE_COPY_KERNEL}
+    kernels = {calibration.HALF_LINE_COPY_KERNEL, calibration.PARTIAL_COPY_KERNEL}
+    assert {case.kernel for case in others} == kernels
+
+
+@pytest.mark.skipif(
+    TOOLS.nvrtc is None or TOOLS.nvdisasm is None, reason="NVRTC and nvdisasm are needed"
+)
+def test_partial_copy_kernel_keeps_one_zero_filling_copy_past_l1(tmp_path):
+    cubin = tmp_path / "bench.cubin"
+    cubin.write_bytes(calibration.compile_kernels("sm_89", TOOLS))
+    opcodes = _sass_opcodes(cubin)[calibration.PARTIAL_COPY_KERNEL]
+    memory = [op for op in opcodes if op.split(".")[0] in MEMORY_OPCODES]
+    assert memory == ["LDGSTS.E.BYPASS.128.ZFILL"]
+
+
+def test_partial_copies_alone_fill_the_end_of_each_row_and_read_a_whole_line_offset():
+    cases = [case for case in calibration.launch_order_cases(300, 5) if case.row_fill]
+    assert cases == calibration.partial_copy_cases()
+    for case in cases:
+        assert case.kernel == calibration.PARTIAL_COPY_KERNEL, case.name
+        assert case.row_fill in (4, 8, 12) and case.line_offset % 16 == 0, case.name
+        assert len(set(case.offsets)) == 32 and case.mask == calibration.ALL, case.name
 
 
 @pytest.mark.skipif(

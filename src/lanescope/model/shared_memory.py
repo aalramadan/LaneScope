@@ -44,6 +44,9 @@ _CONSUMER_BLACKWELL_MAJOR = 12
 # SASS opcode ends in .2 or .4 for two or four matrices.
 _MATRIX_OPCODES = ("LDSM", "STSM")
 _ASYNC_COPY_OPCODE = "LDGSTS"
+# A cp.async whose source size may fall short of its row. Past L1 on an RTX 5070, it adds the
+# wavefronts of the same copy through L1 for its zeros, whatever size each lane reads.
+_ZERO_FILL_SUFFIX = ".ZFILL"
 # A shared atomic writes each lane on its own, and a compare-and-swap moves two words.
 _ATOMIC_OPCODE = "ATOMS"
 _SWAP_SUFFIX = ".CAS"
@@ -118,6 +121,7 @@ def analyze(
     cp.async writes its zero rows in a pass of their own. An unknown one takes the rules
     measured on the RTX 4060. The SASS opcode, such as
     LDSM.16.M88.4, selects the rule of an ldmatrix, stmatrix, cp.async, or atomic access.
+    An opcode with .ZFILL adds the pass that writes the zeros of partly read rows past L1.
     The global address of each lane of a cp.async shapes its writes. Without them, the
     lanes read consecutive rows, and a lane with None among them fills zeros.
     """
@@ -132,9 +136,11 @@ def analyze(
         return _atomic(tuple(addresses), width, _SWAP_SUFFIX in opcode, _INCREMENT_SUFFIX in opcode)
     if base == _ASYNC_COPY_OPCODE and store:
         lanes = sources if sources is not None else [width * lane for lane in range(len(addresses))]
-        return _async_copy(
-            tuple(addresses), width, tuple(lanes), "BYPASS" in opcode, _zero_pass(arch)
-        )
+        bypass, zero_pass = "BYPASS" in opcode, _zero_pass(arch)
+        copy = _async_copy(tuple(addresses), width, tuple(lanes), bypass, zero_pass)
+        if bypass and _ZERO_FILL_SUFFIX in opcode and not zero_pass:
+            return _with_zero_fill(copy, tuple(addresses), tuple(lanes))
+        return copy
     return _model_shared_access(
         tuple(addresses), width, store, _full_warp_merge(arch), _one_pairing(arch)
     )
@@ -249,6 +255,16 @@ def _async_copy(
         phase = _lane_phase(addresses, lanes, width)
         phases.append(dataclasses.replace(phase, turns=max(turns.values())))
     return _with_ideal(addresses, width, tuple(phases))
+
+
+def _with_zero_fill(
+    copy: SharedAccess, addresses: tuple[int | None, ...], sources: tuple[int | None, ...]
+) -> SharedAccess:
+    reads = async_copy.layout_sources(sources, addresses)
+    fill = _async_copy(addresses, copy.width, reads, False, False)
+    return dataclasses.replace(
+        copy, ideal=copy.ideal + fill.ideal, phases=copy.phases + fill.phases
+    )
 
 
 def _joining_zeros(

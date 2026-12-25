@@ -98,6 +98,23 @@ INSTRUCTIONS = json.loads(
 )
 
 
+# Nsight Compute 2026.4.0.10 counts of stmatrix and of the 64-bit shared exchange and
+# compare-and-swap on an RTX 5070 Laptop GPU (sm_120), from fixed and random lane patterns,
+# and of probes of 16-byte cp.async through L1 and past it whose lanes fill zeros, with
+# None as the source of each such lane as the recorder sees it. The loads of the
+# compare-and-swap loops that build the other 64-bit atomics stay out, since the number of
+# their turns changes from run to run. Nsight Compute 2026.4.1.3 counted the groups
+# line-offsets and line-offsets-ignore-src, 16-byte copies past L1 whose lanes read parts of
+# several global lines from every 16-byte offset of a line, triton-prologue, two copies of
+# the prologue of examples/triton_matmul.py, and the bench cases of half-line-copies and of
+# atomic-increments, the ATOMS.POPC.INC that atomicAdd(&word, 1) compiles to. It also counted
+# zero-fill-copies, copies of every width whose source size comes from a register, which
+# compile to LDGSTS with .ZFILL, and the bench cases of partial-copies.
+RTX_5070 = json.loads(
+    (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
+)
+
+
 def sources_of(width, sources):
     return sources if sources is not None else [width * lane for lane in range(32)]
 
@@ -112,8 +129,8 @@ def instruction_cases():
             )
 
 
-def copy_sector_cases():
-    for group, name, opcode, width, offsets, _, _, sources, *measured in INSTRUCTIONS["cases"]:
+def copy_sector_cases(data):
+    for group, name, opcode, width, offsets, _, _, sources, *measured in data["cases"]:
         if measured[0] is not None:
             yield pytest.param(
                 opcode, width, offsets, sources, tuple(measured), id=f"{group}/{name}"
@@ -160,7 +177,8 @@ def test_model_matches_nsight_compute_on_ldmatrix_and_cp_async(
 
 
 @pytest.mark.parametrize(
-    ("opcode", "width", "offsets", "sources", "measured"), list(copy_sector_cases())
+    ("opcode", "width", "offsets", "sources", "measured"),
+    [*copy_sector_cases(INSTRUCTIONS), *copy_sector_cases(RTX_5070)],
 )
 def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
     opcode, width, offsets, sources, measured
@@ -177,20 +195,6 @@ def test_model_matches_nsight_compute_on_the_global_sectors_of_cp_async(
         result = global_memory.analyze(reads, width)
     assert (result.sectors, result.ideal) == measured
 
-
-# Nsight Compute 2026.4.0.10 counts of stmatrix and of the 64-bit shared exchange and
-# compare-and-swap on an RTX 5070 Laptop GPU (sm_120), from fixed and random lane patterns,
-# and of probes of 16-byte cp.async through L1 and past it whose lanes fill zeros, with
-# None as the source of each such lane as the recorder sees it. The loads of the
-# compare-and-swap loops that build the other 64-bit atomics stay out, since the number of
-# their turns changes from run to run. Nsight Compute 2026.4.1.3 counted the groups
-# line-offsets and line-offsets-ignore-src, 16-byte copies past L1 whose lanes read parts of
-# several global lines from every 16-byte offset of a line, triton-prologue, two copies of
-# the prologue of examples/triton_matmul.py, and the bench cases of half-line-copies and of
-# atomic-increments, the ATOMS.POPC.INC that atomicAdd(&word, 1) compiles to.
-RTX_5070 = json.loads(
-    (pathlib.Path(__file__).parent / "data" / "rtx5070_instruction_counts.json").read_text()
-)
 
 # Copies that bypass L1 whose zero lanes read a global address that the recorder never sees,
 # since Compute Sanitizer reports none for them. The model places such a lane by the layout
@@ -224,6 +228,23 @@ RTX_5070_HIDDEN_ADDRESS_MISSES = {
     "probe-3/c-tile-column-tail-clamped-zeros",
     "probe-3/c-tile-rows-24-31-clamped-zeros",
     "probe-5/copyl2-a-contig-far-even",
+    *(
+        f"zero-fill-copies/fill-cg-16-source-stride-{stride}-size-0"
+        for stride in (0, 32, 48, 64, 96, 128, 256, 512)
+    ),
+    "zero-fill-copies/fill-cg-16-sizes-one-full-stride-32",
+    *(
+        f"zero-fill-copies/fill-ca-{width}-sizes-{lanes}-stride-32"
+        for width in (8, 4)
+        for lanes in ("first-eight-none", "even-none", "one-full")
+    ),
+}
+# Narrow copies through L1 whose groups of four lanes read lines of their own into shared rows
+# that cross a line, which take one or two wavefronts more than the model gives, with a zero
+# fill or without.
+RTX_5070_SCATTERED_SOURCE_MISSES = {
+    "zero-fill-copies/fill-ca-8-shared-tile-half-lines",
+    "zero-fill-copies/fill-ca-4-shared-tile-half-lines",
 }
 # Copies that bypass L1 whose eight lanes read the same 16 bytes as lane 0, with data in
 # every lane, which take two wavefronts more than the model gives.
@@ -236,13 +257,21 @@ RTX_5070_REPEATED_SOURCE_MISSES = {
 # the model gives, and a trace keeps no predicate operand.
 RTX_5070_PREDICATE_P0_MISSES = {"triton-prologue/triton-prologue-predicate-p0"}
 RTX_5070_KNOWN_MISSES = (
-    RTX_5070_HIDDEN_ADDRESS_MISSES | RTX_5070_REPEATED_SOURCE_MISSES | RTX_5070_PREDICATE_P0_MISSES
+    RTX_5070_HIDDEN_ADDRESS_MISSES
+    | RTX_5070_REPEATED_SOURCE_MISSES
+    | RTX_5070_SCATTERED_SOURCE_MISSES
+    | RTX_5070_PREDICATE_P0_MISSES
 )
 
 
 def test_rtx_5070_measurements_cover_every_half_line_copy_case():
     measured = {name for group, name, *_ in RTX_5070["cases"] if group == "half-line-copies"}
     assert measured == {case.name for case in calibration.half_line_copy_cases()}
+
+
+def test_rtx_5070_measurements_cover_every_partial_copy_case():
+    measured = {name for group, name, *_ in RTX_5070["cases"] if group == "partial-copies"}
+    assert measured == {case.name for case in calibration.partial_copy_cases()}
 
 
 def test_rtx_5070_measurements_cover_every_atomic_increment_case():

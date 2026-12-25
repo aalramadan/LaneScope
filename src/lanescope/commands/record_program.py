@@ -374,8 +374,11 @@ def _report_traces(
     lost = [item.dropped for item in facts if item.dropped]
     if lost:
         elsewhere = capture.recorded_elsewhere([(item.shape, item.dropped) for item in facts])
+        # The recorder itself names the launches that lost their room to the rest of a graph.
         wanting = [
-            item for item, whole in zip(facts, elsewhere, strict=True) if item.dropped and not whole
+            item
+            for item, whole in zip(facts, elsewhere, strict=True)
+            if item.dropped and not whole and not item.crowded_out
         ]
         advice = f" {_overflow_advice(wanting, *settings)}" if wanting else ""
         print(

@@ -1211,6 +1211,19 @@ def test_record_with_lost_records_advises_a_larger_capacity(tmp_path, monkeypatc
     assert "Record again with --capacity 1007, or with fewer CTAs" in err
 
 
+def test_record_leaves_the_advice_on_a_full_graph_buffer_to_the_recorder(
+    tmp_path, monkeypatch, capsys
+):
+    fake_recorder(monkeypatch, status=0, launches=1)
+    original = capture.to_trace
+    lossy = {"records": 10, "dropped": 7, "capacity": 1000}
+    monkeypatch.setattr(capture, "to_trace", lambda info, records: original(info | lossy, records))
+    assert run_record(tmp_path, "--capacity", "1000") == 0
+    err = capsys.readouterr().err
+    assert "the record buffer filled up in 1 of 1 launch and left out 7 accesses" in err
+    assert "Record again" not in err
+
+
 @pytest.mark.parametrize(
     ("losses", "sentence", "advice"),
     [
@@ -1795,6 +1808,17 @@ def test_explain_warns_about_the_accesses_that_a_full_record_buffer_left_out(tmp
     err = capsys.readouterr().err
     assert "left out 250,880 accesses" in err
     assert "--capacity" in err
+
+
+def test_explain_advises_no_larger_capacity_for_a_kernel_of_a_full_graph_buffer(tmp_path, capsys):
+    path = tmp_path / "crowded.npz"
+    trace = demos.transpose_trace()
+    lossy = {"records": len(trace), "dropped": 40, "capacity": 262_144}
+    dataclasses.replace(trace, metadata=trace.metadata | lossy).save(path)
+    assert main(["explain", str(path)]) == 0
+    err = capsys.readouterr().err
+    assert "left out 40 accesses" in err and "Record again with --kernel or" in err
+    assert "--capacity" not in err
 
 
 def test_explain_counts_one_access_that_a_full_record_buffer_left_out_in_the_singular(

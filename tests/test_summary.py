@@ -132,7 +132,7 @@ def test_files_without_a_trace_and_launches_with_lost_records_count_apart():
     assert data["unreadable"] == 1
     assert data["traces"] == 1
     assert data["dropped"] == {
-        "traces": 1, "records": 12, "recorded_elsewhere": 0, "capacity": None,
+        "traces": 1, "records": 12, "recorded_elsewhere": 0, "crowded_out": 0, "capacity": None,
     }  # fmt: skip
 
 
@@ -251,13 +251,25 @@ def test_lost_records_give_the_capacity_that_the_largest_of_their_launches_needs
     ]
     data = summary.summarize(items)
     assert data["dropped"] == {
-        "traces": 2, "records": 350, "recorded_elsewhere": 0, "capacity": 1300,
+        "traces": 2, "records": 350, "recorded_elsewhere": 0, "crowded_out": 0, "capacity": 1300,
     }  # fmt: skip
     text = summary_text.render_summary_text(data)
     assert text.splitlines()[1] == (
         "Partial recording: a full record buffer left out 350 accesses of 2 launches. Their "
         "counts are low. Record again with --capacity 1300 or with fewer thread blocks, such "
         "as --ctas 0:8."
+    )
+
+
+def test_launches_that_lost_their_room_to_a_graph_advise_no_larger_capacity():
+    trace = demos.transpose_trace()
+    lossy = {"records": 1000, "dropped": 300, "capacity": 262_144}
+    crowded = facts(dataclasses.replace(trace, metadata=trace.metadata | lossy))
+    text = summary_text.render_summary_text(summary.summarize([("r/a.npz", "r", crowded)]))
+    assert text.splitlines()[1] == (
+        "Partial recording: a full record buffer left out 300 accesses of 1 launch. Their counts "
+        "are low. Record again with --kernel or with fewer thread blocks, such as --ctas 0:8, "
+        "since the kernels of a CUDA graph share one record buffer."
     )
 
 
@@ -274,7 +286,7 @@ def lossy_run(*launches):
 def test_launches_with_lost_records_need_no_new_recording_where_another_one_kept_them_all():
     data = lossy_run(("a", 1000, 300), ("a", 1300, 0))
     assert data["dropped"] == {
-        "traces": 1, "records": 300, "recorded_elsewhere": 1, "capacity": None,
+        "traces": 1, "records": 300, "recorded_elsewhere": 1, "crowded_out": 0, "capacity": None,
     }  # fmt: skip
     text = summary_text.render_summary_text(data)
     assert text.splitlines()[1] == (

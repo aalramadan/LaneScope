@@ -25,6 +25,10 @@ MARK = "*"
 DROPPED_REMEDY = (
     " Record again with a larger --capacity or with fewer thread blocks, such as --ctas 0:8."
 )
+CROWDED_REMEDY = (
+    " Record again with --kernel or with fewer thread blocks, such as --ctas 0:8, since the "
+    "kernels of a CUDA graph share one record buffer."
+)
 BLOCKS_TIMED = " The kernel times cover all thread blocks, and the counts only those recorded."
 # Marks the time of a kernel name that lanescope time found in several modules.
 MODULES_MARK = "^"
@@ -482,6 +486,8 @@ def _dropped_remedy(dropped: dict) -> str:
     effect = f" Their counts are low.{recorded_elsewhere_note(elsewhere, dropped['traces'])}"
     if elsewhere == dropped["traces"]:
         return effect
+    if elsewhere + dropped.get("crowded_out", 0) == dropped["traces"]:
+        return effect + CROWDED_REMEDY
     if dropped.get("capacity") is None:
         return effect + DROPPED_REMEDY
     return (

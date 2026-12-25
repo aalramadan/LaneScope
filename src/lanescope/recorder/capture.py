@@ -73,6 +73,7 @@ class TraceFacts(typing.NamedTuple):
     skipped_widths: dict[int, int] = {}
     changed_sources: tuple[str, ...] = ()
     shape: tuple = ()
+    crowded_out: bool = False
 
 
 class ImportedTrace(typing.NamedTuple):
@@ -100,7 +101,7 @@ MANIFEST_COUNTS = (
 )  # fmt: skip
 # The facts of a launch that its trace keeps under the same names.
 LAUNCH_FACTS = (
-    "pid", "module", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes",
+    "pid", "module", "cluster", "capacity", "static_shared_bytes", "max_dynamic_shared_bytes",
     "compiled_registers", "max_active_blocks", "exited", "threads", "device",
 )  # fmt: skip
 # The header and the counters of a launch in pinned memory, before its records.
@@ -363,6 +364,7 @@ LAUNCH_FIELDS = {
     "cluster": _sizes,
     "records": _count,
     "dropped": _count,
+    "capacity": _count,
     "pid": _count,
     "static_shared_bytes": _count,
     "max_dynamic_shared_bytes": _count,
@@ -784,6 +786,15 @@ def save_trace(
     return ImportedTrace(path, info_path, _facts(trace.metadata)), module, problem
 
 
+def crowded_out(metadata: dict) -> bool:
+    """Return whether the other kernels of its CUDA graph took the records that a launch lacks.
+
+    These kernels share one buffer. Therefore, a larger capacity would not keep the records.
+    """
+    room = int(metadata.get("capacity", 0)) - int(metadata.get("records", 0))
+    return int(metadata.get("dropped", 0)) > 0 and room > 0
+
+
 def _facts(metadata: dict) -> TraceFacts:
     return TraceFacts(
         listing=bool(metadata["listing"]),
@@ -794,4 +805,5 @@ def _facts(metadata: dict) -> TraceFacts:
         skipped_widths={int(k): v for k, v in metadata.get("skipped_widths", {}).items()},
         changed_sources=tuple(metadata.get("changed_sources", ())),
         shape=launch_shape(metadata),
+        crowded_out=crowded_out(metadata),
     )

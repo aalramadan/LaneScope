@@ -11,6 +11,7 @@ from lanescope.commands import argument_types
 from lanescope.model.counters import InstructionCounters, count_instructions, worst_first
 from lanescope.model.data_dependence import data_dependent
 from lanescope.nsight import report_summary
+from lanescope.recorder import capture
 from lanescope.trace import Space, Trace, read_metadata
 
 TRACE_HELP = "trace file, or recording folder for the trace with its worst line"
@@ -210,11 +211,12 @@ def print_explanation(args: argparse.Namespace) -> int:
 def _warn_about_dropped_records(trace: Trace) -> None:
     """Say on stderr that a full record buffer left accesses out of the trace, as summary does."""
     dropped = int(trace.metadata.get("dropped", 0))
+    option = "--kernel" if capture.crowded_out(trace.metadata) else "a larger --capacity"
     if dropped:
         print(
             "lanescope: the record buffer filled up and left out "
             f"{text_view.plural(dropped, 'access')}, therefore "
-            "the counts of the last instructions are low. Record again with a larger --capacity "
+            f"the counts of the last instructions are low. Record again with {option} "
             "or with fewer CTAs, such as --ctas 0:8.",
             file=sys.stderr,
         )

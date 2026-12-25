@@ -105,6 +105,8 @@ class TraceFacts:
     records: int = 0
     # What the recorder sizes a buffer by.
     shape: tuple = ()
+    # Whether the other kernels of a CUDA graph took the records that the launch lacks.
+    crowded_out: bool = False
 
 
 def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
@@ -355,28 +357,37 @@ def trace_facts(trace: Trace) -> TraceFacts:
         blocks=math.prod(int(size) for size in grid) if isinstance(grid, list) and grid else 0,
         records=int(metadata.get("records", 0)),
         shape=capture.launch_shape(metadata),
+        crowded_out=capture.crowded_out(metadata),
     )
 
 
-def _dropped_accesses(fills: list[tuple[tuple, int, int]]) -> dict:
-    """Return what full record buffers left out, from the shape of each launch, the records that
-    it kept, and the accesses that it dropped.
+def _dropped_accesses(launches: list[tuple[str, TraceFacts]]) -> dict:
+    """Return what full record buffers left out, from the run and the facts of each launch.
 
-    `recorded_elsewhere` counts the launches that another one of their shape recorded whole, and
-    `capacity` holds the records that the largest of the others needs, or None if unknown.
+    `recorded_elsewhere` counts the launches that another one of their shape recorded whole. Of
+    the others, `crowded_out` counts those that lost the room to their CUDA graph, and `capacity`
+    holds the records that the largest of the rest needs, or None if unknown.
     """
-    elsewhere = capture.recorded_elsewhere([(shape, dropped) for shape, _, dropped in fills])
-    lost = [dropped for _, _, dropped in fills if dropped]
+    elsewhere = capture.recorded_elsewhere(
+        [((run, *facts.shape), facts.dropped) for run, facts in launches]
+    )
+    lost = [facts.dropped for _, facts in launches if facts.dropped]
+    wanting = [
+        facts
+        for (_, facts), whole in zip(launches, elsewhere, strict=True)
+        if facts.dropped and not whole
+    ]
     # A launch needs one record for every access it made, kept or left out.
     needs = [
-        kept + dropped
-        for (_, kept, dropped), whole in zip(fills, elsewhere, strict=True)
-        if dropped and kept and not whole
+        facts.records + facts.dropped
+        for facts in wanting
+        if facts.records and not facts.crowded_out
     ]
     return {
         "traces": len(lost),
         "records": sum(lost),
         "recorded_elsewhere": sum(elsewhere),
+        "crowded_out": sum(facts.crowded_out for facts in wanting),
         "capacity": max(needs, default=None),
     }
 
@@ -403,7 +414,7 @@ def summarize(
     times = times or {}
     blocks: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
     traces = unreadable = without_lines = 0
-    fills: list[tuple[tuple, int, int]] = []
+    launches: list[tuple[str, TraceFacts]] = []
     runs: dict[str, None] = {}
     kernels: dict[tuple[str, str], dict] = {}
     lines: dict[tuple, dict] = {}
@@ -415,7 +426,7 @@ def summarize(
         runs[run] = None
         blocks[run][facts.blocks] += 1
         without_lines += not facts.has_lines
-        fills.append(((run, *facts.shape), facts.records, facts.dropped))
+        launches.append((run, facts))
         kernel = kernels.setdefault((run, facts.kernel), _kernel_entry(run, facts.kernel))
         kernel["launches"] += 1
         for item in facts.instructions:
@@ -464,7 +475,7 @@ def summarize(
         "runs": list(runs),
         "totals": totals,
         "without_lines": without_lines,
-        "dropped": _dropped_accesses(fills),
+        "dropped": _dropped_accesses(launches),
         "times": [_run_time(run, times[run]) for run in runs if run in times],
         "unreadable_times": list(unreadable_times),
         "kernels": sorted(templates.values(), key=_kernel_order),

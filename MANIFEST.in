@@ -1,4 +1,4 @@
-include LICENSE requirements.txt
+include LICENSE
 recursive-include .github *.yml
 recursive-include docs *.gif
 recursive-include examples *.py *.md *.patch *.cu

@@ -22,7 +22,10 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
     window = commands.add_parser("gui", help="explore traces and try fixes in the browser")
     window.add_argument(
-        "paths", nargs="*", type=pathlib.Path, help="trace files or folders, this folder by default"
+        "paths",
+        nargs="*",
+        type=pathlib.Path,
+        help="trace files, JSON files of lanescope tpu, or folders of them, this folder by default",
     )
     window.add_argument(
         "--host", default="127.0.0.1", help="address to listen on, 0.0.0.0 inside a container"

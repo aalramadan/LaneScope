@@ -1,6 +1,4 @@
-import functools
 import os
-import pathlib
 
 from lanescope.summary_text import percent
 from lanescope.text_view import listed, plural, printable
@@ -30,11 +28,11 @@ def check_report(compiled: CompiledTarget, lines: int) -> str:
         text[0] += f", compiled without a TPU in {variant.seconds:.1f} s"
     if variant.error:
         return "\n".join([*text, failure(variant, compiled.chip, cut=False)]) + "\n"
-    text += _core_note(compiled.chip)
+    text += core_note(compiled.chip)
     text += [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
     if not variant.kernels:
         return "\n".join([*text, "The compiled function holds no Pallas kernel."]) + "\n"
-    text += _loaded_note([variant])
+    text += loaded_note([variant])
     for kernel in variant.kernels:
         text += ["", *_kernel_lines(kernel, variant.vmem_limit, lines)]
     return "\n".join(text) + "\n"
@@ -50,7 +48,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
         f"{plural(len(settings), 'setting')} of {printable(compiled.target)} for TPU"
         f" {compiled.chip.name}, compiled without a TPU in {compiled.seconds:.0f} s,"
         f" {compiled.jobs} at a time",
-        *_core_note(compiled.chip),
+        *core_note(compiled.chip),
         "",
     ]
     if not ranked:
@@ -76,7 +74,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
     above = [v for v in ranked if v.above_vmem_limit]
     text += _vmem_groups(above, names, "compiles above", "compile above", compiled.chip)
     text += _gap_lines(ranked, names)
-    text += _loaded_note(ranked)
+    text += loaded_note(ranked)
     text += _failures(failed, names, compiled.chip)
     text += ["", *_best_lines(ranked, current, names)]
     text += ["", ESTIMATE_NOTE, "Time the best settings on a TPU with lanescope tpu time."]
@@ -101,24 +99,25 @@ def time_report(
                 f"{_seconds(variant.min_seconds) * 1e6:,.1f}",
                 "current" if variant is current else _speedup(reference, variant.median_seconds),
                 f"{_seconds(variant.first_seconds):.2f}",
-                _output_state(variant, current),
+                output_state(variant, current),
             ]
         )
     text += _table(rows)
     for variant in timed:
         if variant.error:
-            text.append(f"  {_setting(variant.params, names)} fails: {_cut(variant.error)}")
+            text.append(f"  {_setting(variant.params, names)} fails: {cut_error(variant.error)}")
         elif variant.output_differs:
             text.append(
                 f"  {_setting(variant.params, names)} differs from the current setting by up to"
-                f" {_share(variant.output_error)} of its largest value"
+                f" {output_share(variant.output_error)} of its largest value"
             )
     text += _whole_errors([variant.error for variant in timed])
     text += _gap_lines(ran, names)
     return "\n".join(text) + "\n"
 
 
-def _output_state(variant: TimedVariant, current: TimedVariant | None) -> str:
+def output_state(variant: TimedVariant, current: TimedVariant | None) -> str:
+    """Say whether the output of a setting is the reference, the same, or differs from it."""
     if variant is current:
         return "reference"
     if variant.output_error is None:
@@ -126,7 +125,8 @@ def _output_state(variant: TimedVariant, current: TimedVariant | None) -> str:
     return "differs" if variant.output_differs else "same"
 
 
-def _share(value: float | None) -> str:
+def output_share(value: float | None) -> str:
+    """Write the largest difference of an output as a share of its largest value."""
     return "an unbounded share" if value is None or value == float("inf") else f"{value:.1%}"
 
 
@@ -149,10 +149,10 @@ def _gap_lines(variants: list[CompiledVariant] | list[TimedVariant], names: list
     return text
 
 
-def _loaded_note(variants: list[CompiledVariant]) -> list[str]:
+def loaded_note(variants: list[CompiledVariant]) -> list[str]:
     """Say which branches and loops the estimate follows with loaded values taken as zero."""
     places = {
-        f"the {found['kind']} at {_display_path(found['path'])}:{found['line']}": None
+        f"the {found['kind']} at {display_path(found['path'])}:{found['line']}": None
         for variant in variants
         for found in variant.loaded_decisions
     }
@@ -171,7 +171,7 @@ def _loaded_note(variants: list[CompiledVariant]) -> list[str]:
 def failure(variant: CompiledVariant, chip: chips.Chip, cut: bool = True) -> str:
     """Say why a setting does not compile, in one line."""
     if not variant.overflows_vmem:
-        return f"does not compile: {_cut(variant.error) if cut else printable(variant.error)}"
+        return f"does not compile: {cut_error(variant.error) if cut else printable(variant.error)}"
     need = f": it asks for {_mib(variant.vmem_needed)}" if variant.vmem_needed else ""
     if variant.vmem_limit >= chip.physical_vmem:
         return f"does not fit in the {_mib(chip.physical_vmem)} of VMEM of a TPU {chip.name}{need}"
@@ -182,7 +182,8 @@ def failure(variant: CompiledVariant, chip: chips.Chip, cut: bool = True) -> str
     )
 
 
-def _cut(error: str) -> str:
+def cut_error(error: str) -> str:
+    """Return an error on one line, cut after its first words."""
     text = printable(error)
     return text if len(text) <= SHOWN_ERROR else text[:SHOWN_ERROR] + "…"
 
@@ -191,7 +192,8 @@ def _whole_errors(errors: list[str]) -> list[str]:
     return [WHOLE_ERRORS] if any(len(printable(e)) > SHOWN_ERROR for e in errors) else []
 
 
-def _core_note(chip: chips.Chip) -> list[str]:
+def core_note(chip: chips.Chip) -> list[str]:
+    """Say how many of the TensorCores of a chip the estimates cover, if it has several."""
     if chip.tensor_cores == 1:
         return []
     if chip.megacore:
@@ -233,7 +235,7 @@ def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
     )
     if kernel.vmem_bytes > vmem_limit:
         text.append("  The buffers exceed the VMEM limit, yet the compiler accepted them.")
-    for buffer in sorted(kernel.vmem, key=_role_rank):
+    for buffer in sorted(kernel.vmem, key=role_rank):
         copies = f", {buffer.copies} blocks" if buffer.copies and buffer.copies > 1 else ""
         text.append(
             f"    {buffer.role:<18} {buffer.shape:<16} {buffer.size / chips.MIB:.2f} MiB{copies}"
@@ -244,8 +246,8 @@ def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
             share = line.bundles / max(kernel.bundles, 1)
             common = sorted(line.opcodes.items(), key=lambda item: (-item[1], item[0]))
             opcodes = ", ".join(f"{name} {n}" for name, n in common[:3])
-            place = f"{_display_path(line.path)}:{line.line}"
-            source = _source(line.path, line.line)
+            place = f"{display_path(line.path)}:{line.line}"
+            source = _short_source(line.text)
             text.append(f"    {share:6.1%} {line.instructions:>6,}  {place}  {source}  {opcodes}")
         if kernel.unplaced_instructions:
             unplaced = plural(kernel.unplaced_instructions, "instruction")
@@ -257,8 +259,9 @@ def _kernel_lines(kernel: KernelDump, vmem_limit: int, count: int) -> list[str]:
     return text
 
 
-def _role_rank(buffer: VmemBuffer) -> tuple[int, str]:
-    kind = buffer.role.split()[0]
+def role_rank(buffer: VmemBuffer) -> tuple[int, str]:
+    """Return the sort key of a VMEM buffer, the inputs and the outputs first."""
+    kind = buffer.role.partition(" ")[0]
     return (ROLE_ORDER.index(kind) if kind in ROLE_ORDER else len(ROLE_ORDER)), buffer.role
 
 
@@ -352,7 +355,8 @@ def _table(rows: list[list[str]]) -> list[str]:
     ]
 
 
-def _display_path(path: str) -> str:
+def display_path(path: str) -> str:
+    """Return a path from the installed packages or from this folder, or else the whole path."""
     marker = "site-packages/"
     if marker in path:
         return path.split(marker, 1)[1]
@@ -360,15 +364,6 @@ def _display_path(path: str) -> str:
     return path if relative.startswith("..") else relative
 
 
-@functools.cache
-def _source_lines(path: str) -> list[str]:
-    try:
-        return pathlib.Path(path).read_text(errors="replace").splitlines()
-    except OSError:
-        return []
-
-
-def _source(path: str, line: int) -> str:
-    lines = _source_lines(path)
-    text = printable(lines[line - 1].strip()) if 0 < line <= len(lines) else ""
+def _short_source(source: str) -> str:
+    text = printable(source)
     return text if len(text) <= 48 else text[:47] + "…"

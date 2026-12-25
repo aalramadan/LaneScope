@@ -106,7 +106,7 @@ def test_check_lists_the_vmem_buffers_inputs_first_and_the_busiest_lines():
             VmemBuffer("internal scratch", "", 0x9000),
             VmemBuffer("input 0", "bf16[256,512]", 0x80000),
         ],
-        lines=[SourceLine("missing.py", 14, 900, 400, {"vld": 400, "vor": 128})],
+        lines=[SourceLine("missing.py", 14, 900, 400, {"vld": 400, "vor": 128}, "x += 1")],
     )
     variant = CompiledVariant({"bm": 256}, 1.25, "", 16 * chips.MIB, [kernel])
 
@@ -118,7 +118,7 @@ def test_check_lists_the_vmem_buffers_inputs_first_and_the_busiest_lines():
     assert "units      MATMUL 50.0% of their slots" in text
     buffers = [line.split()[0] for line in text.splitlines() if line.startswith("    ")][:2]
     assert buffers == ["input", "internal"]
-    assert "  50.0%    900  missing.py:14    vld 400, vor 128" in text
+    assert "  50.0%    900  missing.py:14  x += 1  vld 400, vor 128" in text
 
 
 def test_time_ranks_by_the_median_against_the_first_setting():

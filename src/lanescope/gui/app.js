@@ -7,7 +7,7 @@ import { hideFix, onControlsChanged, onKindChanged, typing } from "./fix-form.js
 import * as format from "./format.js";
 import { onTableKey, renderInstructions, setInstructionSelect } from "./instructions.js";
 import { setPatternSelect } from "./lanes.js";
-import { loadTraces, openPlace, openTrace, showSummary } from "./navigation.js";
+import { loadTraces, openPlace, openStart, openTrace, showSummary, showTpuResults } from "./navigation.js";
 import { selectInstruction, selectRow } from "./selection.js";
 import { setLineSelect } from "./source.js";
 import { selectionToken, state } from "./state.js";
@@ -42,6 +42,8 @@ function bindEvents() {
     }
   });
   $("summary-button").addEventListener("click", () => showSummary({ push: true }).catch(showError));
+  $("tpu-button").addEventListener("click", () => showTpuResults({ push: true }));
+  $("traces-link").addEventListener("click", () => openStart({ push: true }).catch(showError));
   for (const input of document.querySelectorAll('input[name="summary-unit"]')) {
     input.addEventListener("change", () => {
       state.summaryUnit = input.value;
@@ -88,6 +90,8 @@ function bindEvents() {
     const wanted = readHash();
     if (wanted.trace && wanted.trace !== state.traceId) {
       openTrace(wanted.trace, wanted).catch(showError);
+    } else if (wanted.tpu && state.tpu?.results.length) {
+      showTpuResults({ id: wanted.tpu });
     } else if (!wanted.trace && state.traces.length > 1 && state.view !== "summary") {
       showSummary().catch(showError);
     }

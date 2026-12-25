@@ -1,0 +1,211 @@
+.tpu-view {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 12px;
+}
+
+.tpu-view h3 {
+  margin-top: 18px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 13.5px;
+}
+
+.tpu-view h4 {
+  margin: 16px 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+#tpu-files {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tpu-file {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tpu-file:hover {
+  background: var(--raised);
+}
+
+.tpu-file[aria-pressed="true"],
+#tpu-button[aria-pressed="true"] {
+  background: var(--accent-wash);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+#tpu-button[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
+.tpu-file span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.tpu-file-name {
+  font-weight: 600;
+}
+
+.tpu-file-target,
+.tpu-file-headline {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+#tpu-title {
+  overflow-wrap: anywhere;
+}
+
+.tpu-vmem p {
+  margin: 10px 0 0;
+}
+
+.tpu-vmem > .meter {
+  height: 10px;
+  border-radius: 5px;
+}
+
+.tpu-view .meter.over span {
+  background: var(--critical);
+}
+
+.tpu-buffers {
+  max-width: 520px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+
+.tpu-buffers li {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1.4fr;
+  gap: 8px;
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.tpu-buffers .num {
+  text-align: right;
+}
+
+.tpu-lines th:first-child {
+  width: 132px;
+}
+
+.tpu-lines td:first-child {
+  padding-left: 0;
+}
+
+.tpu-source {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tpu-view .ranking .where {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.tpu-settings th:nth-child(3) {
+  width: 76px;
+}
+
+.tpu-settings th:nth-child(2),
+.tpu-settings th:nth-child(4),
+.tpu-times th:nth-child(n + 2) {
+  width: 23%;
+}
+
+.tpu-best {
+  background: color-mix(in srgb, var(--good) 8%, transparent);
+}
+
+.tpu-rank {
+  display: inline-block;
+  min-width: 22px;
+  color: var(--muted);
+}
+
+.tpu-mark {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 7px;
+  border-radius: 999px;
+  color: var(--good-ink);
+  background: color-mix(in srgb, var(--good) 14%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tpu-row-note,
+.tpu-differs {
+  color: var(--warning-ink);
+}
+
+.tpu-row-note {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.tpu-failed {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+}
+
+.tpu-failed li,
+.tpu-failure {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.tpu-failed summary {
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+
+@media (max-width: 900px) {
+  .tpu-view {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .tpu-view .ranking td,
+  .tpu-view .ranking th {
+    padding-inline: 4px;
+  }
+  .tpu-view .ranking th {
+    white-space: normal;
+    vertical-align: bottom;
+  }
+  .tpu-lines th:first-child {
+    width: 104px;
+  }
+  .tpu-settings th:nth-child(3) {
+    width: 46px;
+  }
+  .tpu-mark {
+    margin-left: 0;
+  }
+}

@@ -21,7 +21,9 @@ import numpy as np
 from lanescope import __version__, kernel_names, kernel_times, summary, summary_text, trace_reports
 from lanescope.fixes import codegen, ranking
 from lanescope.fixes.layouts import Buffer, infer_buffer, lanes_inside
+from lanescope.gui import tpu_results
 from lanescope.nsight import validate
+from lanescope.text_view import plural, printable
 from lanescope.trace import Space, Trace, read_metadata
 
 STATIC = pathlib.Path(__file__).parent
@@ -37,6 +39,7 @@ MAX_LISTED = 500
 MAX_CACHED = 8
 MAX_BODY = 1 << 16
 SUGGESTIONS = 8
+SHOWN_SKIPPED = 5
 # The shared memory of current GPUs holds at most 228 KB per CTA, so a buffer that
 # ends above 1 MiB is a typing error, and its search would run for hours.
 MAX_BUFFER_END = 1 << 20
@@ -177,6 +180,10 @@ class Library:
                 | {"kernel_name": short}
             )
         return {"traces": traces, "truncated": bool(cut), "cut": cut}
+
+    def tpu_results(self) -> dict:
+        """Return the results of lanescope tpu under the roots, and the JSON files left out."""
+        return tpu_results.listing(self.roots, _root_labels([_base(root) for root in self.roots]))
 
     def _check_rows(self, summary_file: pathlib.Path | None) -> validate.CheckRows | None:
         """Return the rows of a GPU check, read again only when its summary or its traces change."""
@@ -488,6 +495,8 @@ def answer_get(library: Library, path: str, query: dict[str, str]) -> dict:
         return library.listing()
     if path == "/api/summary":
         return library.summary()
+    if path == "/api/tpu":
+        return library.tpu_results()
     route = TRACE_ROUTES.get(path)
     if route is None:
         raise NotFound(f"no route {path}")
@@ -577,7 +586,16 @@ def serve(
             f"port {port} is in use, perhaps by another lanescope gui. Start this one with "
             "another --port, such as --port 0 for any free port."
         ) from None
-    if not any(_trace_files(root) for root in server.library.roots):
+    has_traces = any(_trace_files(root) for root in server.library.roots)
+    tpu_files = None if has_traces else server.library.tpu_results()
+    skipped = tpu_files["skipped"] if tpu_files else []
+    for file in skipped[:SHOWN_SKIPPED]:
+        note = f"lanescope: skipped {printable(file['name'])}, since {file['reason']}"
+        print(note, file=sys.stderr, flush=True)
+    if len(skipped) > SHOWN_SKIPPED:
+        more = plural(len(skipped) - SHOWN_SKIPPED, "more JSON file")
+        print(f"lanescope: skipped {more} without a TPU result", file=sys.stderr, flush=True)
+    if tpu_files and not tpu_files["results"]:
         print(
             f"lanescope: found no trace files in {', '.join(str(path) for path in paths)}. "
             "lanescope record --out FOLDER -- ./my_app records a program, and "

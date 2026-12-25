@@ -231,6 +231,7 @@ def _compile(
             result = _compile_child(target, folder, request, (DUMP_OPTIONS,), timeout)
             result["seconds"] += static["seconds"]
         kernels = [] if result["error"] else compiler_dumps.read_dump(folder)
+        compiler_dumps.add_source_text(kernels)
     finally:
         # Each compile leaves tens of megabytes of compiler files.
         shutil.rmtree(folder, ignore_errors=True)

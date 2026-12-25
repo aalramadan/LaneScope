@@ -61,6 +61,7 @@ class SourceLine:
     instructions: int = 0
     bundles: int = 0
     opcodes: dict[str, int] = dataclasses.field(default_factory=dict)
+    text: str = ""
 
 
 @dataclasses.dataclass
@@ -177,6 +178,19 @@ def source_lines(text: str) -> tuple[list[SourceLine], int]:
                 line.bundles += 1
     ranked = sorted(lines.values(), key=lambda s: (-s.bundles, -s.instructions, s.path, s.line))
     return ranked, unplaced
+
+
+def add_source_text(kernels: list[KernelDump]) -> None:
+    """Fill in the text of each source line, which stays empty where its file cannot be read."""
+    files: dict[str, list[str]] = {}
+    for line in (line for kernel in kernels for line in kernel.lines):
+        if line.path not in files:
+            try:
+                files[line.path] = pathlib.Path(line.path).read_text(errors="replace").splitlines()
+            except OSError:
+                files[line.path] = []
+        if 0 < line.line <= len(files[line.path]):
+            line.text = files[line.path][line.line - 1].strip()
 
 
 def _kernel_files(folder: pathlib.Path) -> dict[str, dict[str, pathlib.Path]]:

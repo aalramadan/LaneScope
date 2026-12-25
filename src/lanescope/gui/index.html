@@ -6,6 +6,7 @@
     <title>LaneScope</title>
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/tpu-results.css" />
     <script type="module" src="/static/app.js"></script>
   </head>
   <body>
@@ -15,6 +16,7 @@
         <span>LaneScope</span>
       </div>
       <button id="summary-button" class="ghost-button" type="button" hidden>Summary</button>
+      <button id="tpu-button" class="ghost-button" type="button" hidden>TPU results</button>
       <label class="picker">
         <span class="visually-hidden">Trace file</span>
         <select id="trace-select" disabled></select>
@@ -37,7 +39,30 @@
         kernel with <code>lanescope record --out run1 -- ./my_app</code> and open the folder
         <code>run1</code>.
       </p>
+      <ul id="empty-skipped" class="summary-notes"></ul>
     </div>
+
+    <main id="tpu-view" class="tpu-view" hidden>
+      <section class="panel" aria-labelledby="tpu-files-title">
+        <header class="panel-head">
+          <h2 id="tpu-files-title">TPU results</h2>
+          <button id="traces-link" class="ghost-button" type="button" hidden>Open the CUDA traces</button>
+        </header>
+        <div class="panel-body">
+          <ul id="tpu-files"></ul>
+          <ul id="tpu-skipped" class="summary-notes"></ul>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="tpu-title">
+        <header class="panel-head">
+          <div>
+            <h2 id="tpu-title"></h2>
+            <p id="tpu-subtitle" class="subtitle"></p>
+          </div>
+        </header>
+        <div id="tpu-details" class="panel-body"></div>
+      </section>
+    </main>
 
     <main id="summary-view" class="summary-view" hidden>
       <section class="panel" aria-labelledby="summary-title">

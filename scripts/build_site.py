@@ -28,8 +28,10 @@ ASSETS = (
     "theme.js",
     "tooltip.js",
     "topbar.js",
+    "tpu-results.js",
     "whatif.js",
     "style.css",
+    "tpu-results.css",
     "icon.svg",
 )
 STATUS = (

@@ -102,3 +102,17 @@ def test_a_buffer_of_an_unknown_element_type_has_no_count_of_blocks():
 
 def test_a_folder_without_compiler_files_yields_no_kernel(tmp_path):
     assert compiler_dumps.read_dump(tmp_path) == []
+
+
+def test_each_source_line_keeps_its_text_where_its_file_can_be_read(tmp_path):
+    source = tmp_path / "kernel.py"
+    source.write_text("def kernel(x):\n    return x + 1\n")
+    lines = [
+        compiler_dumps.SourceLine(str(source), 2),
+        compiler_dumps.SourceLine(str(source), 3),
+        compiler_dumps.SourceLine(str(tmp_path / "missing.py"), 1),
+    ]
+
+    compiler_dumps.add_source_text([compiler_dumps.KernelDump("kernel.1", lines=lines)])
+
+    assert [line.text for line in lines] == ["return x + 1", "", ""]

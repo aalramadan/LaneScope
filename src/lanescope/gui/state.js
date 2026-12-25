@@ -6,6 +6,8 @@ export const state = {
   summaryUnit: "wavefronts",
   summaryUnitChosen: false,
   traces: [],
+  // The results of lanescope tpu under the page, null until the server listed them.
+  tpu: null,
   traceId: null,
   overview: null,
   filter: "all",

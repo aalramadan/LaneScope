@@ -5,6 +5,7 @@ export function readHash() {
   const row = params.get("row");
   return {
     trace: params.get("trace"),
+    tpu: params.get("tpu"),
     pc: params.get("pc"),
     space: params.get("space"),
     row: row === null ? null : Number(row),
@@ -23,6 +24,15 @@ export function writeHash() {
 
 export function writeTraceHash(id, { push = false } = {}) {
   const hash = `#${new URLSearchParams({ trace: id })}`;
+  if (push) {
+    history.pushState(null, "", hash);
+  } else {
+    history.replaceState(null, "", hash);
+  }
+}
+
+export function writeTpuHash(id, { push = false } = {}) {
+  const hash = `#${new URLSearchParams({ tpu: id })}`;
   if (push) {
     history.pushState(null, "", hash);
   } else {

@@ -1,4 +1,4 @@
-import { clearHash, readHash, writeTraceHash } from "./address.js";
+import { clearHash, readHash, writeTpuHash, writeTraceHash } from "./address.js";
 import { getJSON } from "./api.js";
 import { hideError, showError } from "./banner.js";
 import { $ } from "./dom.js";
@@ -10,6 +10,7 @@ import { latest, newSelection, state } from "./state.js";
 import { abortSuggestions } from "./suggestions.js";
 import { renderProgress, renderSummary } from "./summary.js";
 import { renderHeader, renderTraceSelect, showInPicker } from "./topbar.js";
+import { renderTpuResults, skippedNotes } from "./tpu-results.js";
 
 // While the server adds up the traces, the page asks for its progress this often.
 const SUMMARY_POLL = 400;
@@ -23,7 +24,20 @@ let summaryRequests = 0;
 export async function loadTraces() {
   const listing = await getJSON("/api/traces");
   state.traces = listing.traces;
+  const listed = loadTpuResults();
   if (state.traces.length === 0) {
+    await listed;
+    if (state.tpu.results.length) {
+      showTpuResults({ id: readHash().tpu });
+      return;
+    }
+    $("empty-skipped").replaceChildren(
+      ...skippedNotes(state.tpu).map((text) => {
+        const item = document.createElement("li");
+        item.textContent = text;
+        return item;
+      }),
+    );
     const info = await getJSON("/api/info");
     $("empty-roots").textContent = `The page looks under ${info.roots.join(", ")}.`;
     $("empty-state").hidden = false;
@@ -33,6 +47,14 @@ export async function loadTraces() {
   $("summary-button").hidden = state.traces.length < 2;
   const wanted = readHash();
   let failed = false;
+  if (wanted.tpu) {
+    await listed;
+    if (state.tpu.results.length) {
+      showTpuResults({ id: wanted.tpu });
+      return;
+    }
+  }
+  listed.catch(showError);
   if (wanted.trace) {
     try {
       await openTrace(wanted.trace, wanted);
@@ -42,12 +64,70 @@ export async function loadTraces() {
       failed = true;
     }
   }
-  // A page of many launches opens on their summary, and a page of one launch on that launch.
+  await openStart({ keepError: failed });
+}
+
+// A page of many launches opens on their summary, and a page of one launch on that launch.
+export async function openStart(options = {}) {
   if (state.traces.length > 1) {
-    await showSummary({ keepError: failed });
+    await showSummary(options);
   } else {
     await openTrace(state.traces[0].id);
   }
+}
+
+async function loadTpuResults() {
+  state.tpu = await getJSON("/api/tpu");
+  const found = state.tpu.results.length > 0;
+  $("tpu-button").hidden = !found;
+  $("traces-link").hidden = state.traces.length === 0;
+  if (!found) {
+    for (const note of skippedNotes(state.tpu)) {
+      console.info(note);
+    }
+  }
+}
+
+// Opening the results gives them an entry of their own in the history. A choice between them
+// changes that entry only.
+export function showTpuResults({ id = null, push = false } = {}) {
+  hideError();
+  leaveTrace("Choose a CUDA trace");
+  $("trace-select").closest("label").hidden = state.traces.length === 0;
+  latest.summary.abort();
+  state.view = "tpu";
+  $("summary-view").hidden = true;
+  $("summary-button").setAttribute("aria-pressed", "false");
+  $("tpu-view").hidden = false;
+  $("tpu-button").setAttribute("aria-pressed", "true");
+  const chosen = state.tpu.results.find((result) => result.id === id) ?? state.tpu.results[0];
+  document.title = `${chosen.name} - LaneScope`;
+  writeTpuHash(chosen.id, { push: push && !readHash().tpu });
+  renderTpuResults(state.tpu, chosen.id, (other) => showTpuResults({ id: other }));
+}
+
+function hideTpuResults() {
+  $("tpu-view").hidden = true;
+  $("tpu-button").setAttribute("aria-pressed", "false");
+}
+
+// End the requests of the trace on screen and clear what the page shows of it. The picker
+// then names no trace and shows the given text.
+function leaveTrace(pickerText) {
+  newSelection();
+  latest.trace.abort();
+  abortSuggestions();
+  traceRequests += 1;
+  state.traceId = null;
+  $("layout").hidden = true;
+  const select = $("trace-select");
+  select.value = "";
+  if (select.selectedOptions.length) {
+    select.selectedOptions[0].textContent = pickerText;
+  }
+  $("kernel-info").replaceChildren();
+  $("launch-info").hidden = true;
+  $("totals").replaceChildren();
 }
 
 // The summary ranks the lines of every trace under the page by their extra passes. A summary
@@ -57,19 +137,11 @@ export async function showSummary({ push = false, keepError = false } = {}) {
   if (!keepError) {
     hideError();
   }
-  newSelection();
-  latest.trace.abort();
-  abortSuggestions();
-  traceRequests += 1;
+  leaveTrace("Summary of every launch");
+  hideTpuResults();
   state.view = "summary";
-  state.traceId = null;
-  $("layout").hidden = true;
   $("summary-view").hidden = false;
   $("summary-button").setAttribute("aria-pressed", "true");
-  $("trace-select").value = "";
-  $("kernel-info").replaceChildren();
-  $("launch-info").hidden = true;
-  $("totals").replaceChildren();
   document.title = "Summary - LaneScope";
   clearHash({ push });
   if (state.summary) {
@@ -123,15 +195,16 @@ export async function openTrace(id, wanted = {}) {
   if (request !== traceRequests) {
     return;
   }
-  // A launch opened from the summary gets an entry of its own in the history, and Back
-  // returns to the summary. A launch that Back or Forward reaches keeps its entry.
-  if (state.view === "summary" && !location.hash) {
+  // A launch opened from the summary or the TPU results gets an entry of its own in the
+  // history, and Back returns there. A launch that Back or Forward reaches keeps its entry.
+  if (["summary", "tpu"].includes(state.view) && !readHash().trace) {
     writeTraceHash(id, { push: true });
   }
   // Only a trace that loaded ends the selection of the trace on screen.
   newSelection();
   abortSuggestions();
   latest.summary.abort();
+  hideTpuResults();
   state.view = "trace";
   $("summary-view").hidden = true;
   $("summary-button").setAttribute("aria-pressed", "false");

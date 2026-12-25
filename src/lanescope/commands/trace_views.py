@@ -65,6 +65,12 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
         help="rank the extra sectors of global memory in place of the passes of shared memory",
     )
     summing.add_argument(
+        "--kernel",
+        default="",
+        metavar="TEXT",
+        help="add up only the kernels whose name holds this text, in its C++ or its mangled form",
+    )
+    summing.add_argument(
         "--limit",
         type=argument_types.positive_count,
         default=10,
@@ -256,7 +262,7 @@ def _summary(args: argparse.Namespace) -> int:
     if not paths:
         raise ValueError(summary_text.no_trace_files(*args.paths))
     facts = _read_facts(paths)
-    data = summary.summarize_files(paths, facts, by_template=not args.instances)
+    data = summary.summarize_files(paths, facts, by_template=not args.instances, kernel=args.kernel)
     if not data["traces"]:
         raise ValueError(summary_text.no_readable_trace(data))
     _print_summary(args, data)
@@ -299,7 +305,9 @@ def _summarize_reports(args: argparse.Namespace, reports: list[pathlib.Path]) ->
     for path in reports:
         found.setdefault(path.resolve(), path)
     paths = list(found.values())
-    data = report_summary.summarize_reports(paths, _unit(args), by_template=not args.instances)
+    data = report_summary.summarize_reports(
+        paths, _unit(args), by_template=not args.instances, kernel=args.kernel
+    )
     _print_summary(args, data)
     _print_notes(args, data)
     for note in report_summary.without_counters_notes(data):

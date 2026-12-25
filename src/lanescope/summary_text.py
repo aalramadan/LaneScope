@@ -121,12 +121,15 @@ def summary_view(data: dict, unit: str, limit: int, order: str, full_names: bool
     templates = len({(kernel["run"], kernel["template"]) for kernel in kernels})
     grouped = f" in {plural(templates, 'template')}" if templates < instances else ""
     measured = f", measured by {data['measured_by']}" if "measured_by" in data else ""
+    text = data.get("name_holds")
+    named = (" with ", Code(text), " in the name") if text else ()
     view = View(
         [
             (
                 *(_listed([Code(run) for run in data["runs"]]) or ("no run",)),
-                f": {plural(data['traces'], 'launch')} of {plural(instances, 'kernel')}{grouped}"
-                f"{measured}",
+                f": {plural(data['traces'], 'launch')} of {plural(instances, 'kernel')}{grouped}",
+                *named,
+                measured,
             )
         ]
     )

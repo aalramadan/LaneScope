@@ -982,6 +982,29 @@ def test_summary_ranks_the_kernels_and_lines_of_a_recording(recording, capsys):
     assert f"lanescope suggest {recording / 'trace-0.npz'} --pc 0x120 ranks its fixes" in out
 
 
+def test_summary_of_a_named_kernel_adds_up_only_its_launches(recording, capsys):
+    assert main(["summary", str(recording), "--kernel", "hist"]) == 0
+    out = capsys.readouterr().out
+    assert f"{recording}: 1 launch of 1 kernel with hist in the name" in out
+    assert "transpose" not in out
+
+
+def test_summary_of_a_kernel_name_that_no_launch_holds_lists_the_kernels(recording, capsys):
+    assert main(["summary", str(recording), "--kernel", "gemm"]) == 2
+    err = capsys.readouterr().err
+    assert (
+        "no kernel name holds 'gemm'. The launches run kernels such as transpose, histogram" in err
+    )
+
+
+def test_summary_of_a_named_kernel_keeps_the_time_of_its_kernel(recording, capsys):
+    write_times(recording, 1, transpose=[1_000], histogram=[5_000])
+    assert main(["summary", str(recording), "--kernel", "transpose", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [kernel["time_ns"] for kernel in data["kernels"]] == [1000]
+    assert data["partial_times"] == []
+
+
 def test_summary_json_gives_the_whole_summary_for_tools(recording, capsys):
     assert main(["summary", str(recording), "--json"]) == 0
     data = json.loads(capsys.readouterr().out)

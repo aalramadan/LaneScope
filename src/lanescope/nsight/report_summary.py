@@ -23,14 +23,17 @@ RECORDED_KERNELS = 3
 
 
 def summarize_reports(
-    paths: Sequence[pathlib.Path], unit: str = "wavefronts", by_template: bool = True
+    paths: Sequence[pathlib.Path],
+    unit: str = "wavefronts",
+    by_template: bool = True,
+    kernel: str = "",
 ) -> dict:
     """Return the summary of the launches in reports of Nsight Compute, as summarize gives it.
 
     Each report is a run, and the id of a launch is its report with its number from 0, such
     as app.ncu-rep#3. `without_counters` names the reports with launches that hold no counts
     of `unit`, which the summary leaves out, and `record_commands` gives the commands that
-    record the worst kernels.
+    record the worst kernels. `kernel` keeps only the kernels whose name holds this text.
     """
     without_counters: list[dict] = []
 
@@ -53,7 +56,8 @@ def summarize_reports(
                     {"report": str(path), "launches": launches, "missing": missing}
                 )
 
-    data = summary.summarize(items(), by_template=by_template)
+    kept = summary.of_named_kernels(items(), kernel) if kernel else items()
+    data = summary.summarize(kept, by_template=by_template)
     if not data["traces"]:
         memory, noun, _ = UNITS[unit]
         raise ValueError(
@@ -61,6 +65,7 @@ def summarize_reports(
             f"no {noun} of {memory.lower()} per instruction. {_collection_advice()}"
         )
     return data | {
+        "name_holds": kernel,
         "measured_by": MEASURED_BY,
         "without_counters": without_counters,
         "record_commands": _record_commands(data["kernels"], unit),

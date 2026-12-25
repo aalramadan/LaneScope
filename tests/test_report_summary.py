@@ -124,6 +124,13 @@ def app(reports):
     )
 
 
+def test_a_report_adds_up_one_named_kernel_on_request(app):
+    data = report_summary.summarize_reports([app], kernel="hist")
+    assert [kernel["name"] for kernel in data["kernels"]] == ["histogram"]
+    with pytest.raises(ValueError, match="no kernel name holds 'gemm'"):
+        report_summary.summarize_reports([app], kernel="gemm")
+
+
 needs_demangler = pytest.mark.skipif(
     kernel_names.demangler() is None, reason="a C++ demangler is needed"
 )
@@ -308,7 +315,7 @@ def test_a_report_without_line_tables_ranks_its_instructions_by_their_pc(reports
     assert main(["summary", str(path)]) == 0
     captured = capsys.readouterr()
     assert "pc 0x90 load" in captured.out
-    assert "No source lines in 1 of 1 launch. Build the program with -lineinfo" in captured.err
+    assert "No source lines in 1 of 1 launch. For kernels that you build, -lineinfo" in captured.err
 
 
 TOOLS = toolchain.find_toolchain()

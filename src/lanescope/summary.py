@@ -42,6 +42,8 @@ MAX_WORKERS = 8
 WINDOW_PER_WORKER = 4
 # A summary names this many of its files without a trace, with the reason of each.
 NAMED_UNREADABLE = 3
+# An error about a kernel name lists this many of the kernels it could mean.
+NAMED_KERNELS = 5
 DIGITS = re.compile(r"(\d+)")
 # The flags of a line whose counts rest on a guess, one per kind of guess.
 ESTIMATE_FLAGS = ("guessed_zero_fill", "without_opcode_rules")
@@ -470,11 +472,32 @@ def summarize(
     }
 
 
+def of_named_kernels(
+    items: Iterable[tuple[str, str, TraceFacts | None]], text: str
+) -> list[tuple[str, str, TraceFacts | None]]:
+    """Return the items of the kernels whose name holds a text, in its C++ or its mangled form.
+
+    An item without facts stays, since a summary counts the files without a trace.
+    """
+    items = list(items)
+    found = kernel_names.readable(facts.kernel for _, _, facts in items if facts is not None)
+    held = {kernel for kernel, name in found.items() if text in kernel or text in name}
+    if found and not held:
+        names = [kernel_names.short_name(name) for name in dict.fromkeys(found.values())]
+        more = f" and {len(names) - NAMED_KERNELS:,} more" if len(names) > NAMED_KERNELS else ""
+        raise ValueError(
+            f"no kernel name holds {text!r}. The launches run kernels such as "
+            f"{', '.join(names[:NAMED_KERNELS])}{more}"
+        )
+    return [item for item in items if item[2] is None or item[2].kernel in held]
+
+
 def summarize_files(
     paths: Sequence[pathlib.Path],
     facts: Iterable[TraceFacts | None],
     by_template: bool = True,
     run: pathlib.Path | None = None,
+    kernel: str = "",
 ) -> dict:
     """Return the summary of trace files with the kernel times of their runs.
 
@@ -482,6 +505,7 @@ def summarize_files(
     trace file for all of them. A run takes the kernel times of its folder only when the
     summary holds the whole run, and partial_times names the others. untimed names the
     whole runs without kernel times, and unreadable_files the first files without a trace.
+    `kernel` keeps only the launches of the kernels whose name holds this text.
     """
     runs = [run or run_of(path) for path in paths]
     names = [str(found_run) for found_run in runs]
@@ -496,9 +520,8 @@ def summarize_files(
                 unreadable.append(path)
             yield str(path), name, found
 
-    data = summarize(
-        items(), by_template=by_template, times=times, unreadable_times=unreadable_times
-    )
+    kept = of_named_kernels(items(), kernel) if kernel else items()
+    data = summarize(kept, by_template=by_template, times=times, unreadable_times=unreadable_times)
     unread = {entry["run"] for entry in unreadable_times}
     untimed = [
         {
@@ -510,6 +533,7 @@ def summarize_files(
         if name not in times and name not in unread and name in data["runs"]
     ]
     return data | {
+        "name_holds": kernel,
         "unreadable_files": [
             {"file": str(path), "reason": unreadable_reason(path)} for path in unreadable
         ],

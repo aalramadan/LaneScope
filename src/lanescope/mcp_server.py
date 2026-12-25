@@ -287,10 +287,11 @@ def suggest(
     )
 
 
-def summary(recording_path: str, limit: int = 20) -> dict:
+def summary(recording_path: str, limit: int = 20, kernel: str = "") -> dict:
     """Rank the kernel templates and source lines of a recording by extra wavefronts and sectors.
 
-    Give the folder of a recording or a trace file. Each entry of kernels is one template,
+    Give the folder of a recording or a trace file. With kernel, the answer adds up only the
+    kernels whose name holds this text. Each entry of kernels is one template,
     such as cub::DeviceMergeSortBlockSortKernel, and lists its kernel instances in
     instances. A source line adds up over the instances of its template. The answer keeps
     the worst lines of each unit up to the limit. Each line names the trace and the PC that
@@ -326,7 +327,7 @@ def summary(recording_path: str, limit: int = 20) -> dict:
     paths = trace_files(root, MAX_TRACES)
     if not paths:
         raise ValueError(no_trace_files(recording_path))
-    data = summarize_files(paths, read_many(paths))
+    data = summarize_files(paths, read_many(paths), kernel=kernel)
     kept = [
         line for unit in UNITS for line in [x for x in data["lines"] if x["unit"] == unit][:limit]
     ]

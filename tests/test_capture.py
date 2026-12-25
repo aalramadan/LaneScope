@@ -442,8 +442,19 @@ def test_import_gives_the_facts_of_each_trace_that_its_report_needs(tmp_path):
     assert imported.trace == tmp_path / "trace-0.npz"
     assert imported.launch == tmp_path / "launch-0.json"
     assert imported.facts == capture.TraceFacts(
-        listing=False, lines=False, records=1, dropped=5, grid=(4, 2, 1)
+        listing=False,
+        lines=False,
+        records=1,
+        dropped=5,
+        grid=(4, 2, 1),
+        shape=(None, None, "k", (4, 2, 1), (32, 1, 1)),
     )
+
+
+def test_a_launch_counts_as_recorded_later_when_a_whole_launch_of_its_shape_follows():
+    launches = [("a", 0, 0), ("a", 1, 7), ("b", 2, 7), ("a", 3, 7), ("a", 4, 0), ("a", 5, 7)]
+    found = capture.recorded_later([((shape,), at, lost) for shape, at, lost in launches])
+    assert found == [False, True, False, True, False, False]
 
 
 def test_import_warns_about_accesses_of_widths_without_a_rule_and_names_them(tmp_path):
@@ -682,6 +693,12 @@ def test_record_removes_the_process_folders_of_an_earlier_recording(tmp_path):
     assert sorted(path.name for path in tmp_path.iterdir()) == []
 
 
+def test_environment_passes_the_largest_capacity_that_the_host_can_pin(tmp_path):
+    build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
+    env = capture.environment(build, tmp_path, base={})
+    assert env["LANESCOPE_LARGEST_CAPACITY"] == str(capture.largest_capacity())
+
+
 def test_environment_passes_the_launch_limit_only_when_set(tmp_path):
     build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
     assert "LANESCOPE_LAUNCHES" not in capture.environment(build, tmp_path, base={})
@@ -704,12 +721,17 @@ needs_gpu = pytest.mark.skipif(
 )
 
 
+def local_arch():
+    driver = Driver()
+    try:
+        return driver.arch()
+    finally:
+        driver.close()
+
+
 def record_script(tmp_path, text, arch=None, **settings):
     """Run a launch script under a new recorder and return its traces and their folder."""
-    driver = Driver()
-    arch = arch or driver.arch()
-    driver.close()
-    build = build_recorder(tmp_path / "build", arch, TOOLS)
+    build = build_recorder(tmp_path / "build", arch or local_arch(), TOOLS)
     script = tmp_path / "launch.py"
     script.write_text(text)
     out_dir = tmp_path / "record"
@@ -1692,6 +1714,97 @@ def test_recorder_counts_the_accesses_past_the_capacity_as_dropped(tmp_path):
     assert [(len(trace), trace.metadata["dropped"]) for trace in traces] == [(2, taken - 2)]
 
 
+# Each launch waits for the one before it. The last runs the first kernel on two blocks.
+LAUNCHES_PAST_THE_CAPACITY = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernels = {name: count_kernel(driver, name) for name in ("scale_rows", "other_rows")}
+out = driver.alloc(4 * 128)
+turns = [("scale_rows", 100), ("scale_rows", 100), ("other_rows", 100), ("scale_rows", 150),
+         ("scale_rows", 150), ("scale_rows", 1), ("other_rows", 100)]
+for name, iters in turns:
+    launch(driver, kernels[name], out, iters)
+    driver._call_driver_function("cuCtxSynchronize")
+arguments = _pointers([ctypes.c_uint64(out), ctypes.c_int32(100)])
+driver._call_driver_function(
+    "cuLaunchKernel", kernels["scale_rows"], 2, 1, 1, 64, 1, 1, 0, None, arguments, None
+)
+driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+def buffer_uses(out_dir):
+    """Return the capacity, the kept records, and the dropped ones of each launch."""
+    launches = [json.loads(path.read_text()) for path in capture.launch_files(out_dir)]
+    return [(info["capacity"], info["records"], info["dropped"]) for info in launches]
+
+
+@needs_gpu
+def test_a_launch_after_an_overflow_gets_a_buffer_for_every_access_of_its_kernel_and_shape(
+    tmp_path,
+):
+    traces, out_dir = record_script(tmp_path, LAUNCHES_PAST_THE_CAPACITY, capacity=20)
+    assert (count_records(100), count_records(150)) == (204, 304)
+    assert buffer_uses(out_dir) == [
+        (20, 20, 184),
+        (204, 204, 0),
+        (20, 20, 184),
+        (204, 204, 100),
+        (304, 304, 0),
+        (304, count_records(1), 0),
+        (204, 204, 0),
+        (20, 20, 2 * 204 - 20),
+    ]
+    assert record_counts(traces) == [20, 204, 20, 204, 304, 6, 204, 20]
+    assert recording_manifest(out_dir)["capacity"] == 20
+
+
+@needs_gpu
+def test_a_kernel_with_more_accesses_than_the_largest_capacity_keeps_the_first_size(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(capture, "largest_capacity", lambda: 250)
+    _, out_dir = record_script(tmp_path, LAUNCHES_PAST_THE_CAPACITY, capacity=20)
+    assert buffer_uses(out_dir)[3:6] == [(204, 204, 100), (20, 20, 284), (20, 6, 0)]
+
+
+# The second launches of the three kernels take 1.09 GB of records together, more than the
+# 1 GiB that the recorder pins at most, and none waits for the one before it.
+THREE_LARGE_KERNELS = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+kernels = [count_kernel(driver, name) for name in ("first", "second", "third")]
+out = driver.alloc(4 * 64)
+for _ in range(2):
+    for kernel, iters in zip(kernels, (600_000, 650_000, 700_000)):
+        launch(driver, kernel, out, iters)
+    driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_the_larger_buffers_of_several_kernels_stay_within_the_pinned_limit_together(tmp_path):
+    build = build_recorder(tmp_path / "build", local_arch(), TOOLS)
+    script = tmp_path / "launch.py"
+    script.write_text(THREE_LARGE_KERNELS)
+    out_dir = tmp_path / "record"
+    command = [sys.executable, str(script)]
+    assert capture.record_command(command, build, out_dir, capacity=1000) == 0
+    needs = [count_records(iters) for iters in (600_000, 650_000, 700_000)]
+    uses = [(1000, 1000, need - 1000) for need in needs] + [(need, need, 0) for need in needs]
+    assert buffer_uses(out_dir) == uses
+    (process,) = out_dir.glob("process-*/process.json")
+    assert json.loads(process.read_text())["most_pinned_bytes"] <= 1 << 30
+    for records in out_dir.glob("process-*/launch-*.bin"):
+        records.unlink()
+
+
 # The program ends after an event synchronization and keeps its context, as a program of the
 # CUDA runtime does at exit.
 EVENT_SYNCHRONIZED_LAUNCHES = (
@@ -1717,10 +1830,7 @@ def record_within(tmp_path, text, seconds, **settings):
 
     Returns the traces, their folder, and the finished script, whose output the test reads.
     """
-    driver = Driver()
-    arch = driver.arch()
-    driver.close()
-    build = build_recorder(tmp_path / "build", arch, TOOLS)
+    build = build_recorder(tmp_path / "build", local_arch(), TOOLS)
     script = tmp_path / "launch.py"
     script.write_text(text)
     out_dir = tmp_path / "record"

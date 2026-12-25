@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,11 @@ constexpr auto kStallTime = std::chrono::seconds(2);
 constexpr auto kLongestWait = std::chrono::seconds(30);
 // How long a launch waits for earlier launches to finish and leave room for its buffer.
 constexpr auto kRoomWait = std::chrono::seconds(10);
+// The most records of one launch, which the size of a record keeps far below the counts of u32.
+constexpr u64 kMostRecords = u64{1} << 26;
+// The import of a launch takes up to this many times the memory of its records. A buffer larger
+// than the first size therefore takes at most this part of the memory that is available.
+constexpr size_t kImportCopies = 5;
 // The manifest names at most this many of the kernels that the program launched.
 constexpr size_t kListedKernels = 100;
 // Without a launch limit, a process that has saved this many launches gets a warning.
@@ -105,6 +112,8 @@ struct Settings {
     std::string out_dir;
     std::string patches;
     u32 capacity = 1u << 18;
+    // The most records that a launch after an overflow may get.
+    u64 largest_capacity = 0;
     u64 cta_first = 0;
     u64 cta_count = 64;
     std::string kernel_filter;
@@ -121,10 +130,17 @@ struct Settings {
         }
         if (const char* value = std::getenv("LANESCOPE_CAPACITY")) {
             u64 capacity = 0;
-            if (ParseCount(value, &capacity) && capacity >= 1 && capacity <= (u64{1} << 26)) {
+            if (ParseCount(value, &capacity) && capacity >= 1 && capacity <= kMostRecords) {
                 settings.capacity = static_cast<u32>(capacity);
             } else {
                 Warn("LANESCOPE_CAPACITY needs a count from 1 to 2^26, keeping the default");
+            }
+        }
+        if (const char* value = std::getenv("LANESCOPE_LARGEST_CAPACITY")) {
+            if (ParseCount(value, &settings.largest_capacity)) {
+                settings.largest_capacity = std::min(settings.largest_capacity, kMostRecords);
+            } else {
+                Warn("LANESCOPE_LARGEST_CAPACITY needs a count, keeping every buffer at its first size");
             }
         }
         if (const char* value = std::getenv("LANESCOPE_CTAS")) {
@@ -153,11 +169,11 @@ struct Settings {
         }
         return settings;
     }
-
-    size_t SlotBytes() const {
-        return sizeof(LaunchHeader) + sizeof(Counters) + static_cast<size_t>(capacity) * sizeof(Record);
-    }
 };
+
+size_t SlotBytes(u32 capacity) {
+    return sizeof(LaunchHeader) + sizeof(Counters) + static_cast<size_t>(capacity) * sizeof(Record);
+}
 
 // The pinned host memory of one launch, which holds a copy of its header, its counters, and
 // its records, with the device header that points the patches at them. A saved launch gives
@@ -166,6 +182,7 @@ struct Settings {
 struct Slot {
     void* host = nullptr;
     void* device_header = nullptr;
+    u32 capacity = 0;
     size_t bytes = 0;
 
     Counters* counters() const {
@@ -173,6 +190,9 @@ struct Slot {
     }
     Record* records() const { return reinterpret_cast<Record*>(counters() + 1); }
 };
+
+// The module, the kernel, the grid, and the block that launches with alike accesses share.
+using LaunchShape = std::tuple<CUmodule, std::string, std::array<u32, 6>>;
 
 // One recorded launch whose records wait until it has finished.
 struct PendingLaunch {
@@ -202,6 +222,12 @@ struct PendingLaunch {
     Slot slot;
     size_t pinned_limit = 0;
     u64 threads = 0;
+    // The accesses that the launch made, known once its files are written.
+    u64 accesses = 0;
+
+    LaunchShape Shape() const {
+        return {module, kernel, {grid[0], grid[1], grid[2], block[0], block[1], block[2]}};
+    }
 };
 
 // The kernel nodes that one thread has launched since the start of its latest graph launch.
@@ -549,7 +575,7 @@ public:
             Abandon(in_context, "context");
             auto found = free_slots_.find(context);
             if (found != free_slots_.end()) {
-                for (const Slot& slot : found->second) {
+                for (const auto& [capacity, slot] : found->second) {
                     free_bytes_ -= slot.bytes;
                     freed.emplace_back(context, slot);
                 }
@@ -728,6 +754,9 @@ private:
         for (auto entry = ended_functions_.begin(); entry != ended_functions_.end();) {
             entry = entry->second == module ? ended_functions_.erase(entry) : std::next(entry);
         }
+        for (auto entry = needed_records_.begin(); entry != needed_records_.end();) {
+            entry = std::get<0>(entry->first) == module ? needed_records_.erase(entry) : std::next(entry);
+        }
     }
 
     // Takes the patches off a module that no launch needs. Called without the locks.
@@ -857,10 +886,18 @@ private:
     // under the lock again.
     Admission Admit(const Sanitizer_LaunchData& data, CUcontext queue_context, Sanitizer_StreamHandle queue_stream,
                     size_t limit) {
-        const std::string kernel = data.functionName ? data.functionName : "";
-        const size_t bytes = settings_.SlotBytes();
+        PendingLaunch launch;
+        launch.kernel = data.functionName ? data.functionName : "";
+        launch.module = data.module;
+        launch.grid[0] = data.gridDim_x;
+        launch.grid[1] = data.gridDim_y;
+        launch.grid[2] = data.gridDim_z;
+        launch.block[0] = data.blockDim_x;
+        launch.block[1] = data.blockDim_y;
+        launch.block[2] = data.blockDim_z;
+        const std::string& kernel = launch.kernel;
         const u64 ctas = static_cast<u64>(data.gridDim_x) * data.gridDim_y * data.gridDim_z;
-        Slot slot;
+        Slot& slot = launch.slot;
         std::string device_facts;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -897,47 +934,29 @@ private:
             }
             pinned_limit_ = limit;
             SaveFinished(lock, data.context);
-            if (!WaitForRoom(lock, data.device, bytes, limit)) {
-                ++counts_.memory_limit;
+            const u32 capacity = WantedCapacity(launch.Shape());
+            SlotResult result = TakeSlot(lock, data, capacity, limit, &slot);
+            if (result != SlotResult::kTaken && capacity > settings_.capacity) {
+                result = TakeSlot(lock, data, settings_.capacity, limit, &slot);
+            }
+            if (result != SlotResult::kTaken) {
+                ++(result == SlotResult::kNoRoom ? counts_.memory_limit : counts_.allocation_failed);
                 return {};
             }
-            auto& kept = free_slots_[data.context];
-            if (!kept.empty()) {
-                slot = kept.back();
-                kept.pop_back();
-                free_bytes_ -= slot.bytes;
-            } else if (!allocation_error_.empty()) {
-                // One failed allocation stops the others, since each would fail and warn as well.
-                ++counts_.allocation_failed;
-                return {};
-            }
-            pending_bytes_[data.device] += bytes;
             auto facts = device_facts_.find(data.device);
             if (facts != device_facts_.end()) {
                 device_facts = facts->second;
             }
-        }
-        std::string error;
-        if (slot.host == nullptr && !PinSlot(data.context, bytes, &slot, &error)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending_bytes_[data.device] -= bytes;
-            ++counts_.allocation_failed;
-            if (allocation_error_.empty()) {
-                allocation_error_ = error;
-            }
-            return {};
         }
         // The copy runs before the launch on its stream, and the pinned source never changes.
         if (!SanitizerSucceeded(sanitizerMemcpyHostToDeviceAsync(slot.device_header, slot.host, sizeof(LaunchHeader),
                                                                  data.hStream),
                                 "copying the buffer header")) {
             std::lock_guard<std::mutex> lock(mutex_);
-            pending_bytes_[data.device] -= bytes;
+            pending_bytes_[data.device] -= slot.bytes;
             KeepSlot(data.context, slot);
             return {};
         }
-        PendingLaunch launch;
-        launch.kernel = kernel;
         SanitizerSucceeded(sanitizerGetFunctionPcAndSize(data.module, data.functionName, &launch.function_pc,
                                                          &launch.function_size),
                            "finding the start PC of " + kernel);
@@ -946,12 +965,6 @@ private:
             device_facts = ", \"arch\": \"" + lanescope::ArchName(data.device) +
                            "\", \"device\": " + lanescope::DeviceLimitsJson(data.device);
         }
-        launch.grid[0] = data.gridDim_x;
-        launch.grid[1] = data.gridDim_y;
-        launch.grid[2] = data.gridDim_z;
-        launch.block[0] = data.blockDim_x;
-        launch.block[1] = data.blockDim_y;
-        launch.block[2] = data.blockDim_z;
         launch.cluster[0] = data.clusterDim_x;
         launch.cluster[1] = data.clusterDim_y;
         launch.cluster[2] = data.clusterDim_z;
@@ -960,13 +973,11 @@ private:
                                                    data.blockDim_x * data.blockDim_y * data.blockDim_z) +
                        device_facts;
         launch.context = data.context;
-        launch.module = data.module;
         launch.device = data.device;
         launch.queue = {queue_context, queue_stream};
         launch.stream = data.hStream;
         launch.driver_stream = data.stream;
         launch.thread = std::this_thread::get_id();
-        launch.slot = slot;
         launch.pinned_limit = limit;
         launch.threads = ctas * data.blockDim_x * data.blockDim_y * data.blockDim_z;
         std::lock_guard<std::mutex> lock(mutex_);
@@ -974,16 +985,93 @@ private:
             device_facts_.emplace(data.device, device_facts);
         }
         if (ended_) {
-            pending_bytes_[data.device] -= bytes;
+            pending_bytes_[data.device] -= slot.bytes;
             KeepSlot(data.context, slot);
             return {};
         }
         auto module = modules_.find(data.module);
         launch.module_index = module != modules_.end() ? module->second : -1;
         launch.index = next_launch_++;
-        const u64 index = launch.index;
-        launches_.emplace(index, std::move(launch));
-        return {slot.device_header, index};
+        const Admission admission{slot.device_header, launch.index};
+        launches_.emplace(admission.index, std::move(launch));
+        return admission;
+    }
+
+    enum class SlotResult { kTaken, kNoRoom, kNoMemory };
+
+    // Returns the records that a launch needs once an earlier one of its shape has overflowed, or
+    // the first size. The caller holds mutex_.
+    u32 WantedCapacity(const LaunchShape& shape) const {
+        const auto needed = needed_records_.find(shape);
+        const bool grows = needed != needed_records_.end() && needed->second <= largest_capacity_;
+        return grows ? std::max(settings_.capacity, static_cast<u32>(needed->second)) : settings_.capacity;
+    }
+
+    // Gives a launch a kept slot or a new one, whose bytes count as pending. The lock opens while
+    // it waits for room and while it pins, and it returns with the lock held.
+    SlotResult TakeSlot(std::unique_lock<std::mutex>& lock, const Sanitizer_LaunchData& data, u32 capacity,
+                        size_t limit, Slot* slot) {
+        const size_t bytes = SlotBytes(capacity);
+        const bool larger = capacity > settings_.capacity;
+        if (larger && KeptSlot(data.context, capacity) == free_slots_[data.context].end() &&
+            bytes > lanescope::AvailableHostMemory() / kImportCopies) {
+            return SlotResult::kNoMemory;
+        }
+        if (!WaitForRoom(lock, data.device, bytes, limit)) {
+            return SlotResult::kNoRoom;
+        }
+        const auto kept = KeptSlot(data.context, capacity);
+        if (kept != free_slots_[data.context].end()) {
+            *slot = kept->second;
+            free_slots_[data.context].erase(kept);
+            free_bytes_ -= slot->bytes;
+            pending_bytes_[data.device] += slot->bytes;
+            return SlotResult::kTaken;
+        }
+        // One failed allocation stops the others, since each would fail and warn as well.
+        if (!allocation_error_.empty()) {
+            return SlotResult::kNoMemory;
+        }
+        pending_bytes_[data.device] += bytes;
+        const FreedSlots freed = MakeRoom(data.context, data.device, limit);
+        lock.unlock();
+        FreeSlots(freed);
+        std::string error;
+        const bool pinned = PinSlot(data.context, capacity, slot, &error);
+        lock.lock();
+        if (pinned) {
+            return SlotResult::kTaken;
+        }
+        pending_bytes_[data.device] -= bytes;
+        if (larger) {
+            largest_capacity_ = std::min<u64>(largest_capacity_, capacity - 1);
+        } else if (allocation_error_.empty()) {
+            allocation_error_ = error;
+        }
+        return SlotResult::kNoMemory;
+    }
+
+    // Finds the smallest kept slot that holds the records, unless it holds more than twice as
+    // many. A launch at the first size takes no larger slot. The caller holds mutex_.
+    std::multimap<u32, Slot>::iterator KeptSlot(CUcontext context, u32 capacity) {
+        auto& kept = free_slots_[context];
+        const auto found = kept.lower_bound(capacity);
+        const u32 most = capacity > settings_.capacity ? 2 * capacity : capacity;
+        return found != kept.end() && found->first <= most ? found : kept.end();
+    }
+
+    // Gives up kept slots of a context, the largest first, until the kept and the pending ones fit
+    // the limit together. The caller holds mutex_ and frees them without it.
+    FreedSlots MakeRoom(CUcontext context, CUdevice device, size_t limit) {
+        FreedSlots freed;
+        auto& kept = free_slots_[context];
+        while (!kept.empty() && free_bytes_ + pending_bytes_[device] > limit) {
+            const auto largest = std::prev(kept.end());
+            free_bytes_ -= largest->second.bytes;
+            freed.emplace_back(context, largest->second);
+            kept.erase(largest);
+        }
+        return freed;
     }
 
     // Returns the pinned memory that unfinished and kept buffers may hold on a device. The
@@ -1084,6 +1172,10 @@ private:
         bool many = false;
         for (PendingLaunch* launch : saving) {
             many |= ++counts_.saved == kManyLaunches && settings_.launch_limit == 0;
+            if (launch->accesses > launch->slot.capacity) {
+                u64& needed = needed_records_[launch->Shape()];
+                needed = std::max(needed, launch->accesses);
+            }
             GiveBack(*launch, freed);
             launches_.erase(launch->index);
         }
@@ -1143,6 +1235,7 @@ private:
                 continue;
             }
             pending_bytes_[launch.device] -= launch.slot.bytes;
+            pinned_bytes_ -= launch.slot.bytes;
             unfinished_.push_back("{\"kernel\": " + JsonText(launch.kernel) +
                                   ", \"exited\": " + std::to_string(ExitedThreads(launch)) +
                                   ", \"threads\": " + std::to_string(launch.threads) + ", \"cause\": \"" + cause +
@@ -1219,10 +1312,11 @@ private:
     }
 
     // Pins a new slot. Called without the lock.
-    bool PinSlot(CUcontext context, size_t bytes, Slot* pinned, std::string* error) {
+    bool PinSlot(CUcontext context, u32 capacity, Slot* pinned, std::string* error) {
         Slot slot;
-        slot.bytes = bytes;
-        SanitizerResult result = sanitizerAllocHost(context, &slot.host, bytes);
+        slot.capacity = capacity;
+        slot.bytes = SlotBytes(capacity);
+        SanitizerResult result = sanitizerAllocHost(context, &slot.host, slot.bytes);
         if (result != SANITIZER_SUCCESS) {
             *error = ResultText(result);
             return false;
@@ -1233,31 +1327,40 @@ private:
             sanitizerFreeHost(context, slot.host);
             return false;
         }
-        std::memset(slot.host, 0, bytes);
-        pinned_slots_.fetch_add(1, std::memory_order_relaxed);
+        std::memset(slot.host, 0, slot.bytes);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++pinned_slots_;
+            pinned_bytes_ += slot.bytes;
+            most_pinned_bytes_ = std::max(most_pinned_bytes_, pinned_bytes_);
+        }
         auto* header = static_cast<LaunchHeader*>(slot.host);
         *header = LaunchHeader{settings_.cta_first, settings_.cta_count, slot.counters(), slot.records(), 0, 0,
-                               settings_.capacity, 0};
+                               capacity, 0};
         *pinned = slot;
         return true;
     }
 
     // Called without the lock.
-    static void FreeSlots(const FreedSlots& freed) {
+    void FreeSlots(const FreedSlots& freed) {
         for (const auto& [context, slot] : freed) {
             SanitizerSucceeded(sanitizerFreeHost(context, slot.host), "freeing the record buffer");
             SanitizerSucceeded(sanitizerFree(context, slot.device_header), "freeing the buffer header");
+            std::lock_guard<std::mutex> lock(mutex_);
+            pinned_bytes_ -= slot.bytes;
         }
     }
 
-    // Every buffer of a recording has the same size, so a kept one serves any later launch.
     // A slot past the limit goes to `freed`, except for one per context, without which each
-    // launch would pin and clear a slot larger than the limit anew. The caller holds the lock.
+    // launch would pin and clear a slot larger than the limit anew. A slot larger than the first
+    // size stays past the limit only alone. The caller holds the lock.
     void GiveBack(const PendingLaunch& launch, FreedSlots& freed) {
         pending_bytes_[launch.device] -= launch.slot.bytes;
         const bool fits =
             free_bytes_ + pending_bytes_[launch.device] + launch.slot.bytes <= launch.pinned_limit;
-        if (fits || free_slots_[launch.context].empty()) {
+        const bool alone = launch.slot.capacity > settings_.capacity ? free_bytes_ == 0
+                                                                     : free_slots_[launch.context].empty();
+        if (fits || alone) {
             KeepSlot(launch.context, launch.slot);
         } else {
             freed.emplace_back(launch.context, launch.slot);
@@ -1265,7 +1368,7 @@ private:
     }
 
     void KeepSlot(CUcontext context, const Slot& slot) {
-        free_slots_[context].push_back(slot);
+        free_slots_[context].emplace(slot.capacity, slot);
         free_bytes_ += slot.bytes;
     }
 
@@ -1273,8 +1376,8 @@ private:
     // are complete, and clears them for the next launch of the slot. Called without the lock.
     void WriteLaunchFiles(PendingLaunch& launch) const {
         Counters* counters = launch.slot.counters();
-        const u64 attempts = counters->count;
-        const u64 count = std::min<u64>(attempts, settings_.capacity);
+        launch.accesses = counters->count;
+        const u64 count = std::min<u64>(launch.accesses, launch.slot.capacity);
         const std::string stem = "launch-" + std::to_string(launch.index);
         WriteFile(Path(stem + ".bin"), launch.slot.records(), count * sizeof(Record));
         const std::string json =
@@ -1285,8 +1388,8 @@ private:
             ", \"function_pc\": " + std::to_string(launch.function_pc) +
             ", \"function_size\": " + std::to_string(launch.function_size) + ", \"grid\": " + JsonTriple(launch.grid) +
             ", \"block\": " + JsonTriple(launch.block) + launch.facts + ", \"records\": " + std::to_string(count) +
-            ", \"dropped\": " + std::to_string(attempts - count) +
-            ", \"capacity\": " + std::to_string(settings_.capacity) +
+            ", \"dropped\": " + std::to_string(launch.accesses - count) +
+            ", \"capacity\": " + std::to_string(launch.slot.capacity) +
             ", \"cta_first\": " + std::to_string(settings_.cta_first) +
             ", \"cta_count\": " + std::to_string(settings_.cta_count) +
             ", \"exited\": " + std::to_string(ExitedThreads(launch)) +
@@ -1323,7 +1426,8 @@ private:
                ", \"without_patches\": " + std::to_string(counts_.without_patches) +
                ", \"modules_without_patches\": " + std::to_string(modules_without_patches_) +
                ", \"graph_not_recorded\": " + std::to_string(counts_.graph_not_recorded) +
-               ", \"pinned_slots\": " + std::to_string(pinned_slots_.load(std::memory_order_relaxed)) +
+               ", \"pinned_slots\": " + std::to_string(pinned_slots_) +
+               ", \"most_pinned_bytes\": " + std::to_string(most_pinned_bytes_) +
                ", \"unfinished\": [" + unfinished + "], \"kernels\": [" + kernels + "]}\n";
     }
 
@@ -1363,7 +1467,7 @@ private:
         }
         if (report.counts.allocation_failed > 0) {
             Warn(launches(report.counts.allocation_failed) + " no launch files, since allocating a record buffer of " +
-                 std::to_string(settings_.SlotBytes()) + " bytes failed (" + report.allocation_error +
+                 std::to_string(SlotBytes(settings_.capacity)) + " bytes failed (" + report.allocation_error +
                  "). A smaller --capacity needs less memory");
         }
         if (report.counts.without_patches > 0) {
@@ -1424,12 +1528,16 @@ private:
     // The unsaved launches by their numbers, in the order of their launches.
     std::map<u64, PendingLaunch> launches_;
     std::map<CUevent, EventMark> events_;
-    std::map<CUcontext, std::vector<Slot>> free_slots_;
+    // The kept slots of each context by their capacities.
+    std::map<CUcontext, std::multimap<u32, Slot>> free_slots_;
     size_t free_bytes_ = 0;
     std::map<CUdevice, size_t> pending_bytes_;
     std::map<CUdevice, size_t> pinned_limits_;
     size_t pinned_limit_ = kPinnedBytes;
     std::map<CUdevice, u64> stalled_exits_;
+    // The most accesses that a launch past its capacity made, by its shape.
+    std::map<LaunchShape, u64> needed_records_;
+    u64 largest_capacity_ = settings_.largest_capacity;
     std::map<CUdevice, std::string> device_facts_;
     std::map<std::string, bool> filter_matches_;
     std::map<std::thread::id, GraphLaunch> graph_launches_;
@@ -1442,7 +1550,9 @@ private:
     u64 unfinished_at_context_end_ = 0;
     LaunchCounts counts_;
     // The record buffers pinned so far, which a buffer given back for reuse keeps low.
-    std::atomic<u64> pinned_slots_{0};
+    u64 pinned_slots_ = 0;
+    size_t pinned_bytes_ = 0;
+    size_t most_pinned_bytes_ = 0;
     int next_module_ = 0;
     u64 next_launch_ = 0;
 };

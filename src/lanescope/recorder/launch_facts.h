@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <cstddef>
+#include <fstream>
+#include <limits>
 #include <string>
 
 namespace lanescope {
@@ -53,6 +55,20 @@ inline size_t HostMemory() {
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long page = sysconf(_SC_PAGE_SIZE);
     return pages > 0 && page > 0 ? static_cast<size_t>(pages) * static_cast<size_t>(page) : 0;
+}
+
+// Return the memory that the host can give without swapping, or 0 where Linux does not say.
+inline size_t AvailableHostMemory() {
+    std::ifstream file("/proc/meminfo");
+    std::string name;
+    size_t kilobytes = 0;
+    while (file >> name >> kilobytes) {
+        if (name == "MemAvailable:") {
+            return kilobytes * 1024;
+        }
+        file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return 0;
 }
 
 inline std::string ArchName(CUdevice device) {

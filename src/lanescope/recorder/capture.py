@@ -70,6 +70,8 @@ class TraceFacts(typing.NamedTuple):
     grid: tuple[int, ...]
     skipped_widths: dict[int, int] = {}
     changed_sources: tuple[str, ...] = ()
+    shape: tuple = ()
+    launch: int = 0
 
 
 class ImportedTrace(typing.NamedTuple):
@@ -97,8 +99,8 @@ MANIFEST_COUNTS = (
 )  # fmt: skip
 # The facts of a launch that its trace keeps under the same names.
 LAUNCH_FACTS = (
-    "pid", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes", "compiled_registers",
-    "max_active_blocks", "exited", "threads", "device",
+    "pid", "module", "cluster", "static_shared_bytes", "max_dynamic_shared_bytes",
+    "compiled_registers", "max_active_blocks", "exited", "threads", "device",
 )  # fmt: skip
 # The header and the counters of a launch in pinned memory, before its records.
 BUFFER_BYTES = 72
@@ -154,6 +156,7 @@ def environment(
     env["LANESCOPE_OUT"] = str(out_dir)
     env["LANESCOPE_PATCHES"] = str(build.patches)
     env["LANESCOPE_CAPACITY"] = str(capacity)
+    env["LANESCOPE_LARGEST_CAPACITY"] = str(largest_capacity())
     env["LANESCOPE_CTAS"] = f"{ctas[0]}:{ctas[1]}"
     if kernel:
         env["LANESCOPE_KERNEL"] = kernel
@@ -516,6 +519,27 @@ def _shared_problems(imported: Sequence[ImportedTrace]) -> list[str]:
     return problems
 
 
+def launch_shape(metadata: Mapping) -> tuple:
+    """Return the process, module, kernel, grid, and block that the recorder sizes buffers by."""
+    return (
+        metadata.get("pid"),
+        metadata.get("module"),
+        metadata.get("kernel"),
+        tuple(metadata.get("grid") or ()),
+        tuple(metadata.get("block") or ()),
+    )
+
+
+def recorded_later(launches: Sequence[tuple[tuple, int, int]]) -> list[bool]:
+    """Return for each launch, given as its shape, its number, and its dropped accesses, whether
+    it dropped accesses and a later launch of its shape dropped none."""
+    whole: dict[tuple, int] = {}
+    for shape, launch, dropped in launches:
+        if not dropped:
+            whole[shape] = max(launch, whole.get(shape, launch))
+    return [bool(dropped) and whole.get(shape, -1) > launch for shape, launch, dropped in launches]
+
+
 def prune_launch_files(imported: Sequence[ImportedTrace]) -> int:
     """Remove the description and the records of each launch whose trace exists, and return
     the number of files removed."""
@@ -743,4 +767,6 @@ def _facts(metadata: dict) -> TraceFacts:
         grid=tuple(metadata["grid"]),
         skipped_widths={int(k): v for k, v in metadata.get("skipped_widths", {}).items()},
         changed_sources=tuple(metadata.get("changed_sources", ())),
+        shape=launch_shape(metadata),
+        launch=metadata["launch"],
     )

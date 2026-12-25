@@ -154,6 +154,11 @@ class RowShapes:
         return self._read_excess(self.addresses)
 
     @functools.cached_property
+    def reads_follow_writes(self) -> bool:
+        """Return whether copy_read_excess depends on the shared addresses of some copy."""
+        return bool((self.copy_rows & self.bypass & (self.width == async_copy.ROW_BYTES)).any())
+
+    @functools.cached_property
     def counts_by_banks(self) -> bool:
         """Return whether bank_counts counts every row.
 

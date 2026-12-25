@@ -266,12 +266,12 @@ def suggest(
     # A negative limit would slice changes off the end of the ranking.
     if limit < 0:
         raise ValueError("limit must be zero or more")
-    launch = recorded_launch(trace, launch_resources)
+    searches = searches or ranking.SearchCache()
+    launch = _launch_facts(searches.launch_check(trace, launch_resources))
     if same_launch and launch is None:
         raise ValueError(NO_LAUNCH_FACTS)
     inferred = None
     passed_over = []
-    searches = searches or ranking.SearchCache()
     if buffer is None:
         passed = None
         if pc is None:
@@ -306,7 +306,8 @@ def suggest(
         ]
     else:
         chosen = ranking.search(trace, buffer, launch_resources, searches)
-    element = element_bytes or _most_used_width(trace, chosen.buffer)
+    rows = searches.distinct_rows(trace)
+    element = element_bytes or _most_used_width(rows, chosen.buffer)
     best = chosen.suggestions[0] if chosen.suggestions else None
     searched = [item for item in chosen.dependent if inferred is None or item.pc == pc]
     pcs = {item.pc for item in searched}
@@ -335,10 +336,8 @@ def suggest(
         ],
         "dependent_fewest": _fewest_record(chosen, pcs, searched) if searched else None,
         "split_pcs": [f"{split:#x}" for split in chosen.split_pcs],
-        "wide_accesses": _wide_accesses(trace, chosen.buffer, listed[:limit], element),
-        "untouched_tail": _short_tail(searches.shared_rows(trace), chosen.buffer)
-        if inferred
-        else None,
+        "wide_accesses": _wide_accesses(rows.accesses, chosen.buffer, listed[:limit], element),
+        "untouched_tail": _short_tail(rows.accesses, chosen.buffer) if inferred else None,
         "found": len(chosen.suggestions),
         "tried": chosen.tried,
         "screened": dataclasses.asdict(chosen.screen) if chosen.screen else None,
@@ -442,7 +441,10 @@ def recorded_launch(
     or None. Without a register count, the blocks per SM are an upper bound. Without the
     block size and the device facts of the trace, the answer is None.
     """
-    check = ranking.launch_check(trace, launch_resources)
+    return _launch_facts(ranking.launch_check(trace, launch_resources))
+
+
+def _launch_facts(check: ranking.LaunchCheck | None) -> dict | None:
     if check is None:
         return None
     blocks = check.blocks
@@ -611,12 +613,11 @@ def change_from_params(params: object) -> Change:
     return XorSwizzle(*values)
 
 
-def _most_used_width(trace: Trace, buffer: Buffer) -> int:
+def _most_used_width(rows: ranking.RepeatedRows, buffer: Buffer) -> int:
     """Return the access width of the most rows inside the buffer, the narrower on a tie."""
-    widths, rows = np.unique(
-        trace.width[lanes_inside(trace, buffer).any(axis=1)], return_counts=True
-    )
-    return int(widths[np.argmax(rows)])
+    inside = lanes_inside(rows.accesses, buffer).any(axis=1)
+    widths = rows.accesses.width[rows.classes[inside[rows.classes]]]
+    return int(np.argmax(np.bincount(widths)))
 
 
 def _shared_lanes(trace: Trace, row: int) -> dict:

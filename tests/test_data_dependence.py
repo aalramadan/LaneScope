@@ -10,6 +10,7 @@ from lanescope.model.data_dependence import (
     data_dependent,
     follows_input_over_launches,
     input_evidence,
+    may_follow_input,
 )
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
@@ -183,3 +184,13 @@ def test_the_launches_of_a_line_follow_the_input_when_they_differ_enough(
     hashes = None if patterns is None else frozenset(range(patterns))
     found = follows_input_over_launches(rows, launches, hashes, frozenset(range(levels)))
     assert found is follows
+
+
+@pytest.mark.parametrize(
+    ("rows", "distinct", "possible"),
+    [(48, 24, True), (48, 23, False), (MIN_ACCESSES - 1, 31, False)],
+)
+def test_few_distinct_accesses_rule_out_that_an_instruction_follows_the_input(
+    rows, distinct, possible
+):
+    assert may_follow_input(rows, distinct) is possible

@@ -5,7 +5,7 @@ import pytest
 
 from lanescope import demos
 from lanescope.fixes import layouts, ranking
-from lanescope.model import counters, data_dependence, launch_limits
+from lanescope.model import batch_counts, counters, data_dependence, launch_limits
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
 TILE_BUFFER = layouts.Buffer(0, 4096)
@@ -155,6 +155,67 @@ def test_search_moves_each_distinct_access_once_per_change(monkeypatch):
     ranking.search(trace, TILE_BUFFER)
     shared = trace.select(trace.space == Space.SHARED)
     assert set(sizes) == {len(np.unique(counters.row_keys(shared), axis=0))}
+
+
+def test_search_counts_the_equal_accesses_of_several_instructions_once(monkeypatch):
+    sizes = set()
+    shapes = batch_counts.RowShapes
+
+    def count(trace):
+        sizes.add(len(trace))
+        return shapes(trace)
+
+    monkeypatch.setattr(ranking.batch_counts, "RowShapes", count)
+    columns = [tuple(128 * lane + 4 * column for lane in LANES.tolist()) for column in range(32)]
+    unrolled = Trace.from_accesses(
+        [
+            Access(pc, Space.SHARED, Kind.LOAD, 4, column, cta)
+            for cta in range(3)
+            for pc in (0x10, 0x20, 0x30)
+            for column in columns
+        ],
+        {"arch": "sm_89", "opcodes": {}, "listing": True},
+    )
+    found = ranking.search(unrolled, TILE_BUFFER)
+    assert (found.excessive_before, found.suggestions[0].excessive_after) == (9 * 32 * 31, 0)
+    assert sizes == {32}
+
+
+def test_search_reads_the_distinct_accesses_of_a_trace_alone(monkeypatch):
+    sizes = set()
+    inside = layouts.lanes_inside
+
+    def read(trace, buffer):
+        sizes.add(len(trace))
+        return inside(trace, buffer)
+
+    monkeypatch.setattr(ranking, "lanes_inside", read)
+    trace = demos.transpose_trace()
+    shared = trace.select(trace.space == Space.SHARED)
+    repeated = shared.select(np.tile(np.arange(len(shared)), 5))
+    found = ranking.search(repeated, TILE_BUFFER)
+    assert found.excessive_before == 5 * ranking.search(shared, TILE_BUFFER).excessive_before
+    assert sizes == {len(np.unique(counters.row_keys(shared), axis=0))}
+
+
+@pytest.mark.parametrize("seed", [5, 6])
+def test_search_counts_the_split_accesses_of_repeated_rows_as_counting_every_row_does(seed):
+    trace = dataclasses.replace(
+        random_trace(seed, (4, 8, 16), "sm_120"),
+        metadata={"arch": "sm_120", "opcodes": {}, "listing": True},
+    )
+    found = ranking.search(trace, TILE_BUFFER)
+    split = [item for item in found.suggestions if item.split is not None]
+    on_buffer = trace.select(layouts.lanes_inside(trace, TILE_BUFFER).any(axis=1))
+    follows = {(item.pc, item.width) for item in found.dependent}
+    assert split
+    for item in split[:: len(split) // 6 + 1]:
+        after = layouts.compare_layout_counters(on_buffer, TILE_BUFFER, item.change, item.split)
+        assert item.excessive_after == sum(
+            pair.after.excessive
+            for pair in after
+            if (pair.before.pc, pair.before.width) not in follows
+        )
 
 
 def test_search_finds_the_swizzle_and_the_pad_of_the_transpose():

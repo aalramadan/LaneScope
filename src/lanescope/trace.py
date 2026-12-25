@@ -7,7 +7,7 @@ import re
 import tokenize
 import zipfile
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 import numpy as np
@@ -131,7 +131,8 @@ class Trace:
         """Return the address of each lane of one row, with None for inactive lanes."""
         mask = int(self.mask[row])
         return tuple(
-            int(self.addr[row, lane]) if mask >> lane & 1 else None for lane in range(WARP_SIZE)
+            address if mask >> lane & 1 else None
+            for lane, address in enumerate(self.addr[row].tolist())
         )
 
     def access(self, row: int) -> Access:
@@ -173,6 +174,14 @@ class Trace:
                 for row, lanes in destinations.items()
             }
         return changed
+
+    def with_metadata_fields(self, names: Collection[str]) -> "Trace":
+        """Return the same rows with only these metadata fields, which must keep the opcodes."""
+        lean = object.__new__(Trace)
+        lean.__dict__.update(self.__dict__)
+        kept = {name: value for name, value in self.metadata.items() if name in names}
+        object.__setattr__(lean, "metadata", kept)
+        return lean
 
     def select(self, rows: np.ndarray) -> "Trace":
         """Return the rows picked by a boolean mask or an index array.

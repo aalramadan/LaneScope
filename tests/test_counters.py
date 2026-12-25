@@ -300,3 +300,15 @@ def test_the_counts_of_a_narrow_copy_rest_on_a_guess_wherever_a_lane_fills_zeros
     found = counters.guessed_source_instructions(trace)
     shared = (0x40, int(Space.SHARED), int(Kind.STORE), width)
     assert found == ({shared} if zero_lanes else set())
+
+
+def test_pattern_classes_join_equal_accesses_of_one_opcode_at_any_pc():
+    lanes = tuple(range(0, 128, 4))
+    kinds = [(0x10, Kind.LOAD), (0x20, Kind.LOAD), (0x30, Kind.LOAD), (0x40, Kind.STORE)]
+    trace = Trace.from_accesses(
+        [Access(pc, Space.SHARED, kind, 4, lanes) for pc, kind in kinds],
+        {"opcodes": {"0x30": "LDSM.16.M88"}, "listing": True},
+    )
+    first, classes = counters.pattern_classes(trace)
+    assert (first.tolist(), classes.tolist()) == ([0, 2, 3], [0, 0, 1, 2])
+    assert counters.row_classes(trace)[0].tolist() == [0, 1, 2, 3]

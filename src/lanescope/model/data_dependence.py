@@ -84,6 +84,14 @@ def data_dependent(trace: Trace, counters: Sequence[InstructionCounters]) -> set
     return {key for key, found in input_evidence(trace, counters).items() if found.data_dependent}
 
 
+def may_follow_input(rows: int, distinct: int) -> bool:
+    """Return whether an instruction of so many rows and distinct accesses can follow the input.
+
+    Its patterns of lane offsets number at most its distinct accesses.
+    """
+    return rows >= MIN_ACCESSES and distinct >= MIN_PATTERN_SHARE * rows
+
+
 def follows_input_over_launches(
     rows: int, launches: int, patterns: frozenset[int] | None, excess_counts: frozenset[int]
 ) -> bool:

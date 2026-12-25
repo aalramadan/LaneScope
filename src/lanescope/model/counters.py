@@ -173,7 +173,23 @@ def row_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
 
     The class of a row is the place of its first row in the returned array.
     """
+    return _key_classes(row_keys(trace))
+
+
+def pattern_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
+    """Return what row_classes does for rows that count alike at any PC.
+
+    Rows of two instructions share a class when their opcodes, kinds, widths, and addresses
+    are equal.
+    """
     keys = row_keys(trace)
+    pcs, inverse = np.unique(trace.pc, return_inverse=True)
+    _, opcodes = np.unique([trace.opcode(pc) for pc in pcs.tolist()], return_inverse=True)
+    keys[:, 0] = opcodes.reshape(-1)[inverse.reshape(-1)]
+    return _key_classes(keys)
+
+
+def _key_classes(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     # Sorting one hash per row is far faster than sorting whole rows. Comparing every row
     # with the first row of its hash keeps the result exact.
     _, first, inverse = np.unique(row_hashes(keys), return_index=True, return_inverse=True)

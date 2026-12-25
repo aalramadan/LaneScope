@@ -4,7 +4,7 @@ import pathlib
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from lanescope.cuda.toolchain import Toolchain, find_toolchain
 
@@ -147,6 +147,25 @@ def distinct_short_names(names: Iterable[str]) -> dict[str, str]:
         if all(longer[name] == shown[name] for name in clashing):
             return shown
         shown |= longer
+
+
+def filter_text(names: Sequence[str], others: Iterable[str] = ()) -> str:
+    """Return a short text for record --kernel that every one of the full names holds.
+
+    `names` are the instances of one kernel. A text that none of the `others` holds comes
+    first, such as sort< where another kernel is sort_pairs.
+    """
+    others = [name for name in others if name not in names]
+    template = template_name(names[0])
+    whole = _without_return_type(_without_parameters(names[0].strip()))
+    held = [
+        text
+        for base in (_last_parts(template), template, _last_parts(whole), whole, names[0])
+        for text in (base, f"{base}<", f"{base}(")
+        if all(text in name for name in names)
+    ]
+    alone = (text for text in held if not any(text in name for name in others))
+    return next(alone, held[0] if held else names[0])
 
 
 def _without_parameters(text: str) -> str:

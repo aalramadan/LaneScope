@@ -218,3 +218,22 @@ def test_a_demangler_that_rejects_the_recursion_option_still_demangles(tmp_path,
     monkeypatch.setattr(kernel_names, "_readable", {})
     monkeypatch.setattr(kernel_names, "demangler", lambda: path)
     assert kernel_names.readable(["_Z1kv"]) == {"_Z1kv": "demangled _Z1kv"}
+
+
+@pytest.mark.parametrize(
+    ("names", "others", "text"),
+    [
+        (["void app::gemm<128>(float*)"], [], "gemm"),
+        (["transpose"], ["transpose_padded"], "transpose"),
+        (["void sort<4>(float*)"], ["sort_pairs(float*)"], "sort<"),
+        (["sort(float*)"], ["sort_pairs(float*)"], "sort("),
+        (["void a::sort<4>(int*)"], ["void b::sort<4>(int*)"], "a::sort"),
+        (["void f<4, X>(int*)"], ["void f<8, X>(int*)"], "f<4, X>"),
+        (["void f<4>(int*)", "void f<8>(int*)"], ["void g<4>(int*)"], "f"),
+        (["void f(int*)"], ["void f(char*)"], "void f(int*)"),
+        (["_Z4gemmPf"], [], "_Z4gemmPf"),
+    ],
+)
+def test_the_filter_text_of_a_kernel_is_short_and_tells_it_from_the_others(names, others, text):
+    assert kernel_names.filter_text(names, [*names, *others]) == text
+    assert all(text in name for name in names)

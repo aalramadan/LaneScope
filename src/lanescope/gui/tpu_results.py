@@ -121,7 +121,7 @@ def _suggest_facts(result: CompiledTarget) -> dict:
     names = _varied_names([variant.params for variant in settings])
     ranked = sorted(
         (variant for variant in settings if variant.cycles is not None),
-        key=lambda variant: (variant.cycles or 0, variant.spills),
+        key=reports.estimate_order,
     )
     marks = _best_marks(ranked)
     return {
@@ -188,7 +188,7 @@ def _best_marks(ranked: list[CompiledVariant]) -> dict[int, list[str]]:
 
 def _setting_notes(variant: CompiledVariant) -> list[str]:
     notes = [f"The result may be wrong, since {gap}." for gap in variant.grid_gaps]
-    if not variant.cycles:
+    if not variant.cycles and not notes:
         notes.append(
             "The estimate holds no cycles, as for a block larger than its array, which leaves the"
             " kernel without a grid step."

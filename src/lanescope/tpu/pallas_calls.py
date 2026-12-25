@@ -30,14 +30,18 @@ def vmem_limits(calls: list[Any]) -> list[int | None]:
 
 
 def grid_gaps(calls: list[Any]) -> list[str]:
-    """Say for each dimension of an array how far the grid of its Pallas call falls short."""
+    """Say where the grid of a Pallas call misses a part of an array or has no steps at all."""
     gaps = []
     for equation in calls:
         mapping = equation.params["grid_mapping"]
         if mapping.num_index_operands or not all(isinstance(n, int) for n in mapping.grid):
             continue
+        empty = next((axis for axis, steps in enumerate(mapping.grid) if steps < 1), None)
+        if empty is not None:
+            gaps.append(f"dimension {empty} of its grid has no steps and the kernel never runs")
+            continue
         # The corners of the grid bound the blocks that an index map of steps in order reaches.
-        corners = list(itertools.product(*((0, max(n - 1, 0)) for n in mapping.grid)))
+        corners = list(itertools.product(*((0, n - 1) for n in mapping.grid)))
         for block in mapping.block_mappings:
             sizes = zip(block.array_aval.shape, _reached(block, corners), strict=False)
             for dimension, (size, covered) in enumerate(sizes):

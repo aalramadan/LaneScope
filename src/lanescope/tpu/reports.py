@@ -42,7 +42,7 @@ def suggest_report(compiled: CompiledTarget, names: list[str], top: int) -> str:
     """Rank the settings that compiled by their estimated cycles against the current setting."""
     current = compiled.current
     settings = [current, *compiled.others]
-    ranked = sorted((v for v in settings if v.cycles is not None), key=_estimate_order)
+    ranked = sorted((v for v in settings if v.cycles is not None), key=estimate_order)
     failed = [v for v in settings if v.cycles is None]
     text = [
         f"{plural(len(settings), 'setting')} of {printable(compiled.target)} for TPU"
@@ -268,20 +268,23 @@ def role_rank(buffer: VmemBuffer) -> tuple[int, str]:
 def _best_lines(
     ranked: list[CompiledVariant], current: CompiledVariant, names: list[str]
 ) -> list[str]:
-    best = ranked[0]
+    running = [v for v in ranked if v.cycles]
+    if not running:
+        return ["No setting runs its kernel."]
+    best = running[0]
     text = [
         f"Fewest cycles: {_setting(best.params, names)}, {_speedup(current.cycles, best.cycles)}"
         " the current setting by the estimate"
     ]
     if best.grid_gaps:
-        whole = next((v for v in ranked if not v.grid_gaps), None)
+        whole = next((v for v in running if not v.grid_gaps), None)
         if whole:
             text.append(
                 f"Fewest cycles over the whole arrays: {_setting(whole.params, names)},"
                 f" {_speedup(current.cycles, whole.cycles)} the current setting"
             )
     if best.spills:
-        clean = next((v for v in ranked if not v.spills), None)
+        clean = next((v for v in running if not v.spills), None)
         if clean:
             text.append(
                 f"Fewest cycles without spills: {_setting(clean.params, names)},"
@@ -325,8 +328,9 @@ def _need(variant: CompiledVariant) -> str:
     return f" ({_mib(need)})" if need else ""
 
 
-def _estimate_order(variant: CompiledVariant) -> tuple[int, int]:
-    return variant.cycles or 0, variant.spills
+def estimate_order(variant: CompiledVariant) -> tuple[bool, int, int]:
+    """Return the sort key of a setting that compiled, with a kernel that never runs last."""
+    return not variant.cycles, variant.cycles or 0, variant.spills
 
 
 def _time_order(variant: TimedVariant) -> float:

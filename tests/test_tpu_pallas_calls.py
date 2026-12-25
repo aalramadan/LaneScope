@@ -36,6 +36,12 @@ def test_a_grid_that_rounds_the_block_count_down_names_each_missed_part(example)
     ]
 
 
+def test_a_block_larger_than_its_array_leaves_the_kernel_without_a_run(example):
+    assert _gaps(example, bk=4096) == [
+        "dimension 2 of its grid has no steps and the kernel never runs"
+    ]
+
+
 def test_the_vmem_limit_of_each_pallas_call_is_none_unless_it_sets_one(example):
     calls = pallas_calls.traced_calls(example.kernel, example.inputs)
 

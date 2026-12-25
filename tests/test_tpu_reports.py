@@ -223,6 +223,24 @@ def test_check_says_that_the_two_cores_of_a_v5p_split_the_parallel_grid_axes():
 GAP = "the grid reaches 1,920 of 2,048 along dimension 0 of args[0]"
 
 
+def test_suggest_ranks_a_setting_whose_kernel_never_runs_last():
+    idle = _variant(4096, 0, gaps=["dimension 2 of its grid has no steps"])
+    compiled = _compiled(_variant(256, 400), idle, _variant(512, 200))
+
+    text = reports.suggest_report(compiled, ["bm"], top=10)
+
+    assert [row[1] for row in _rows(text)] == ["512", "256", "4096"]
+    assert "Fewest cycles: bm=512, 2.00x the current setting" in text
+    assert "whole arrays" not in text
+
+
+def test_suggest_names_no_best_setting_where_no_kernel_runs():
+    text = reports.suggest_report(_compiled(_variant(4096, 0)), ["bm"], top=10)
+
+    assert "Fewest cycles" not in text
+    assert "No setting runs its kernel." in text
+
+
 def test_suggest_warns_of_a_grid_that_misses_part_of_an_array():
     compiled = _compiled(_variant(256, 400), _variant(384, 100, gaps=[GAP]), _variant(512, 200))
 

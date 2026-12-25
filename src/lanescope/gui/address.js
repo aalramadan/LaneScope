@@ -45,13 +45,8 @@ function writeEntry(hash, { push = false } = {}) {
   }
 }
 
-export function writeTpuHash(id, { push = false } = {}) {
-  const hash = `#${new URLSearchParams({ tpu: id })}`;
-  if (push) {
-    history.pushState(null, "", hash);
-  } else {
-    history.replaceState(null, "", hash);
-  }
+export function writeTpuHash(id, options) {
+  writeEntry(`#${new URLSearchParams({ tpu: id })}`, options);
 }
 
 export function clearHash({ push = false } = {}) {

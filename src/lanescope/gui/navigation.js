@@ -1,5 +1,5 @@
 import { clearHash, readHash, writeTpuHash, writeTraceHash } from "./address.js";
-import { getJSON } from "./api.js";
+import { getJSON, isAbort } from "./api.js";
 import { hideError, showError } from "./banner.js";
 import { $ } from "./dom.js";
 import { renderFixPanel } from "./fix-form.js";
@@ -66,6 +66,10 @@ export async function loadTraces() {
       await (wanted.trace ? openTrace(wanted.trace, wanted) : showPair(wanted));
       return;
     } catch (error) {
+      // A choice of the reader that replaced this one has the page now.
+      if (isAbort(error)) {
+        return;
+      }
       showError(error);
       failed = true;
     }

@@ -265,3 +265,15 @@ def test_an_answer_for_the_start_leaves_the_bytes_the_user_is_typing(page, monke
     expect(page.locator("#buffer-note")).to_contain_text("2,048 B of 4-byte elements")
     assert page.locator("#buffer-start").input_value() == "0x80"
     assert page.locator("#buffer-size").input_value() == "2048"
+
+
+def test_an_instruction_clicked_while_the_page_opens_its_trace_keeps_the_trace(
+    page, monkeypatch, slow
+):
+    monkeypatch.setattr(trace_reports, "patterns", slow(trace_reports.patterns, 0.5))
+    page.reload()
+    page.locator('#instruction-rows tr[data-key="0xa0/global"]').click()
+    expect(page.locator("#lanes-title")).to_have_text("0xa0, line 5")
+    page.wait_for_timeout(300)
+    expect(page.locator("#layout")).to_be_visible()
+    expect(page.locator("#summary-view")).to_be_hidden()

@@ -57,6 +57,8 @@ constexpr size_t kImportCopies = 5;
 constexpr u64 kRepeatPart = 8;
 // The fewest records of one segment of the buffer that the kernels of a graph launch share.
 constexpr u32 kLeastSegment = 1u << 14;
+// The room, in segments, that a stream of a graph launch needs to take one more of them.
+constexpr size_t kSparedSegments = 4;
 // The most kernels that one graph launch records on one stream, which keeps its table half empty.
 constexpr size_t kMostGraphKernels = lanescope::kGraphNodes / 2;
 // The manifest names at most this many of the kernels that the program launched.
@@ -305,6 +307,8 @@ struct PendingLaunch {
     u64 threads = 0;
     // Set where the files of the launch hold it alone, known once it is saved.
     bool recorded = false;
+    // Set where the other kernels of a graph launch took the records that this one lacks.
+    bool crowded_out = false;
     // The accesses that the launch made, known once its files are written.
     u64 accesses = 0;
 
@@ -330,6 +334,8 @@ struct LaunchCounts {
     u64 allocation_failed = 0;
     u64 without_patches = 0;
     u64 graph_not_recorded = 0;
+    // The saved launches that lack accesses for want of room in the buffer of their graph.
+    u64 graph_crowded_out = 0;
 };
 
 long long NowNanoseconds() {
@@ -1187,8 +1193,7 @@ private:
         return SlotResult::kTaken;
     }
 
-    // Each stream of a graph launch takes at most half of the room that the others leave, which
-    // keeps some for the streams after it.
+    // A graph launch leaves room for the first segments of streams that its later nodes run on.
     static bool MayGrow(const GraphLaunch& graph, const GraphBuffer& buffer, u32 segment_records) {
         if (buffer.segments.empty()) {
             return true;
@@ -1197,8 +1202,8 @@ private:
         for (const auto& [stream, other] : graph.buffers) {
             others += other.get() != &buffer ? other->bytes() : 0;
         }
-        return buffer.segments.size() < lanescope::kPoolSegments && others < buffer.pinned_limit &&
-               buffer.bytes() + SlotBytes(segment_records) <= (buffer.pinned_limit - others) / 2;
+        return buffer.segments.size() < lanescope::kPoolSegments &&
+               others + buffer.bytes() + kSparedSegments * SlotBytes(segment_records) <= buffer.pinned_limit;
     }
 
     // Gives a buffer a kept table or a new one. The lock opens while it pins one.
@@ -1571,6 +1576,7 @@ private:
     bool CountSaved(const PendingLaunch& launch) {
         if (launch.recorded) {
             ++counts_.saved;
+            counts_.graph_crowded_out += launch.crowded_out;
         } else if (launch.graph->runs_vary && ExitedThreads(launch) == 0) {
             // The body of a conditional node that did not run launched nothing.
             --counts_.seen;
@@ -1763,6 +1769,7 @@ private:
         const std::vector<Record> split = in_graph ? NodeRecords(launch) : std::vector<Record>{};
         const Record* records = in_graph ? split.data() : launch.slot.records();
         const u64 count = in_graph ? split.size() : std::min<u64>(launch.accesses, launch.slot.capacity);
+        launch.crowded_out = count < std::min<u64>(launch.accesses, launch.slot.capacity);
         const std::string stem = "launch-" + std::to_string(launch.index);
         WriteFile(Path(stem + ".bin"), records, count * sizeof(Record));
         const std::string json =
@@ -1862,6 +1869,13 @@ private:
                  std::to_string(report.modules_without_patches) + " of their modules: " + report.patch_error +
                  ". The GPU is " + report.unpatched_arch +
                  ", and lanescope record without --arch builds the patches for it");
+        }
+        if (report.counts.graph_crowded_out > 0) {
+            Warn(launches(report.counts.graph_crowded_out) +
+                 " low counts, since the kernels of one launch of a CUDA graph share at most " +
+                 std::to_string(report.pinned_limit >> 20) +
+                 " MB of record buffers. --kernel or fewer thread blocks, such as --ctas 0:8, leaves more room for "
+                 "each. A larger --capacity does not");
         }
         if (report.counts.graph_not_recorded > 0) {
             Warn(launches(report.counts.graph_not_recorded) +

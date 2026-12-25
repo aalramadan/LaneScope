@@ -1465,6 +1465,32 @@ def test_the_kernels_of_a_graph_drop_only_their_own_accesses_past_the_capacity(t
     assert [set(trace.warp.tolist()) for trace in traces] == [{0, 1}] * 8
 
 
+# The three kernels make 393,216 accesses each, more than the 1,048,576 records that they share.
+CROWDED_GRAPH = (
+    GRAPH_PRELUDE
+    + r"""
+graph = capture(stream, [(kernel, 64, 3070) for kernel in kernels.values()])
+call("cuGraphLaunch", graph, stream)
+call("cuStreamSynchronize", stream)
+driver.close()
+"""
+)
+
+
+@needs_gpu
+def test_the_kernels_of_a_graph_count_the_accesses_that_their_shared_buffer_left_out(
+    tmp_path, capfd
+):
+    _, out_dir = record_script(tmp_path, CROWDED_GRAPH, capacity=1 << 20)
+    assert buffer_uses(out_dir) == [
+        (1 << 20, 393_216, 0),
+        (1 << 20, 393_216, 0),
+        (1 << 20, 262_144, 131_072),
+    ]
+    err = capfd.readouterr().err
+    assert "1 launch has low counts, since the kernels of one launch of a CUDA graph share" in err
+
+
 # A while node runs its body three times, and an if node leaves its body out. The body of each
 # holds a kernel that sets the condition and another one.
 CONDITIONAL_GRAPHS = (

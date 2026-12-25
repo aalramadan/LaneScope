@@ -589,6 +589,12 @@ def test_record_tool_stops_a_program_that_hangs_at_its_time_limit(tmp_path, fake
         os.kill(child, 0)
 
 
+@pytest.mark.parametrize("ctas", ["8", "0:0", "-1:4", "a:b"])
+def test_record_tool_names_the_form_of_a_wrong_ctas_range(tmp_path, ctas):
+    with pytest.raises(ValueError, match="ctas .*FIRST:COUNT"):
+        mcp_server.record(["./a.out"], str(tmp_path), "run", ctas=ctas)
+
+
 def test_record_tool_needs_a_command_as_a_list_of_arguments(tmp_path):
     with pytest.raises(ValueError, match="list of strings"):
         mcp_server.record([], str(tmp_path), "rec")

@@ -1,3 +1,4 @@
+import argparse
 import inspect
 import json
 import os
@@ -13,7 +14,7 @@ from typing import Annotated
 
 import lanescope
 from lanescope import __version__, kernel_times, recording_comparison, trace_reports
-from lanescope.commands import trace_views
+from lanescope.commands import argument_types, trace_views
 from lanescope.commands.layout_changes import worst_fixable_line
 from lanescope.cuda import install_extras
 from lanescope.fixes.layouts import Buffer, Change, ColumnMajor, Padding, XorSwizzle
@@ -392,6 +393,13 @@ def record(
     cwd = pathlib.Path(working_folder).resolve()
     if not cwd.is_dir():
         raise ValueError(f"no such working folder: {working_folder}")
+    if ctas:
+        try:
+            argument_types.ctas(ctas)
+        except argparse.ArgumentTypeError:
+            raise ValueError(
+                f"ctas takes FIRST:COUNT with a positive count, such as 0:64, got {ctas!r}"
+            ) from None
     out = cwd / out_folder
     arguments = ["record", "--out", str(out)]
     for option, value in (("--kernel", kernel), ("--ctas", ctas)):

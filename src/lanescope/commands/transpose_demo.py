@@ -2,7 +2,7 @@ import argparse
 import pathlib
 
 from lanescope import demos, text_view, trace_reports
-from lanescope.commands import layout_changes, trace_views
+from lanescope.commands import argument_types, layout_changes, trace_views
 from lanescope.fixes import layouts
 from lanescope.model.counters import count_instructions, worst_first
 
@@ -12,7 +12,7 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     demo = commands.add_parser("demo", help="write and analyze the trace of a tiled transpose")
     demo.add_argument(
         "--out",
-        type=pathlib.Path,
+        type=argument_types.trace_file,
         default=pathlib.Path("transpose.npz"),
         help="trace file to write, %(default)s by default",
     )

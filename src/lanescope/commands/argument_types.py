@@ -1,5 +1,6 @@
 import argparse
 import math
+import pathlib
 
 from lanescope.fixes import codegen, layouts
 from lanescope.nsight import calibration
@@ -89,23 +90,34 @@ def ctas(text: str) -> tuple[int, int]:
 def padding(text: str) -> layouts.Padding:
     """Parse ROW_BYTES:PAD_BYTES into a padding."""
     row_bytes, pad_bytes = _integer_pair(text, ":")
+    if row_bytes <= 0 or pad_bytes <= 0:
+        raise argparse.ArgumentTypeError("expected ROW_BYTES:PAD_BYTES with positive sizes")
     return layouts.Padding(row_bytes, pad_bytes)
+
+
+def trace_file(text: str) -> pathlib.Path:
+    """Parse the name of a trace file to write, which every command reads by its suffix."""
+    path = pathlib.Path(text)
+    if path.suffix != ".npz":
+        raise argparse.ArgumentTypeError(f"expected a file name that ends in .npz, got {text!r}")
+    return path
 
 
 def line_xor(text: str) -> tuple[int, int, int, bool, tuple[int, ...]]:
     """Parse ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, such as 36:4:8:columns:0,0,0x1."""
     parts = text.split(":")
+    wrong = argparse.ArgumentTypeError(
+        "expected ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, such as "
+        f"36:4:8:columns:0,0,0x1, with the order rows or columns, got {text!r}"
+    )
     try:
         row_bytes, element_bytes, columns = (int(part, 0) for part in parts[:3])
         order, masks = parts[3:]
         found = tuple(int(mask, 0) for mask in masks.split(",") if mask)
     except ValueError:
-        order = ""
+        raise wrong from None
     if order not in ("rows", "columns"):
-        raise argparse.ArgumentTypeError(
-            "expected ROW_BYTES:ELEMENT_BYTES:COLUMNS:ORDER:MASKS, such as "
-            f"36:4:8:columns:0,0,0x1, with the order rows or columns, got {text!r}"
-        )
+        raise wrong
     return row_bytes, element_bytes, columns, order == "columns", found
 
 

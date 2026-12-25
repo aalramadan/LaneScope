@@ -21,7 +21,7 @@ Try LaneScope in your browser, with no install.
 
 ### 👉 [aalramadan.github.io/LaneScope](https://aalramadan.github.io/LaneScope/)
 
-The demo opens on a summary that ranks the conflicts of the recordings below, largest first.
+The demo opens on a summary that ranks the conflicts of the recordings below, largest first. The button "Compare two recordings" then shows llama.cpp before and after its fix, side by side.
 
 | Example | What it shows |
 |---|---|
@@ -32,6 +32,7 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | Histogram | Bins of a shared histogram that the input values pick, a conflict that no padding or swizzle removes |
 | llama.cpp indexer | The conflicts LaneScope found in llama.cpp, before and after the fix that llama.cpp merged in [pull request #31803](https://github.com/ggml-org/llama.cpp/pull/31803) ([details](https://github.com/aalramadan/LaneScope/tree/main/examples/llama.cpp)) |
 | nvForest inference | The conflict LaneScope found in the inference kernel of nvForest, before and after the fix that nvForest merged in [pull request #296](https://github.com/rapidsai/nvforest/pull/296) ([details](https://github.com/aalramadan/LaneScope/tree/main/examples/nvforest)) |
+| TPU results | The estimated cycles, registers, and memory of a matrix multiplication in Pallas on a TPU |
 
 > [!NOTE]
 > The page runs the whole analysis inside your browser. Recording your own program needs the local install below.
@@ -45,7 +46,8 @@ The demo opens on a summary that ranks the conflicts of the recordings below, la
 | 📊 Nsight-matching counts | The wavefronts and sectors that Nsight Compute reports, computed from the recorded addresses |
 | 🛠️ Fix search | Paddings, swizzles, column layouts, and packings of rows ranked by the conflicts each removes, each written as code, also for conflicts that follow the input values |
 | 🚦 Launch check | For each fix, whether the kernel still launches with as many thread blocks per streaming multiprocessor (SM), from its shared memory, threads, registers, and block barriers |
-| ⚖️ Before and after | Two recordings side by side, with the passes and the time of each kernel before and after a fix |
+| ⚖️ Before and after | Two recordings side by side in the browser, in the terminal, or as an HTML page, with the passes and the time of each kernel before and after a fix |
+| 📄 Nsight Compute reports | The kernels and lines of a report that you already have, ranked by the extra passes that Nsight Compute measured |
 | ⏱️ Kernel times | The time of each kernel in a run without the recorder, beside its conflicts |
 | 🧮 TPU mode | The estimated cycles, spills, on-chip memory, and busiest source lines of a Pallas kernel for a TPU, compiled without a TPU, with its block sizes ranked |
 | 🔌 No rebuild | Any CUDA program, including the Triton kernels that PyTorch compiles |
@@ -240,7 +242,26 @@ Kernel times: lanescope time run1 times each kernel with the command of its reco
 
 The column `of kernel` gives the extra passes of a line as a part of all the passes of its kernel. A fix of the line cuts the passes of the kernel by this part. A star marks a line whose banks follow the values that the kernel reads, such as the bins of a histogram. A layout change removes such conflicts in part at most. `lanescope suggest` ranks each change on the recorded values. `lanescope gui run1` opens on the same ranking. A click on a line opens the launch where the line wastes the most passes.
 
-A program built on a template library, such as CUB, launches one kernel per template instance. The summary adds these instances up in one row per template. The generic kernels of CUTLASS, such as the GEMM kernels of cuBLAS, keep one row per instance, since each instance runs the code of another operator. `lanescope summary --instances` lists every instance, while a row of the GUI opens into its instances.
+A program built on a template library, such as CUB, launches one kernel per template instance. The summary adds these instances up in one row per template. The generic kernels of CUTLASS, such as the GEMM kernels of cuBLAS, keep one row per instance, since each instance runs the code of another operator. `lanescope summary --instances` lists every instance, while a row of the GUI opens into its instances. In a program with many kernels, `lanescope summary run1 --kernel transpose` adds up only the kernels whose names contain the given text.
+
+### 📄 Start from an Nsight Compute Report
+
+A report of Nsight Compute already holds the passes of each source line. Therefore, `lanescope summary` also reads such a report and ranks its kernels and lines in the same way. The report needs the source counters, which the section `SourceCounters` collects.
+
+```console
+$ ncu --section SourceCounters -o report python examples/conflict_kinds.py
+...
+$ lanescope summary report.ncu-repz
+report.ncu-repz: 8 launches of 4 kernels, measured by Nsight Compute
+Shared memory: 58,971 passes where 10,576 would do. Bank conflicts add 48,395 of them (82.1%).
+...
+A report of Nsight Compute holds no addresses. A recording shows the lanes of each access and ranks the fixes, and these commands record the worst kernels:
+lanescope record --out FOLDER --kernel transpose -- ./my_app
+lanescope record --out FOLDER --kernel histogram -- ./my_app
+lanescope record --out FOLDER --kernel tree_sum -- ./my_app
+```
+
+The counts equal those of the recording above. However, a report holds no addresses, which LaneScope needs to rank the fixes. Therefore, the output ends with the commands that record the worst kernels. Reading a report takes neither a GPU nor Nsight Compute itself, only the Python package `ncu-report`, which the `gpu` extra installs.
 
 ### ⚖️ Check a Fix
 
@@ -282,6 +303,8 @@ within spread: the rounds of the two sides lie apart by less than the larger of 
 
 The padding removes every extra pass of the transpose and makes it 1.27 times faster on an RTX 5070 Laptop GPU. It leaves the three other kernels unchanged, with equal passes in the two recordings. Their speedup column reads `within spread`, a difference smaller than the variation between the rounds, which counts as no change.
 
+`lanescope compare before after -o comparison.html` writes the comparison as an HTML page that opens without LaneScope, for example as the attachment of a pull request. A name that ends in `.md` gives GitHub Markdown instead. The page also lists the source lines whose passes changed most. `lanescope gui before after` shows the same comparison in the browser, where a click on a count opens the launch with the most extra passes.
+
 > [!TIP]
 > Time the two recordings in one `lanescope time` call, which runs them in turns. Kernel times depend on the clock frequency of the GPU. A laptop lowers that frequency to save power. In such a state of the same laptop, the transpose took 2.75 ms before the padding and 1.85 ms after, 1.49 times faster. Therefore, times from two separate calls do not compare.
 
@@ -317,7 +340,7 @@ kernel.1
 
 The input and output blocks take two copies each, since Pallas loads the next block while the kernel computes on the current one. In the example, the line with `jnp.dot` has an instruction in 524 of the 799 bundles (65.6%). The compiler also adds 19 spill stores and 19 fills of vector registers.
 
-The command `lanescope tpu suggest` compiles every combination of the `--try` values and ranks the settings by their estimated cycles. It runs as many compiles at a time as the processors and the free memory allow, at about 6 GiB each, or as many as `--jobs` gives. A compile that takes longer than `--timeout`, 600 seconds by default, stops without ending the search. The table always keeps the current setting. A setting whose blocks exceed the VMEM limit of the chip appears below the table. A warning marks each setting whose grid leaves part of an array out, since its result may be wrong.
+The command `lanescope tpu suggest` compiles every combination of the `--try` values and ranks the settings by their estimated cycles. It runs as many compiles at a time as the processors and the free memory allow, at about 6 GiB each, or as many as `--jobs` gives. A compile that takes longer than `--timeout`, 600 seconds by default, stops without ending the search. The table always keeps the current setting. A setting whose blocks exceed the VMEM limit of the chip appears below the table. A warning marks each setting whose grid leaves part of an array out, since its result may be wrong. A setting with a block larger than its array ranks last, since its kernel never runs.
 
 ```console
 $ lanescope tpu suggest examples/tpu_matmul.py --try bm=256,512,1024 --try bk=512,2048 --try bn=256,512
@@ -350,6 +373,14 @@ The estimate of the compiler may favor settings that spill, since a spill can co
 lanescope tpu time examples/tpu_matmul.py --try bm=256,512 --try bk=512,2048 --try bn=256,512
 ```
 
+The option `--json FILE` of the three commands saves their result. `lanescope gui check.json suggest.json` opens such files in the browser, with the cycles, the memory of each buffer, and the busiest source lines of a check, the ranking of a search, and the measured times beside the estimates.
+
+```bash
+lanescope tpu check examples/tpu_matmul.py --json check.json
+lanescope tpu suggest examples/tpu_matmul.py --try bm=256,512 --try bk=512,2048 --json suggest.json
+lanescope gui check.json suggest.json
+```
+
 The estimate also takes each value that a kernel loads from memory as zero. The splash attention of JAX, for example, loads a flag for each block that says whether the mask needs the block. With every flag at zero, the estimate leaves out the work of all blocks. Therefore, `tpu check` and `tpu suggest` name each branch and each loop that a loaded value decides.
 
 ### 🤖 Use with Coding Agents
@@ -377,10 +408,10 @@ Two projects merged a fix for conflicts that LaneScope found in their kernels.
 | `record` | Records the memory accesses of a CUDA or Python program |
 | `import` | Turns the launch files of a recording into traces and removes them with `--prune` |
 | `build` | Builds the recorder for a GPU architecture |
-| `gui` | Opens the browser GUI |
-| `summary` | Ranks the kernels and source lines of a recording by their extra passes |
+| `gui` | Opens the browser GUI on recordings, traces, and the saved results of `tpu` |
+| `summary` | Ranks the kernels and source lines of a recording or of an Nsight Compute report by their extra passes |
 | `time` | Times every kernel of a recorded program without the recorder |
-| `compare` | Compares the passes and the kernel times of two recordings |
+| `compare` | Compares the passes and the kernel times of two recordings, also as an HTML page |
 | `explain` | Lists the memory instructions of a trace, worst first |
 | `lanes` | Shows where each thread of a warp lands |
 | `suggest` | Ranks the paddings, swizzles, column layouts, and packings of rows of a buffer |
@@ -437,10 +468,10 @@ These modules carry out the steps of How It Works.
 |---|---|---|
 | 1 | `recorder/` | Records the address of each thread at every memory access, through Compute Sanitizer, and times the kernels of a run without the recorder, through CUPTI |
 | 2 | `model/` | Counts wavefronts and sectors from the addresses and marks the conflicts that the input values decide |
-| 3 | `summary.py`, `recording_comparison.py` | Add up the counts of every launch by kernel and by source line, and compare two recordings |
+| 3 | `summary.py`, `recording_comparison.py`, `line_changes.py` | Add up the counts of every launch by kernel and by source line, and compare two recordings |
 | 4 | `fixes/` | Tries paddings, swizzles, column layouts, and packings of rows on the recorded addresses, ranks them, and checks each against the launch limits |
 | 5 | `gui/`, `commands/`, `mcp_server.py` | Show the results |
-| 6 | `nsight/` | Checks the counts against Nsight Compute |
+| 6 | `nsight/` | Checks the counts against Nsight Compute and ranks the kernels of its reports |
 | TPU | `tpu/` | Compiles Pallas kernels for a TPU without the chip, reads the cycles, spills, VMEM buffers, and source lines from the compiler files, and times the settings on a TPU |
 
 ## 🧑‍💻 Development

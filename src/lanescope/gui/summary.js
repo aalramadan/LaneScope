@@ -63,7 +63,7 @@ function renderNotes(data) {
   if (data.without_lines) {
     notes.push(
       `No source lines in ${format.count(data.without_lines)} of ${launchCountText(data.traces)}. ` +
-        "Build the program with -lineinfo, such as nvcc -lineinfo, to see the line of each instruction.",
+        "For kernels that you build, -lineinfo, such as nvcc -lineinfo, gives the line of each instruction.",
     );
   }
   if (data.unreadable) {

@@ -225,7 +225,10 @@ def test_the_text_of_global_memory_points_to_the_lanes_of_the_worst_line():
 def test_the_notes_of_a_summary_name_missing_lines_and_bad_files():
     lossy = dataclasses.replace(facts(demos.transpose_trace()), dropped=5, has_lines=False)
     notes = summary_text.notes(summary.summarize([("a", "a", lossy), ("b", "b", None)]))
-    assert notes[0].startswith("No source lines in 1 of 1 launch. Build the program with -lineinfo")
+    assert notes[0] == (
+        "No source lines in 1 of 1 launch. For kernels that you build, -lineinfo, such as nvcc "
+        "-lineinfo, gives the line of each instruction."
+    )
     assert notes[1] == "skipped 1 file without a trace"
 
 

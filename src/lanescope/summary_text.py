@@ -488,8 +488,8 @@ def notes(data: dict) -> list[str]:
     traces = plural(data["traces"], "launch")
     if data["without_lines"]:
         found.append(
-            f"No source lines in {data['without_lines']} of {traces}. Build the program with "
-            "-lineinfo, such as nvcc -lineinfo, to see the line of each instruction."
+            f"No source lines in {data['without_lines']} of {traces}. For kernels that you "
+            "build, -lineinfo, such as nvcc -lineinfo, gives the line of each instruction."
         )
     if data["unreadable"]:
         found.append(unreadable_files_note(data))

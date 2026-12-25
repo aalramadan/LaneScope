@@ -3,13 +3,12 @@ import dataclasses
 import numpy as np
 
 from lanescope.model import async_copy, batch_counts, global_memory, shared_memory
+from lanescope.model.equal_rows import key_classes
 from lanescope.model.global_memory import LINE_BYTES
 from lanescope.trace import Kind, Space, Trace
 
 InstructionKey = tuple[int, int, int, int]
 _ZERO_LANE = np.iinfo(np.uint64).max
-# An odd 64-bit constant of the hash of FNV-1a, which spreads the bits of each column.
-_HASH_MULTIPLIER = np.uint64(0x100000001B3)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,7 +172,7 @@ def row_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
 
     The class of a row is the place of its first row in the returned array.
     """
-    return _key_classes(row_keys(trace))
+    return key_classes(row_keys(trace))
 
 
 def pattern_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
@@ -186,29 +185,7 @@ def pattern_classes(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
     pcs, inverse = np.unique(trace.pc, return_inverse=True)
     _, opcodes = np.unique([trace.opcode(pc) for pc in pcs.tolist()], return_inverse=True)
     keys[:, 0] = opcodes.reshape(-1)[inverse.reshape(-1)]
-    return _key_classes(keys)
-
-
-def _key_classes(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    # Sorting one hash per row is far faster than sorting whole rows. Comparing every row
-    # with the first row of its hash keeps the result exact.
-    _, first, inverse = np.unique(row_hashes(keys), return_index=True, return_inverse=True)
-    if not np.array_equal(keys, keys[first[inverse]]):
-        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    order = np.argsort(first)
-    place = np.empty_like(order)
-    place[order] = np.arange(order.size)
-    return first[order], place[inverse.reshape(-1)]
-
-
-def row_hashes(keys: np.ndarray) -> np.ndarray:
-    """Return one 64-bit hash per row of a matrix of unsigned integers."""
-    # Unsigned integers wrap, which makes this a hash modulo 2**64.
-    hashes = np.zeros(len(keys), dtype=np.uint64)
-    for column in keys.T:
-        hashes = (hashes ^ column) * _HASH_MULTIPLIER
-        hashes ^= hashes >> np.uint64(29)
-    return hashes
+    return key_classes(keys)
 
 
 def count_row(trace: Trace, row: int) -> tuple[int, int, int, int]:

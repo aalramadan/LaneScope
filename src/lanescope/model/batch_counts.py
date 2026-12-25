@@ -6,6 +6,7 @@ from collections.abc import Callable
 import numpy as np
 
 from lanescope.model import async_copy, shared_memory
+from lanescope.model.equal_rows import key_classes
 from lanescope.model.global_memory import SECTOR_BYTES
 from lanescope.model.shared_memory import BANKS, WAVEFRONT_BYTES, WORD_BYTES
 from lanescope.trace import WARP_SIZE, WIDTHS, Kind, Space, Trace
@@ -55,6 +56,13 @@ _SECTOR_MAP_BITS = np.array(
     ],
     dtype=np.uint8,
 )
+
+
+# The arrays of RowShapes that the counts of shared rows read.
+_ROW_ARRAYS = (
+    "active", "width", "codes", "bypass", "swap", "increment", "spin", "matrices", "atomic",
+    "distinct", "loads", "matrix", "copies", "sources", "sourced", "writes", "sectors",
+)  # fmt: skip
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,11 +145,15 @@ class RowShapes:
         """Return the counts of the rows at their recorded addresses or at the ones given.
 
         The addresses given may hold several layouts of the rows one after another, the
-        rows of each layout in their order.
+        rows of each layout in their order. Each of several layouts must keep apart the lanes
+        that the recorded addresses keep apart, as every layout change does.
         """
         if addresses is None:
             return self._count(self.addresses)
-        return self._repeated(len(addresses) // max(len(self), 1))._count(addresses)
+        times = len(addresses) // max(len(self), 1)
+        if times > 1 and self._counts_by_pattern:
+            return self._count_patterns(addresses, times)
+        return self._repeated(times)._count(addresses)
 
     def copy_read_excess(self, addresses: np.ndarray | None = None) -> np.ndarray:
         """Return the excess sectors of the global reads of each cp.async that writes a shared row.
@@ -152,6 +164,70 @@ class RowShapes:
         if addresses is not None:
             return self._repeated(len(addresses) // max(len(self), 1))._read_excess(addresses)
         return self._read_excess(self.addresses)
+
+    @functools.cached_property
+    def _counts_by_pattern(self) -> bool:
+        """Return whether every row counts from the banks of its lanes and their equalities.
+
+        A turn of all banks alike then keeps the counts. The compare-and-swaps of spin loops
+        count lines, 16-byte copies that bypass L1 count rows, and narrow lanes share words.
+        """
+        copies = self.copies & self.bypass & (self.width == async_copy.ROW_BYTES)
+        plain = (self.distinct | self.loads | self.matrix | self.atomic | self.copies) & ~self.spin
+        return bool((plain & ~copies & (self.width >= WORD_BYTES)).all())
+
+    @functools.cached_property
+    def _pattern_rows(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return a class per row of equal rules, copies, and equal lanes, with its first lane.
+
+        The third array holds a byte of ones for each active lane.
+        """
+        lead = self.active.argmax(axis=1)
+        same = np.where(self.active, self.addresses, _NO_WORD)
+        order = np.argsort(same, axis=1)
+        ordered = np.take_along_axis(same, order, axis=1)
+        steps = np.zeros(order.shape, dtype=np.uint64)
+        steps[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
+        # The rank of each address among the distinct ones of its row marks the equal lanes.
+        equal = np.empty_like(steps)
+        np.put_along_axis(equal, order, np.cumsum(steps, axis=1, dtype=np.uint64), axis=1)
+        shared = self.copies[:, None]
+        columns = [self.codes, self.width, self.loads, self.atomic, self.copies]
+        keys = np.column_stack(
+            [
+                *(column.astype(np.uint64) for column in columns),
+                self.active.astype(np.uint64),
+                equal,
+                np.where(shared, self.sources, np.uint64(0)),
+                (shared & self.sourced).astype(np.uint64),
+            ]
+        )
+        ones = np.where(self.active, 0xFF, 0).astype(np.uint8)
+        return key_classes(keys)[1], lead, ones
+
+    def _count_patterns(self, addresses: np.ndarray, times: int) -> RowCounts:
+        """Return the counts of several layouts of the rows, each distinct pattern counted once."""
+        classes, lead, ones = self._pattern_rows
+        first = addresses[np.arange(len(addresses)), np.tile(lead, times)]
+        banks = ((addresses - first[:, None]) // np.uint64(WORD_BYTES)).astype(np.uint8)
+        banks &= np.tile(ones, (times, 1)) & np.uint8(BANKS - 1)
+        # The banks of 32 lanes, a byte each, fill four words of the key.
+        keys = np.column_stack([np.tile(classes, times).astype(np.uint64), banks.view(np.uint64)])
+        distinct, inverse = key_classes(keys)
+        counted = self._taken(distinct % len(self))._count(addresses[distinct])
+        return RowCounts(
+            counted.achieved[inverse],
+            counted.ideal[inverse],
+            counted.excessive[inverse],
+            counted.conflicts[inverse],
+        )
+
+    def _taken(self, rows: np.ndarray) -> "RowShapes":
+        """Return the shapes of these rows, none of which pairs with another row."""
+        taken = copy.copy(self)
+        for name in _ROW_ARRAYS:
+            setattr(taken, name, getattr(self, name)[rows])
+        return taken
 
     @functools.cached_property
     def reads_follow_writes(self) -> bool:
@@ -228,8 +304,7 @@ class RowShapes:
         other than an increment.
         """
         width = self.width.astype(np.int64)
-        plain = np.array([_GROUP_LANES.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
-        lanes = np.where(self.matrix, _MATRIX_LANES, plain)
+        lanes = np.where(self.matrix, _MATRIX_LANES, phase_lanes(width))
         groups = _LANES[None, :] // lanes[:, None]
         moving = self.active & ~(
             self.matrix[:, None] & (_LANES // _MATRIX_LANES >= self.matrices[:, None])
@@ -404,6 +479,11 @@ class RowShapes:
             by_sectors = _sector_counts(sources, sourced, self.width[at])[2]
             found[at] = np.where(writes, by_writes, np.where(sourced.any(axis=1), by_sectors, 0))
         return found
+
+
+def phase_lanes(width: np.ndarray) -> np.ndarray:
+    """Return the lanes that one bank phase of an access of each width serves."""
+    return np.array([_GROUP_LANES.get(size, 1) for size in range(max(WIDTHS) + 1)])[width]
 
 
 def _tiled(rows: np.ndarray, times: int) -> np.ndarray:

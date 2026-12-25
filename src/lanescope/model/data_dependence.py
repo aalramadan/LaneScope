@@ -3,7 +3,8 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from lanescope.model.counters import InstructionCounters, InstructionKey, row_hashes
+from lanescope.model.counters import InstructionCounters, InstructionKey
+from lanescope.model.equal_rows import row_hashes
 from lanescope.trace import Space, Trace
 
 # A layout sets the addresses of an instruction, therefore its warps repeat a few

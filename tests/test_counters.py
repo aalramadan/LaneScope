@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from lanescope import demos
-from lanescope.model import counters
+from lanescope.model import counters, equal_rows
 from lanescope.model.counters import count_instructions, count_row, instruction_key, worst_first
 from lanescope.trace import WARP_SIZE, Access, Kind, Space, Trace
 
@@ -168,7 +168,7 @@ def test_count_keeps_two_copies_apart_when_only_their_global_addresses_differ():
 def test_distinct_rows_stay_exact_when_every_row_hash_collides(monkeypatch):
     trace = random_trace(0)
     expected = counters.distinct_rows(trace)
-    monkeypatch.setattr(counters, "row_hashes", lambda keys: np.zeros(len(keys), np.uint64))
+    monkeypatch.setattr(equal_rows, "row_hashes", lambda keys: np.zeros(len(keys), np.uint64))
     found = counters.distinct_rows(trace)
     assert all(np.array_equal(a, b) for a, b in zip(found, expected, strict=True))
     assert len(found[0]) > 1

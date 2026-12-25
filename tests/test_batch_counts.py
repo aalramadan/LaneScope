@@ -392,3 +392,32 @@ def test_bank_counts_of_a_moved_layout_equal_the_counts_of_its_addresses(arch):
     by_banks, by_addresses = shapes.bank_counts(twice), shapes.counts(twice)
     for name in ("achieved", "ideal", "excessive", "conflicts"):
         np.testing.assert_array_equal(getattr(by_banks, name), getattr(by_addresses, name))
+
+
+def test_the_counts_of_stacked_layouts_equal_those_of_each_layout_alone(trace, monkeypatch):
+    shared = trace.select(trace.space == Space.SHARED)
+    shapes = batch_counts.RowShapes(shared)
+    copies = shapes.copies & shapes.bypass & (shapes.width == 16)
+    rows = np.flatnonzero((shapes.width >= 4) & ~shapes.spin & ~copies)
+    picked = shared.select(np.repeat(rows, 2))
+    shapes = batch_counts.RowShapes(picked)
+    addresses = picked.addr
+    layouts = [
+        addresses,
+        addresses ^ ((addresses >> np.uint64(5)) & np.uint64(0x70)),
+        addresses ^ ((addresses >> np.uint64(3)) & np.uint64(0x30)),
+        addresses + np.uint64(64) * picked.active(),
+    ]
+    alone = [shapes.counts(layout) for layout in layouts]
+    counted = []
+    count = batch_counts.RowShapes._count
+    monkeypatch.setattr(
+        batch_counts.RowShapes,
+        "_count",
+        lambda shapes, moved: counted.append(len(moved)) or count(shapes, moved),
+    )
+    stacked = shapes.counts(np.concatenate(layouts))
+    for name in ("achieved", "ideal", "excessive", "conflicts"):
+        expected = np.concatenate([getattr(found, name) for found in alone])
+        np.testing.assert_array_equal(getattr(stacked, name), expected, err_msg=name)
+    assert sum(counted) <= 3 * len(rows)

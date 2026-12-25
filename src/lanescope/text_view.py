@@ -46,17 +46,17 @@ def listed(items: list[str]) -> str:
     return f"{', '.join(items[:-1])}, and {items[-1]}"
 
 
-def recorded_later_note(later: int, lost: int) -> str:
-    """Return the sentence on the launches with lost accesses that a later launch made up for."""
-    if not later:
+def recorded_elsewhere_note(elsewhere: int, lost: int) -> str:
+    """Return the sentence on the launches with lost accesses that another launch makes up for."""
+    if not elsewhere:
         return ""
-    if later < lost:
+    if elsewhere < lost:
         return (
-            f" For {later:,} of them, a later launch of the same kernel recorded every access, "
-            "and none did for the rest."
+            f" For {elsewhere:,} of them, another launch of the same kernel recorded every "
+            "access, and none did for the rest."
         )
-    whole = "later launch of the same kernel recorded every access."
-    return f" A {whole}" if lost == 1 else f" For each of them, a {whole}"
+    whole = "nother launch of the same kernel recorded every access."
+    return f" A{whole}" if lost == 1 else f" For each of them, a{whole}"
 
 
 def pc_names(pcs: list[str]) -> str:

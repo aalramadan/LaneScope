@@ -13,7 +13,7 @@ from lanescope.text_view import (
     WITHOUT_OPCODE_RULES,
     plural,
     printable,
-    recorded_later_note,
+    recorded_elsewhere_note,
 )
 
 # The memory, the counted unit, and the cause of the extra units of each unit.
@@ -452,11 +452,11 @@ def _scope_clauses(scope: dict) -> list[Sentence]:
 
 
 def _dropped_remedy(dropped: dict) -> str:
-    """Return the remedy for lost records: a later launch that lost none, or a new recording
+    """Return the remedy for lost records: another launch that lost none, or a new recording
     with the capacity that the other launches need if known."""
-    later = dropped.get("recorded_later", 0)
-    effect = f" Their counts are low.{recorded_later_note(later, dropped['traces'])}"
-    if later == dropped["traces"]:
+    elsewhere = dropped.get("recorded_elsewhere", 0)
+    effect = f" Their counts are low.{recorded_elsewhere_note(elsewhere, dropped['traces'])}"
+    if elsewhere == dropped["traces"]:
         return effect
     if dropped.get("capacity") is None:
         return effect + DROPPED_REMEDY

@@ -451,10 +451,9 @@ def test_import_gives_the_facts_of_each_trace_that_its_report_needs(tmp_path):
     )
 
 
-def test_a_launch_counts_as_recorded_later_when_a_whole_launch_of_its_shape_follows():
-    launches = [("a", 0, 0), ("a", 1, 7), ("b", 2, 7), ("a", 3, 7), ("a", 4, 0), ("a", 5, 7)]
-    found = capture.recorded_later([((shape,), at, lost) for shape, at, lost in launches])
-    assert found == [False, True, False, True, False, False]
+def test_a_launch_counts_as_recorded_elsewhere_when_its_shape_has_a_whole_launch():
+    found = capture.recorded_elsewhere([("a", 7), ("b", 7), ("a", 0), ("a", 7), ("c", 0)])
+    assert found == [True, False, False, True, False]
 
 
 def test_import_warns_about_accesses_of_widths_without_a_rule_and_names_them(tmp_path):
@@ -697,6 +696,17 @@ def test_environment_passes_the_largest_capacity_that_the_host_can_pin(tmp_path)
     build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
     env = capture.environment(build, tmp_path, base={})
     assert env["LANESCOPE_LARGEST_CAPACITY"] == str(capture.largest_capacity())
+
+
+@pytest.mark.parametrize(("free", "expected"), [(50 << 30, 5 << 30), (900 << 30, 16 << 30)])
+def test_the_larger_buffers_write_at_most_a_tenth_of_the_free_disk_space(
+    tmp_path, monkeypatch, free, expected
+):
+    build = RecorderBuild(tmp_path / "lib.so", tmp_path / "patches.cubin", tmp_path / "libsan.so")
+    usage = shutil.disk_usage(tmp_path)._replace(free=free)
+    monkeypatch.setattr(capture.shutil, "disk_usage", {tmp_path: usage}.get)
+    env = capture.environment(build, tmp_path, base={})
+    assert env["LANESCOPE_LARGER_BYTES"] == str(expected)
 
 
 def test_environment_passes_the_launch_limit_only_when_set(tmp_path):
@@ -1769,6 +1779,37 @@ def test_a_kernel_with_more_accesses_than_the_largest_capacity_keeps_the_first_s
     monkeypatch.setattr(capture, "largest_capacity", lambda: 250)
     _, out_dir = record_script(tmp_path, LAUNCHES_PAST_THE_CAPACITY, capacity=20)
     assert buffer_uses(out_dir)[3:6] == [(204, 204, 100), (20, 20, 284), (20, 6, 0)]
+
+
+# Each launch waits for the one before it.
+TWO_REPEATED_KERNELS = (
+    COUNT_PRELUDE
+    + r"""
+driver = Driver()
+out = driver.alloc(4 * 64)
+for name, launches in (("scale_rows", 4), ("other_rows", 3)):
+    kernel = count_kernel(driver, name)
+    for _ in range(launches):
+        launch(driver, kernel, out, 100)
+        driver._call_driver_function("cuCtxSynchronize")
+driver.close()
+"""
+)
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    ("whole_launches", "first_kernel", "second_kernel"),
+    [(16, [20, 204, 204, 20], [20, 204, 20]), (0.9, [20] * 4, [20] * 3)],
+)
+def test_repeated_launches_take_an_eighth_of_the_disk_space_for_larger_buffers(
+    tmp_path, monkeypatch, whole_launches, first_kernel, second_kernel
+):
+    whole = count_records(100) * capture.RECORD_DTYPE.itemsize
+    limit = int(whole_launches * whole)
+    monkeypatch.setattr(capture, "larger_record_bytes", lambda folder: limit)
+    _, out_dir = record_script(tmp_path, TWO_REPEATED_KERNELS, capacity=20)
+    assert [records for _, records, _ in buffer_uses(out_dir)] == first_kernel + second_kernel
 
 
 # The second launches of the three kernels take 1.09 GB of records together, more than the

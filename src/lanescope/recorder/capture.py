@@ -71,7 +71,6 @@ class TraceFacts(typing.NamedTuple):
     skipped_widths: dict[int, int] = {}
     changed_sources: tuple[str, ...] = ()
     shape: tuple = ()
-    launch: int = 0
 
 
 class ImportedTrace(typing.NamedTuple):
@@ -104,6 +103,8 @@ LAUNCH_FACTS = (
 )  # fmt: skip
 # The header and the counters of a launch in pinned memory, before its records.
 BUFFER_BYTES = 72
+# The most bytes of records that the buffers past the first size write for one process.
+LARGER_RECORD_BYTES = 16 << 30
 # Without the SASS of each kernel, a trace cannot tell ldmatrix, cp.async, or the kind of an
 # atomic from a plain access.
 WITHOUT_DISASSEMBLER = (
@@ -157,6 +158,7 @@ def environment(
     env["LANESCOPE_PATCHES"] = str(build.patches)
     env["LANESCOPE_CAPACITY"] = str(capacity)
     env["LANESCOPE_LARGEST_CAPACITY"] = str(largest_capacity())
+    env["LANESCOPE_LARGER_BYTES"] = str(larger_record_bytes(out_dir))
     env["LANESCOPE_CTAS"] = f"{ctas[0]}:{ctas[1]}"
     if kernel:
         env["LANESCOPE_KERNEL"] = kernel
@@ -169,6 +171,12 @@ def largest_capacity() -> int:
     """Return the most records per launch whose buffer takes at most half the memory of the host."""
     host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     return max(1, (host // 2 - BUFFER_BYTES) // RECORD_DTYPE.itemsize)
+
+
+def larger_record_bytes(folder: pathlib.Path) -> int:
+    """Return the most bytes that the larger buffers of a process write to the disk of a folder."""
+    existing = next(path for path in (folder, *folder.parents) if path.exists())
+    return min(LARGER_RECORD_BYTES, shutil.disk_usage(existing).free // 10)
 
 
 def check_capacity(capacity: int) -> None:
@@ -530,14 +538,11 @@ def launch_shape(metadata: Mapping) -> tuple:
     )
 
 
-def recorded_later(launches: Sequence[tuple[tuple, int, int]]) -> list[bool]:
-    """Return for each launch, given as its shape, its number, and its dropped accesses, whether
-    it dropped accesses and a later launch of its shape dropped none."""
-    whole: dict[tuple, int] = {}
-    for shape, launch, dropped in launches:
-        if not dropped:
-            whole[shape] = max(launch, whole.get(shape, launch))
-    return [bool(dropped) and whole.get(shape, -1) > launch for shape, launch, dropped in launches]
+def recorded_elsewhere(launches: Sequence[tuple[tuple, int]]) -> list[bool]:
+    """Return for each launch, given as its shape and its dropped accesses, whether it dropped
+    accesses and another launch of its shape dropped none."""
+    whole = {shape for shape, dropped in launches if not dropped}
+    return [dropped > 0 and shape in whole for shape, dropped in launches]
 
 
 def prune_launch_files(imported: Sequence[ImportedTrace]) -> int:
@@ -768,5 +773,4 @@ def _facts(metadata: dict) -> TraceFacts:
         skipped_widths={int(k): v for k, v in metadata.get("skipped_widths", {}).items()},
         changed_sources=tuple(metadata.get("changed_sources", ())),
         shape=launch_shape(metadata),
-        launch=metadata["launch"],
     )

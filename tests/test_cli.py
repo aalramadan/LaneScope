@@ -1191,18 +1191,18 @@ def test_record_with_lost_records_advises_a_larger_capacity(tmp_path, monkeypatc
     [
         (
             [("a", 1000, 7), ("b", 1000, 9), ("a", 1007, 0)],
-            "For 1 of them, a later launch of the same kernel recorded every access, and none did "
+            "For 1 of them, another launch of the same kernel recorded every access, and none did "
             "for the rest. Record again with --capacity 1009",
             True,
         ),
         (
             [("a", 1000, 7), ("a", 1000, 9), ("a", 1009, 0)],
-            "For each of them, a later launch of the same kernel recorded every access.",
+            "For each of them, another launch of the same kernel recorded every access.",
             False,
         ),
     ],
 )
-def test_record_advises_a_larger_capacity_only_where_no_later_launch_kept_every_access(
+def test_record_advises_a_larger_capacity_only_where_no_other_launch_kept_every_access(
     tmp_path, monkeypatch, capsys, losses, sentence, advice
 ):
     fake_recorder(monkeypatch, status=0, launches=len(losses))

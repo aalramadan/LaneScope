@@ -100,9 +100,8 @@ class TraceFacts:
     blocks: int = 0
     # The records that the buffer kept, or 0 for a trace older than this count.
     records: int = 0
-    # What the recorder sizes a buffer by, and the number of the launch in its process.
+    # What the recorder sizes a buffer by.
     shape: tuple = ()
-    launch: int = 0
 
 
 def trace_files(root: pathlib.Path, limit: int) -> list[pathlib.Path]:
@@ -353,29 +352,28 @@ def trace_facts(trace: Trace) -> TraceFacts:
         blocks=math.prod(int(size) for size in grid) if isinstance(grid, list) and grid else 0,
         records=int(metadata.get("records", 0)),
         shape=capture.launch_shape(metadata),
-        launch=int(metadata.get("launch", 0)),
     )
 
 
-def _dropped_accesses(fills: list[tuple[tuple, int, int]], kept: list[int]) -> dict:
-    """Return what full record buffers left out, from the shape, the number, and the dropped
-    accesses of each launch and the records that it kept.
+def _dropped_accesses(fills: list[tuple[tuple, int, int]]) -> dict:
+    """Return what full record buffers left out, from the shape of each launch, the records that
+    it kept, and the accesses that it dropped.
 
-    `recorded_later` counts the launches that a later one of their shape recorded whole, and
+    `recorded_elsewhere` counts the launches that another one of their shape recorded whole, and
     `capacity` holds the records that the largest of the others needs, or None if unknown.
     """
-    later = capture.recorded_later(fills)
+    elsewhere = capture.recorded_elsewhere([(shape, dropped) for shape, _, dropped in fills])
     lost = [dropped for _, _, dropped in fills if dropped]
     # A launch needs one record for every access it made, kept or left out.
     needs = [
-        records + dropped
-        for (_, _, dropped), records, whole in zip(fills, kept, later, strict=True)
-        if dropped and records and not whole
+        kept + dropped
+        for (_, kept, dropped), whole in zip(fills, elsewhere, strict=True)
+        if dropped and kept and not whole
     ]
     return {
         "traces": len(lost),
         "records": sum(lost),
-        "recorded_later": sum(later),
+        "recorded_elsewhere": sum(elsewhere),
         "capacity": max(needs, default=None),
     }
 
@@ -401,7 +399,6 @@ def summarize(
     blocks: dict[str, collections.Counter[int]] = collections.defaultdict(collections.Counter)
     traces = unreadable = without_lines = 0
     fills: list[tuple[tuple, int, int]] = []
-    kept: list[int] = []
     runs: dict[str, None] = {}
     kernels: dict[tuple[str, str], dict] = {}
     lines: dict[tuple, dict] = {}
@@ -413,8 +410,7 @@ def summarize(
         runs[run] = None
         blocks[run][facts.blocks] += 1
         without_lines += not facts.has_lines
-        fills.append(((run, *facts.shape), facts.launch, facts.dropped))
-        kept.append(facts.records)
+        fills.append(((run, *facts.shape), facts.records, facts.dropped))
         kernel = kernels.setdefault((run, facts.kernel), _kernel_entry(run, facts.kernel))
         kernel["launches"] += 1
         for item in facts.instructions:
@@ -463,7 +459,7 @@ def summarize(
         "runs": list(runs),
         "totals": totals,
         "without_lines": without_lines,
-        "dropped": _dropped_accesses(fills, kept),
+        "dropped": _dropped_accesses(fills),
         "times": [_run_time(run, times[run]) for run in runs if run in times],
         "unreadable_times": list(unreadable_times),
         "kernels": sorted(templates.values(), key=_kernel_order),

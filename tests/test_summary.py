@@ -131,7 +131,9 @@ def test_files_without_a_trace_and_launches_with_lost_records_count_apart():
     data = summary.summarize([("bad.npz", "bad.npz", None), ("l.npz", "l.npz", lossy)])
     assert data["unreadable"] == 1
     assert data["traces"] == 1
-    assert data["dropped"] == {"traces": 1, "records": 12, "recorded_later": 0, "capacity": None}
+    assert data["dropped"] == {
+        "traces": 1, "records": 12, "recorded_elsewhere": 0, "capacity": None,
+    }  # fmt: skip
 
 
 def test_a_summary_keeps_only_the_worst_lines_of_each_unit(monkeypatch):
@@ -242,11 +244,11 @@ def test_lost_records_give_the_capacity_that_the_largest_of_their_launches_needs
     items = [
         ("r/a.npz", "r", dataclasses.replace(base, records=1000, dropped=300)),
         ("r/b.npz", "r", dataclasses.replace(base, records=1200, dropped=50)),
-        ("r/c.npz", "r", dataclasses.replace(base, records=4000)),
+        ("r/c.npz", "r", dataclasses.replace(base, records=4000, shape=("other",))),
     ]
     data = summary.summarize(items)
     assert data["dropped"] == {
-        "traces": 2, "records": 350, "recorded_later": 0, "capacity": 1300,
+        "traces": 2, "records": 350, "recorded_elsewhere": 0, "capacity": 1300,
     }  # fmt: skip
     text = summary_text.render_summary_text(data)
     assert text.splitlines()[1] == (
@@ -260,31 +262,31 @@ def lossy_run(*launches):
     """Return a summary of launches, each as its kernel, its kept records, and its lost ones."""
     base = facts(demos.transpose_trace())
     items = [
-        dataclasses.replace(base, shape=(kernel,), launch=launch, records=kept, dropped=lost)
-        for launch, (kernel, kept, lost) in enumerate(launches)
+        dataclasses.replace(base, shape=(kernel,), records=kept, dropped=lost)
+        for kernel, kept, lost in launches
     ]
-    return summary.summarize([(f"r/{item.launch}.npz", "r", item) for item in items])
+    return summary.summarize([(f"r/{at}.npz", "r", item) for at, item in enumerate(items)])
 
 
-def test_launches_with_lost_records_need_no_new_recording_once_a_later_one_kept_them_all():
+def test_launches_with_lost_records_need_no_new_recording_where_another_one_kept_them_all():
     data = lossy_run(("a", 1000, 300), ("a", 1300, 0))
     assert data["dropped"] == {
-        "traces": 1, "records": 300, "recorded_later": 1, "capacity": None,
+        "traces": 1, "records": 300, "recorded_elsewhere": 1, "capacity": None,
     }  # fmt: skip
     text = summary_text.render_summary_text(data)
     assert text.splitlines()[1] == (
         "Partial recording: a full record buffer left out 300 accesses of 1 launch. Their "
-        "counts are low. A later launch of the same kernel recorded every access."
+        "counts are low. Another launch of the same kernel recorded every access."
     )
 
 
-def test_lost_records_advise_the_capacity_of_the_launches_that_no_later_one_kept():
+def test_lost_records_advise_the_capacity_of_the_launches_that_no_other_one_kept():
     data = lossy_run(("a", 1000, 3000), ("b", 1000, 200), ("a", 4000, 0), ("c", 1000, 100))
     assert data["dropped"]["capacity"] == 1200
     text = summary_text.render_summary_text(data)
     assert text.splitlines()[1] == (
         "Partial recording: a full record buffer left out 3,300 accesses of 3 launches. Their "
-        "counts are low. For 1 of them, a later launch of the same kernel recorded every "
+        "counts are low. For 1 of them, another launch of the same kernel recorded every "
         "access, and none did for the rest. Record again with --capacity 1200 or with fewer "
         "thread blocks, such as --ctas 0:8."
     )

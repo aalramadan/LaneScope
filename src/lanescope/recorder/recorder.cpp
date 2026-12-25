@@ -48,6 +48,9 @@ constexpr u64 kMostRecords = u64{1} << 26;
 // The import of a launch takes up to this many times the memory of its records. A buffer larger
 // than the first size therefore takes at most this part of the memory that is available.
 constexpr size_t kImportCopies = 5;
+// Once a launch of a kernel had room for every access, further ones take larger buffers only
+// within this part of the bytes that all of them may write, which keeps a long run fast.
+constexpr u64 kRepeatPart = 8;
 // The manifest names at most this many of the kernels that the program launched.
 constexpr size_t kListedKernels = 100;
 // Without a launch limit, a process that has saved this many launches gets a warning.
@@ -114,6 +117,8 @@ struct Settings {
     u32 capacity = 1u << 18;
     // The most records that a launch after an overflow may get.
     u64 largest_capacity = 0;
+    // The most bytes of records that the launches with a buffer past the first size may write.
+    u64 larger_bytes = 0;
     u64 cta_first = 0;
     u64 cta_count = 64;
     std::string kernel_filter;
@@ -141,6 +146,11 @@ struct Settings {
                 settings.largest_capacity = std::min(settings.largest_capacity, kMostRecords);
             } else {
                 Warn("LANESCOPE_LARGEST_CAPACITY needs a count, keeping every buffer at its first size");
+            }
+        }
+        if (const char* value = std::getenv("LANESCOPE_LARGER_BYTES")) {
+            if (!ParseCount(value, &settings.larger_bytes)) {
+                Warn("LANESCOPE_LARGER_BYTES needs a count, keeping every buffer at its first size");
             }
         }
         if (const char* value = std::getenv("LANESCOPE_CTAS")) {
@@ -193,6 +203,13 @@ struct Slot {
 
 // The module, the kernel, the grid, and the block that launches with alike accesses share.
 using LaunchShape = std::tuple<CUmodule, std::string, std::array<u32, 6>>;
+
+// The most accesses that a launch past its buffer made, and whether a later launch of its shape
+// has a buffer for as many.
+struct Overflow {
+    u64 accesses = 0;
+    bool made_up = false;
+};
 
 // One recorded launch whose records wait until it has finished.
 struct PendingLaunch {
@@ -754,8 +771,8 @@ private:
         for (auto entry = ended_functions_.begin(); entry != ended_functions_.end();) {
             entry = entry->second == module ? ended_functions_.erase(entry) : std::next(entry);
         }
-        for (auto entry = needed_records_.begin(); entry != needed_records_.end();) {
-            entry = std::get<0>(entry->first) == module ? needed_records_.erase(entry) : std::next(entry);
+        for (auto entry = overflows_.begin(); entry != overflows_.end();) {
+            entry = std::get<0>(entry->first) == module ? overflows_.erase(entry) : std::next(entry);
         }
     }
 
@@ -935,13 +952,20 @@ private:
             pinned_limit_ = limit;
             SaveFinished(lock, data.context);
             const u32 capacity = WantedCapacity(launch.Shape());
+            const u64 larger_bytes = capacity > settings_.capacity ? capacity * sizeof(Record) : 0;
+            larger_bytes_ += larger_bytes;
             SlotResult result = TakeSlot(lock, data, capacity, limit, &slot);
-            if (result != SlotResult::kTaken && capacity > settings_.capacity) {
+            if (result != SlotResult::kTaken && larger_bytes > 0) {
+                larger_bytes_ -= larger_bytes;
                 result = TakeSlot(lock, data, settings_.capacity, limit, &slot);
             }
             if (result != SlotResult::kTaken) {
                 ++(result == SlotResult::kNoRoom ? counts_.memory_limit : counts_.allocation_failed);
                 return {};
+            }
+            const auto overflow = overflows_.find(launch.Shape());
+            if (overflow != overflows_.end() && slot.capacity >= overflow->second.accesses) {
+                overflow->second.made_up = true;
             }
             auto facts = device_facts_.find(data.device);
             if (facts != device_facts_.end()) {
@@ -1000,11 +1024,17 @@ private:
     enum class SlotResult { kTaken, kNoRoom, kNoMemory };
 
     // Returns the records that a launch needs once an earlier one of its shape has overflowed, or
-    // the first size. The caller holds mutex_.
+    // the first size, also where the records would pass the bytes left for larger buffers. The
+    // caller holds mutex_.
     u32 WantedCapacity(const LaunchShape& shape) const {
-        const auto needed = needed_records_.find(shape);
-        const bool grows = needed != needed_records_.end() && needed->second <= largest_capacity_;
-        return grows ? std::max(settings_.capacity, static_cast<u32>(needed->second)) : settings_.capacity;
+        const auto found = overflows_.find(shape);
+        if (found == overflows_.end()) {
+            return settings_.capacity;
+        }
+        const u64 records = found->second.accesses;
+        const u64 most = settings_.larger_bytes / (found->second.made_up ? kRepeatPart : 1);
+        const bool grows = records <= largest_capacity_ && larger_bytes_ + records * sizeof(Record) <= most;
+        return grows ? static_cast<u32>(records) : settings_.capacity;
     }
 
     // Gives a launch a kept slot or a new one, whose bytes count as pending. The lock opens while
@@ -1173,8 +1203,10 @@ private:
         for (PendingLaunch* launch : saving) {
             many |= ++counts_.saved == kManyLaunches && settings_.launch_limit == 0;
             if (launch->accesses > launch->slot.capacity) {
-                u64& needed = needed_records_[launch->Shape()];
-                needed = std::max(needed, launch->accesses);
+                Overflow& overflow = overflows_[launch->Shape()];
+                if (launch->accesses > overflow.accesses) {
+                    overflow = {launch->accesses, false};
+                }
             }
             GiveBack(*launch, freed);
             launches_.erase(launch->index);
@@ -1535,9 +1567,9 @@ private:
     std::map<CUdevice, size_t> pinned_limits_;
     size_t pinned_limit_ = kPinnedBytes;
     std::map<CUdevice, u64> stalled_exits_;
-    // The most accesses that a launch past its capacity made, by its shape.
-    std::map<LaunchShape, u64> needed_records_;
+    std::map<LaunchShape, Overflow> overflows_;
     u64 largest_capacity_ = settings_.largest_capacity;
+    u64 larger_bytes_ = 0;
     std::map<CUdevice, std::string> device_facts_;
     std::map<std::string, bool> filter_matches_;
     std::map<std::thread::id, GraphLaunch> graph_launches_;
